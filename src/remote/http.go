@@ -37,6 +37,7 @@ type Client interface {
 	DeleteBackup(ctx context.Context, backup string) error
 	UpdateBackupSizes(ctx context.Context, data RecalculatedBackupSizesRequest) error
 	ReportJobCompletion(ctx context.Context, jobID string, data map[string]interface{}) error
+	ReportBackupIntegrityStatus(ctx context.Context, serverUuid string, data BackupIntegrityStatusRequest) error
 }
 
 type client struct {

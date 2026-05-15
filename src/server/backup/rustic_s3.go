@@ -647,6 +647,16 @@ func (r *S3Repository) Destroy(ctx context.Context) error {
 	return nil
 }
 
+// Check runs `rustic check` against the repository to detect corruption.
+func (r *S3Repository) Check(ctx context.Context, opts CheckOptions) (*CheckResult, error) {
+	args, mode := buildCheckArgs(opts)
+	cmd, err := r.buildCommand(ctx, args...)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to build check command")
+	}
+	return runCheckCommand(cmd, mode, r.logger), nil
+}
+
 // Close cleans up temporary files and directories
 func (r *S3Repository) Close() error {
 	r.mu.Lock()

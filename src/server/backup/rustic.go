@@ -10,6 +10,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -93,9 +94,24 @@ type Repository interface {
 
 	// Maintenance
 	Destroy(ctx context.Context) error
+	Check(ctx context.Context, opts CheckOptions) (*CheckResult, error)
 
 	// Cleanup
 	Close() error
+}
+
+// CheckOptions controls the depth of an integrity check.
+// ReadDataSubsetPercent: 0 = index-only (fast), 5 = read 5% of packs, 100 = read everything.
+type CheckOptions struct {
+	ReadDataSubsetPercent int
+}
+
+// CheckResult is the outcome of a Check run.
+type CheckResult struct {
+	OK        bool
+	Mode      string // "index" | "subset-5" | "full" etc.
+	Error     string // sanitized error description when OK is false
+	CheckedAt time.Time
 }
 
 // RepositoryInfo contains repository metadata
@@ -441,6 +457,54 @@ func (r *RusticBackup) finalize() {
 }
 
 // === UTILITY FUNCTIONS ===
+
+// buildCheckArgs returns the rustic argv and a short mode label for the given options.
+func buildCheckArgs(opts CheckOptions) ([]string, string) {
+	args := []string{"check"}
+	pct := opts.ReadDataSubsetPercent
+	switch {
+	case pct <= 0:
+		return args, "index"
+	case pct >= 100:
+		args = append(args, "--read-data")
+		return args, "full"
+	default:
+		// rustic v0.10+ requires --read-data when narrowing with --read-data-subset.
+		args = append(args, "--read-data", "--read-data-subset", fmt.Sprintf("%d%%", pct))
+		return args, fmt.Sprintf("subset-%d", pct)
+	}
+}
+
+// runCheckCommand executes a rustic check command and returns a CheckResult.
+// Failure modes are surfaced via CheckResult.OK=false rather than a Go error so
+// the caller can persist the result regardless of outcome.
+func runCheckCommand(cmd *exec.Cmd, mode string, logger *log.Entry) *CheckResult {
+	started := time.Now()
+	output, err := cmd.CombinedOutput()
+	if err == nil {
+		return &CheckResult{OK: true, Mode: mode, CheckedAt: started}
+	}
+	msg := summarizeCheckFailure(string(output), err)
+	logger.WithFields(log.Fields{"mode": mode, "summary": msg}).Error("rustic check failed")
+	return &CheckResult{OK: false, Mode: mode, Error: msg, CheckedAt: started}
+}
+
+// summarizeCheckFailure produces a short, non-secret-bearing description of why
+// rustic check failed. Falls back to the exit error if no signature matches.
+func summarizeCheckFailure(output string, runErr error) string {
+	switch {
+	case strings.Contains(output, "MAC check failed"), strings.Contains(output, "Data decryption failed"):
+		return "decryption failed (wrong password or rustic version drift)"
+	case strings.Contains(output, "pack") && strings.Contains(output, "not found"):
+		return "missing pack file referenced by index"
+	case strings.Contains(output, "incompatible with current rustic version"):
+		return "repository format incompatible with current rustic binary"
+	case strings.Contains(output, "no repository") || strings.Contains(output, "No repository config file found"):
+		return "repository does not exist or is unreachable"
+	default:
+		return fmt.Sprintf("rustic check exit error: %s", runErr.Error())
+	}
+}
 
 // validateConfig validates the backup configuration
 func validateConfig(cfg Config) error {

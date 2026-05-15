@@ -208,3 +208,11 @@ type RecalculatedBackupSizesRequest struct {
 	ServerUuid string                    `json:"server_uuid"`
 	Backups    []BackupSizeRecalculation `json:"backups"`
 }
+
+// BackupIntegrityStatusRequest reports the outcome of a rustic check against a server's repo.
+type BackupIntegrityStatusRequest struct {
+	Status    string `json:"status"` // "ok" or "error"
+	Mode      string `json:"mode"`   // "index" | "subset-5" | "full" etc.
+	CheckedAt string `json:"checked_at"`
+	Error     string `json:"error,omitempty"`
+}

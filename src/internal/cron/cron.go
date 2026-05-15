@@ -69,5 +69,33 @@ func Scheduler(ctx context.Context, m *server.Manager) (*gocron.Scheduler, error
 		}
 	})
 
+	// Backup integrity checks. The index-only pass runs daily and is fast.
+	// The subset-read pass runs weekly and actually downloads & decrypts a
+	// random sample of pack files — slower and uses bandwidth on S3 backends,
+	// but is what catches silent corruption.
+	integrityFast := &integrityCheckCron{
+		mu:                    system.NewAtomicBool(false),
+		manager:               m,
+		readDataSubsetPercent: 0,
+	}
+	integrityDeep := &integrityCheckCron{
+		mu:                    system.NewAtomicBool(false),
+		manager:               m,
+		readDataSubsetPercent: 5,
+	}
+
+	_, _ = s.Tag("backup_integrity_fast").Every(1).Day().At("03:30").Do(func() {
+		l.WithField("cron", "backup_integrity_fast").Debug("running daily index-only integrity check")
+		if err := integrityFast.Run(ctx); err != nil && !errors.Is(err, ErrCronRunning) {
+			l.WithField("cron", "backup_integrity_fast").WithField("error", err).Error("integrity check run failed")
+		}
+	})
+	_, _ = s.Tag("backup_integrity_deep").Every(1).Week().Sunday().At("04:00").Do(func() {
+		l.WithField("cron", "backup_integrity_deep").Debug("running weekly 5%-subset integrity check")
+		if err := integrityDeep.Run(ctx); err != nil && !errors.Is(err, ErrCronRunning) {
+			l.WithField("cron", "backup_integrity_deep").WithField("error", err).Error("integrity check run failed")
+		}
+	})
+
 	return s, nil
 }

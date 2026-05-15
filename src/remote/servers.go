@@ -233,6 +233,16 @@ func (c *client) ReportJobCompletion(ctx context.Context, jobID string, data map
 	return nil
 }
 
+// ReportBackupIntegrityStatus reports the outcome of a rustic integrity check.
+func (c *client) ReportBackupIntegrityStatus(ctx context.Context, serverUuid string, data BackupIntegrityStatusRequest) error {
+	resp, err := c.Post(ctx, fmt.Sprintf("/servers/%s/backup-integrity", serverUuid), data)
+	if err != nil {
+		return errors.WithStackIf(err)
+	}
+	_ = resp.Body.Close()
+	return nil
+}
+
 // getServersPaged returns a subset of servers from the Panel API using the
 // pagination query parameters.
 func (c *client) getServersPaged(ctx context.Context, page, limit int) ([]RawServerData, Pagination, error) {

@@ -110,6 +110,7 @@ func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manage
 			backup.POST("", postServerBackup)
 			backup.POST("/:backup/restore", postServerRestoreBackup)
 			backup.DELETE("/:backup", deleteServerBackup)
+			backup.POST("/integrity-check", postServerBackupIntegrityCheck)
 		}
 
 		// Job management endpoints

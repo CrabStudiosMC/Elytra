@@ -1,11 +1,14 @@
 package router
 
 import (
+	"context"
 	"net/http"
+	"time"
 
 	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 
+	"github.com/pyrohost/elytra/src/remote"
 	"github.com/pyrohost/elytra/src/router/middleware"
 	"github.com/pyrohost/elytra/src/server/backup"
 )
@@ -168,4 +171,119 @@ func deleteServerBackup(c *gin.Context) {
 		"status":  "accepted",
 		"message": "Backup deletion job has been queued for processing",
 	})
+}
+
+// postServerBackupIntegrityCheck runs a rustic integrity check against the
+// server's backup repositories synchronously and reports the result. Mode is
+// taken from query/body and defaults to "index" (the fast path).
+func postServerBackupIntegrityCheck(c *gin.Context) {
+	s := middleware.ExtractServer(c)
+	mgr := middleware.ExtractManager(c)
+	client := mgr.Client()
+	l := log.WithField("server", s.ID()).WithField("op", "backup_integrity_check")
+
+	var body struct {
+		Mode string `json:"mode"`
+	}
+	_ = c.ShouldBindJSON(&body)
+
+	subset := 0
+	mode := body.Mode
+	switch mode {
+	case "", "index":
+		mode = "index"
+	case "subset-5":
+		subset = 5
+	case "full":
+		subset = 100
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "unknown mode: " + mode})
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Minute)
+	defer cancel()
+
+	repos := openRusticRepositoriesForCheck(ctx, client, s.ID(), l)
+	if len(repos) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "server has no rustic repositories configured"})
+		return
+	}
+	defer func() {
+		for _, r := range repos {
+			_ = r.Close()
+		}
+	}()
+
+	var worst *backup.CheckResult
+	for _, r := range repos {
+		result, err := r.Check(ctx, backup.CheckOptions{ReadDataSubsetPercent: subset})
+		if err != nil {
+			l.WithError(err).Error("failed to start integrity check")
+			result = &backup.CheckResult{OK: false, Mode: mode, Error: "failed to start rustic check"}
+		}
+		if worst == nil || (worst.OK && !result.OK) {
+			worst = result
+		}
+	}
+
+	status := "ok"
+	if !worst.OK {
+		status = "error"
+	}
+	reportCtx, reportCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer reportCancel()
+	_ = client.ReportBackupIntegrityStatus(reportCtx, s.ID(), remote.BackupIntegrityStatusRequest{
+		Status:    status,
+		Mode:      worst.Mode,
+		CheckedAt: worst.CheckedAt.UTC().Format(time.RFC3339),
+		Error:     worst.Error,
+	})
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":     status,
+		"mode":       worst.Mode,
+		"checked_at": worst.CheckedAt.UTC().Format(time.RFC3339),
+		"error":      worst.Error,
+	})
+}
+
+// openRusticRepositoriesForCheck mirrors the cron helper but lives in router
+// to avoid a router→cron dependency. Returns whichever rustic backends the
+// panel reports as configured for this server.
+func openRusticRepositoriesForCheck(ctx context.Context, client remote.Client, serverUUID string, l *log.Entry) []backup.Repository {
+	out := make([]backup.Repository, 0, 2)
+	if cfg, err := client.GetServerRusticConfig(ctx, serverUUID, "local"); err == nil && cfg.RepositoryPath != "" {
+		if repo, err := backup.NewLocalRepository(backup.Config{
+			ServerUUID: serverUUID,
+			Password:   cfg.RepositoryPassword,
+			BackupType: "local",
+			LocalPath:  cfg.RepositoryPath,
+		}); err == nil {
+			out = append(out, repo)
+		} else {
+			l.WithError(err).Debug("could not build local rustic repository for on-demand check")
+		}
+	}
+	if cfg, err := client.GetServerRusticConfig(ctx, serverUUID, "s3"); err == nil && cfg.S3Credentials.Bucket != "" {
+		if repo, err := backup.NewS3Repository(backup.Config{
+			ServerUUID: serverUUID,
+			Password:   cfg.RepositoryPassword,
+			BackupType: "s3",
+			S3Config: &backup.S3Config{
+				Bucket:          cfg.S3Credentials.Bucket,
+				Region:          cfg.S3Credentials.Region,
+				Endpoint:        cfg.S3Credentials.Endpoint,
+				AccessKeyID:     cfg.S3Credentials.AccessKeyID,
+				SecretAccessKey: cfg.S3Credentials.SecretAccessKey,
+				SessionToken:    cfg.S3Credentials.SessionToken,
+				ForcePathStyle:  cfg.S3Credentials.ForcePathStyle,
+			},
+		}); err == nil {
+			out = append(out, repo)
+		} else {
+			l.WithError(err).Debug("could not build s3 rustic repository for on-demand check")
+		}
+	}
+	return out
 }

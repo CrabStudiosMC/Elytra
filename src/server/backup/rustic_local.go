@@ -462,6 +462,16 @@ func (r *LocalRepository) Close() error {
 	return nil
 }
 
+// Check runs `rustic check` against the repository to detect corruption.
+func (r *LocalRepository) Check(ctx context.Context, opts CheckOptions) (*CheckResult, error) {
+	args, mode := buildCheckArgs(opts)
+	cmd, err := r.buildCommand(ctx, args...)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to build check command")
+	}
+	return runCheckCommand(cmd, mode, r.logger), nil
+}
+
 // buildCommand builds a rustic command for this repository
 func (r *LocalRepository) buildCommand(ctx context.Context, args ...string) (*exec.Cmd, error) {
 	binaryPath, err := getRusticBinary()
