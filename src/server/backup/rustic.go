@@ -264,17 +264,9 @@ func (r *RusticBackup) Remove() error {
 
 	err := r.repository.DeleteSnapshot(ctx, r.snapshot.ID)
 	if err != nil {
-		errStr := err.Error()
-		// For failed backups, snapshot might not exist - handle only true "not found" cases
-		if strings.Contains(errStr, "not found") ||
-			strings.Contains(errStr, "does not exist") ||
-			strings.Contains(errStr, "no such snapshot") {
-			r.log().WithField("snapshot_id", r.snapshot.ID).Info("snapshot not found, assuming failed backup")
-			return nil
-		}
-		// For other errors (like cryptographic issues), check if it's a backup UUID vs snapshot ID issue
+		// If the stored ID is a backup UUID rather than a rustic snapshot ID,
+		// the repository will have rejected it at the format check.
 		if len(r.snapshot.ID) == 36 && strings.Count(r.snapshot.ID, "-") == 4 {
-			// This looks like a backup UUID, not a snapshot ID - try to find the actual snapshot
 			r.log().WithField("backup_uuid", r.snapshot.ID).Warn("attempting deletion with backup UUID instead of snapshot ID")
 			return errors.Wrap(err, "deletion failed - backup UUID used instead of snapshot ID")
 		}

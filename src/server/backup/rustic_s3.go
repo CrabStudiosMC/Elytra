@@ -326,10 +326,40 @@ func (r *S3Repository) ListSnapshots(ctx context.Context, filter map[string]stri
 	return snapshots, nil
 }
 
-// DeleteSnapshot deletes a snapshot by ID with retry mechanism for pruning
+// snapshotExists checks whether a snapshot is present in the repository.
+// Returns (false, nil) only when rustic returned a clean empty result;
+// any rustic/transport failure is surfaced as an error so callers don't
+// confuse "broken repo" with "already gone".
+func (r *S3Repository) snapshotExists(ctx context.Context, id string) (bool, error) {
+	cmd, err := r.buildCommand(ctx, "snapshots", "--json", id)
+	if err != nil {
+		return false, err
+	}
+	output, err := cmd.Output()
+	if err != nil {
+		return false, errors.Wrap(err, "failed to query snapshot")
+	}
+	var snapshots []SnapshotInfo
+	if err := json.Unmarshal(output, &snapshots); err != nil {
+		return false, errors.Wrap(err, "failed to parse snapshot query result")
+	}
+	return len(snapshots) > 0, nil
+}
+
+// DeleteSnapshot deletes a snapshot by ID with retry mechanism for pruning.
+// Idempotent: if the snapshot is already absent, returns nil without invoking forget.
 func (r *S3Repository) DeleteSnapshot(ctx context.Context, id string) error {
 	if !isValidSnapshotID(id) {
 		return errors.New("invalid snapshot ID format")
+	}
+
+	exists, err := r.snapshotExists(ctx, id)
+	if err != nil {
+		return errors.Wrap(err, "failed to verify snapshot before delete")
+	}
+	if !exists {
+		r.logger.WithField("snapshot_id", id).Info("snapshot does not exist, nothing to delete")
+		return nil
 	}
 
 	// Try deletion with pruning up to 3 times with 3-minute timeouts
@@ -408,13 +438,7 @@ func (r *S3Repository) deleteSnapshotWithTimeout(ctx context.Context, id string,
 	// Wait for either completion or timeout
 	select {
 	case err := <-done:
-		output := stdout.String() + stderr.String()
 		if err != nil {
-			// Check if snapshot was already deleted (404 with delete marker)
-			if strings.Contains(output, "NotFound") && strings.Contains(output, "x-amz-delete-marker") {
-				r.logger.WithField("snapshot_id", id).Info("snapshot already deleted, treating as success")
-				return nil
-			}
 			// Never expose raw rustic errors - they may contain credentials
 			r.logger.WithField("snapshot_id", id).WithError(err).Error("snapshot deletion failed")
 			return errors.New("failed to delete snapshot")
