@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"mime"
 	"os"
 	"path/filepath"
 	"slices"
@@ -434,6 +435,11 @@ func (fs *Filesystem) ListDirectory(p string) ([]Stat, error) {
 		mt := "application/octet-stream"
 		if e.Type().IsDir() {
 			mt = "inode/directory"
+		} else if info.Size() == 0 {
+			// Sniffer reports empty buffers as text/plain; use ext so 0-byte .mca/.nbt aren't "editable".
+			if extMime := mime.TypeByExtension(filepath.Ext(e.Name())); extMime != "" {
+				mt = extMime
+			}
 		} else {
 			// Detect MIME type for files by opening and reading first 512 bytes
 			// NOTE: This is used by the frontend for determining if a file can be edited and
@@ -513,6 +519,11 @@ func (fs *Filesystem) ListDirectoryPaged(ctx context.Context, p string, offset, 
 		mt := "application/octet-stream"
 		if e.Type().IsDir() {
 			mt = "inode/directory"
+		} else if info.Size() == 0 {
+			// See ListDirectory above for why empty files need the extension fallback.
+			if extMime := mime.TypeByExtension(filepath.Ext(e.Name())); extMime != "" {
+				mt = extMime
+			}
 		} else {
 			// Detect MIME type for files by opening and reading first 512 bytes
 			// NOTE: This is used by the frontend for determining if a file can be edited and

@@ -3,6 +3,8 @@ package filesystem
 import (
 	"encoding/json"
 	"io"
+	"mime"
+	"path/filepath"
 	"strconv"
 	"time"
 
@@ -49,7 +51,7 @@ func statFromFile(f ufs.File) (Stat, error) {
 		return Stat{}, err
 	}
 	var m *mimetype.MIME
-	if !s.IsDir() {
+	if !s.IsDir() && s.Size() > 0 {
 		m, err = mimetype.DetectReader(f)
 		if err != nil {
 			return Stat{}, err
@@ -61,6 +63,12 @@ func statFromFile(f ufs.File) (Stat, error) {
 	st := Stat{
 		FileInfo: s,
 		Mimetype: "inode/directory",
+	}
+	if !s.IsDir() {
+		st.Mimetype = "application/octet-stream"
+		if extMime := mime.TypeByExtension(filepath.Ext(s.Name())); extMime != "" {
+			st.Mimetype = extMime
+		}
 	}
 	if m != nil {
 		st.Mimetype = m.String()
