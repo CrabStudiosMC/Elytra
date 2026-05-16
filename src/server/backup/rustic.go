@@ -95,6 +95,7 @@ type Repository interface {
 	// Maintenance
 	Destroy(ctx context.Context) error
 	Check(ctx context.Context, opts CheckOptions) (*CheckResult, error)
+	Prune(ctx context.Context) error
 
 	// Cleanup
 	Close() error

@@ -455,6 +455,48 @@ func (r *S3Repository) deleteSnapshotWithTimeout(ctx context.Context, id string,
 	}
 }
 
+// Prune reclaims space from snapshots that were forgotten by previous
+// `forget --prune --keep-delete 1d` calls but whose chunks are still on the
+// bucket. Uses a longer timeout than local because S3 prune is network-bound.
+func (r *S3Repository) Prune(ctx context.Context) error {
+	pruneCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	defer cancel()
+
+	cmd, err := r.buildCommand(pruneCtx, "prune")
+	if err != nil {
+		return errors.Wrap(err, "failed to build prune command")
+	}
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		return errors.Wrap(err, "failed to start prune command")
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			r.logger.WithError(err).Error("repository prune failed")
+			return errors.New("failed to prune repository")
+		}
+		r.logger.Info("repository pruned")
+		return nil
+	case <-pruneCtx.Done():
+		if cmd.Process != nil {
+			cmd.Process.Kill()
+		}
+		r.logger.Error("repository prune timed out")
+		return errors.New("repository prune timed out after 30 minutes")
+	}
+}
+
 // GetRepositorySize returns the total size of the repository in bytes
 func (r *S3Repository) GetRepositorySize(ctx context.Context) (int64, error) {
 	// Create a timeout context for the size query

@@ -1244,3 +1244,169 @@ func (j *BackupDeleteAllJob) Execute(ctx context.Context, reporter ProgressRepor
 		"successful":       true,
 	}, nil
 }
+
+// BackupPruneJob reclaims storage from rustic repositories. Per-delete
+// `forget --prune --keep-delete 1d` leaves chunks on disk for a grace
+// period; this job runs a standalone `rustic prune` to clean them up.
+type BackupPruneJob struct {
+	id            string
+	serverID      string
+	adapterType   string
+	progress      int
+	message       string
+	serverManager *server.Manager
+	client        remote.Client
+}
+
+// NewBackupPruneJob creates a new prune job. adapter_type must be
+// rustic_local or rustic_s3 — legacy adapters have nothing to prune.
+func NewBackupPruneJob(data map[string]interface{}, serverManager *server.Manager, client remote.Client) (Job, error) {
+	serverID, ok := data["server_id"].(string)
+	if !ok || serverID == "" {
+		return nil, fmt.Errorf("server_id is required")
+	}
+
+	adapterType, _ := data["adapter_type"].(string)
+	if adapterType == "" {
+		return nil, fmt.Errorf("adapter_type is required for prune")
+	}
+
+	return &BackupPruneJob{
+		id:            uuid.New().String(),
+		serverID:      serverID,
+		adapterType:   adapterType,
+		progress:      0,
+		message:       "Repository prune queued",
+		serverManager: serverManager,
+		client:        client,
+	}, nil
+}
+
+func (j *BackupPruneJob) GetID() string      { return j.id }
+func (j *BackupPruneJob) GetType() string    { return "backup_prune" }
+func (j *BackupPruneJob) GetProgress() int   { return j.progress }
+func (j *BackupPruneJob) GetMessage() string { return j.message }
+
+func (j *BackupPruneJob) GetServerID() string           { return j.serverID }
+func (j *BackupPruneJob) GetWebSocketEventType() string { return "backup.status" }
+func (j *BackupPruneJob) GetWebSocketEventData() map[string]interface{} {
+	return map[string]interface{}{
+		"operation": "prune",
+		"adapter":   j.adapterType,
+	}
+}
+
+func (j *BackupPruneJob) Validate() error {
+	if j.serverID == "" {
+		return fmt.Errorf("server_id is required")
+	}
+	if j.adapterType == "" {
+		return fmt.Errorf("adapter_type is required")
+	}
+	adapterType := backup.AdapterType(j.adapterType)
+	if adapterType != backup.RusticLocalAdapter && adapterType != backup.RusticS3Adapter {
+		return fmt.Errorf("adapter_type %q does not support prune", j.adapterType)
+	}
+	return nil
+}
+
+func (j *BackupPruneJob) Execute(ctx context.Context, reporter ProgressReporter) (interface{}, error) {
+	logger := log.WithFields(log.Fields{
+		"job_id":    j.id,
+		"server_id": j.serverID,
+		"adapter":   j.adapterType,
+	})
+
+	reporter.ReportProgress(5, "Locating server...")
+
+	s, exists := j.serverManager.Get(j.serverID)
+	if !exists {
+		return nil, errors.New("server not found: " + j.serverID)
+	}
+
+	j.serverManager.AcquireBackupLock(j.serverID)
+	defer j.serverManager.ReleaseBackupLock(j.serverID)
+
+	logger.Info("executing repository prune job")
+
+	reporter.ReportProgress(15, "Loading repository configuration...")
+
+	adapterType := backup.AdapterType(j.adapterType)
+	repository, err := j.openRepository(ctx, s.ID(), adapterType)
+	if err != nil {
+		return nil, err
+	}
+	defer repository.Close()
+
+	reporter.ReportProgress(30, "Pruning repository (this can take a while)...")
+
+	if err := repository.Prune(ctx); err != nil {
+		logger.WithError(err).Error("repository prune failed")
+		return nil, errors.Wrap(err, "repository prune failed")
+	}
+
+	reporter.ReportProgress(90, "Recalculating repository size...")
+
+	result := map[string]interface{}{
+		"pruned":     true,
+		"successful": true,
+		"adapter":    j.adapterType,
+	}
+
+	sizeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	repoSize, sizeErr := repository.GetRepositorySize(sizeCtx)
+	if sizeErr != nil {
+		logger.WithError(sizeErr).Warn("Failed to get repository size after prune")
+		result["repository_size_error"] = sizeErr.Error()
+	} else {
+		result["repository_size"] = repoSize
+		logger.WithField("repository_size_bytes", repoSize).Info("Repository size retrieved after prune")
+	}
+
+	reporter.ReportProgress(100, "Repository pruned")
+	return result, nil
+}
+
+// openRepository builds the right rustic repository for the given adapter
+// using the server's stored rustic config (password, path, S3 creds).
+func (j *BackupPruneJob) openRepository(ctx context.Context, serverID string, adapterType backup.AdapterType) (backup.Repository, error) {
+	switch adapterType {
+	case backup.RusticLocalAdapter:
+		cfg, err := j.client.GetServerRusticConfig(ctx, serverID, "local")
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to get server rustic config")
+		}
+		return backup.NewLocalRepository(backup.Config{
+			ServerUUID: serverID,
+			Password:   cfg.RepositoryPassword,
+			BackupType: "local",
+			LocalPath:  cfg.RepositoryPath,
+		})
+	case backup.RusticS3Adapter:
+		cfg, err := j.client.GetServerRusticConfig(ctx, serverID, "s3")
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to get server rustic S3 config")
+		}
+		if cfg.S3Credentials == nil {
+			return nil, errors.New("rustic S3 credentials not configured")
+		}
+		return backup.NewS3Repository(backup.Config{
+			ServerUUID: serverID,
+			Password:   cfg.RepositoryPassword,
+			BackupType: "s3",
+			S3Config: &backup.S3Config{
+				Bucket:          cfg.S3Credentials.Bucket,
+				Region:          cfg.S3Credentials.Region,
+				Endpoint:        cfg.S3Credentials.Endpoint,
+				AccessKeyID:     cfg.S3Credentials.AccessKeyID,
+				SecretAccessKey: cfg.S3Credentials.SecretAccessKey,
+				SessionToken:    cfg.S3Credentials.SessionToken,
+				ForcePathStyle:  cfg.S3Credentials.ForcePathStyle,
+			},
+		})
+	default:
+		return nil, errors.New("unsupported adapter for prune: " + string(adapterType))
+	}
+}

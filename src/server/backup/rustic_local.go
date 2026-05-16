@@ -330,6 +330,32 @@ func (r *LocalRepository) DeleteSnapshot(ctx context.Context, id string) error {
 	return nil
 }
 
+// Prune reclaims disk space from snapshots that have been forgotten.
+// Used by the panel's scheduled / on-demand prune to clear chunks that
+// the per-delete `forget --prune --keep-delete 1d` left behind once their
+// grace period has elapsed.
+func (r *LocalRepository) Prune(ctx context.Context) error {
+	pruneCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
+
+	cmd, err := r.buildCommand(pruneCtx, "prune")
+	if err != nil {
+		return errors.Wrap(err, "failed to build prune command")
+	}
+
+	if _, err := cmd.CombinedOutput(); err != nil {
+		if pruneCtx.Err() == context.DeadlineExceeded {
+			r.logger.Error("repository prune timed out")
+			return errors.New("repository prune timed out after 10 minutes")
+		}
+		r.logger.WithError(err).Error("repository prune failed")
+		return errors.New("failed to prune repository")
+	}
+
+	r.logger.Info("repository pruned")
+	return nil
+}
+
 // GetRepositorySize returns the total size of the repository in bytes
 func (r *LocalRepository) GetRepositorySize(ctx context.Context) (int64, error) {
 	// Create a timeout context for the size query
