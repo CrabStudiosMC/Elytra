@@ -32,9 +32,13 @@
 # Go Coverage tool
 /coverage.out
 
-# The built executable
-elytra
-elytra.exe
+# The built executable. MUST be anchored with a leading slash, otherwise
+# the pattern matches the src/cmd/elytra directory too — Docker silently
+# drops the main package from the build context, then go build runs
+# against the cached layer instead of the current source, and route /
+# handler changes never reach the container.
+/elytra
+/elytra.exe
 
 # IDE/Editor files (VS Code)
 /.vscode
