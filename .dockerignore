@@ -53,3 +53,9 @@ Dockerfile
 CHANGELOG.md
 README.md
 elytra-api.paw
+
+# Runtime data created by the elytra container (owned by root, mode 700;
+# not readable by the host user). Never needed for the build context;
+# excluding fixes "permission denied" during docker build.
+data/
+config.dev.yml

@@ -819,7 +819,7 @@ func (j *BackupRestoreJob) restoreRusticBackup(ctx context.Context, reporter Pro
 
 	reporter.ReportProgress(60, "Locating rustic backup...")
 
-	var rusticBackup backup.BackupInterface
+	var rusticBackup *backup.RusticBackup
 	if backupType == "local" {
 		rusticBackup, err = backup.LocateRusticBySnapshotID(j.client, s.ID(), j.snapshotID, "local", nil, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
 	} else {
@@ -828,6 +828,10 @@ func (j *BackupRestoreJob) restoreRusticBackup(ctx context.Context, reporter Pro
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to locate rustic backup for restore")
 	}
+	// LocateRusticBySnapshotID does not know the panel's backup UUID — it
+	// only takes the rustic snapshot ID. Attach the UUID we already have on
+	// the job so RestoreBackup's Identifier()-based callback URL is correct.
+	rusticBackup.SetUuid(j.backupUUID)
 
 	reporter.ReportProgress(70, "Starting restoration process...")
 

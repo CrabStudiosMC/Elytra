@@ -93,6 +93,15 @@ func (b *Backup) Identifier() string {
 	return b.Uuid
 }
 
+// SetUuid lets callers attach the panel's backup UUID to a backup that was
+// constructed without one (e.g. when located by snapshot ID for restore or
+// delete). The UUID is what Identifier() returns and is used in the panel
+// callback URLs (.../backups/{uuid}/restore etc), so leaving it empty
+// produces a "/backups//restore" 404.
+func (b *Backup) SetUuid(uuid string) {
+	b.Uuid = uuid
+}
+
 // Path returns the path for this specific backup.
 func (b *Backup) Path() string {
 	return path.Join(config.Get().System.BackupDirectory, b.Identifier()+".tar.gz")
