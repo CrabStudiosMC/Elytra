@@ -255,6 +255,14 @@ func (j *BackupCreateJob) Execute(ctx context.Context, reporter ProgressReporter
 
 // performBackupWithProgress performs a backup while reporting progress
 func (j *BackupCreateJob) performBackupWithProgress(ctx context.Context, reporter ProgressReporter, s *server.Server, adapter backup.BackupInterface) (map[string]interface{}, error) {
+	// Ensure the rustic backup's repository (and its temp dir holding S3 creds)
+	// is cleaned up on every return path, including when Generate() fails below,
+	// instead of waiting for the GC finalizer. Generate() no longer closes it.
+	rusticBackup, isRustic := adapter.(*backup.RusticBackup)
+	if isRustic {
+		defer rusticBackup.Close()
+	}
+
 	ignored := adapter.Ignored()
 	if ignored == "" {
 		reporter.ReportProgress(35, "Reading server ignore patterns...")
@@ -288,12 +296,9 @@ func (j *BackupCreateJob) performBackupWithProgress(ctx context.Context, reporte
 	if adapterType == backup.RusticLocalAdapter || adapterType == backup.RusticS3Adapter {
 		reporter.ReportProgress(90, "Calculating repository size...")
 
-		rusticBackup, ok := adapter.(*backup.RusticBackup)
-
-		if ok {
-			// Close the rustic backup after we're done (Generate() no longer closes it)
-			defer rusticBackup.Close()
-
+		if isRustic {
+			// Close is already deferred above so the temp dir is cleaned up on
+			// every return path.
 			repository := rusticBackup.GetRepository()
 
 			if repository != nil {
@@ -734,6 +739,10 @@ func (j *BackupRestoreJob) restoreRusticBackup(ctx context.Context, reporter Pro
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to locate rustic backup for restore")
 	}
+	// Ensure the backup's repository (and its temp dir holding S3 creds) is
+	// cleaned up even if RestoreBackup returns before reaching Restore() (which
+	// closes it itself). Close() is idempotent, so the double call is harmless.
+	defer rusticBackup.Close()
 	// LocateRusticBySnapshotID does not know the panel's backup UUID — it
 	// only takes the rustic snapshot ID. Attach the UUID we already have on
 	// the job so RestoreBackup's Identifier()-based callback URL is correct.

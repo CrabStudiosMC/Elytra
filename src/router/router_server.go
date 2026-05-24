@@ -304,6 +304,7 @@ func destroyServerBackupRepositories(ctx context.Context, s *server.Server, clie
 				}).Error("failed to create repository instance for destruction")
 				return
 			}
+			defer repository.Close()
 
 			destroyCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 			defer cancel()

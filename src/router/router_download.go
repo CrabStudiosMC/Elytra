@@ -91,6 +91,10 @@ func getDownloadBackup(c *gin.Context) {
 			return
 		}
 
+		// Ensure the backup's repository (and its temp dir holding S3 creds) is
+		// cleaned up on every return path instead of waiting for the GC finalizer.
+		defer rusticBackup.Close()
+
 		// Check if rustic backup can be downloaded
 		if !rusticBackup.CanDownload() {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
