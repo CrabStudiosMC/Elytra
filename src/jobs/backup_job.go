@@ -1331,6 +1331,19 @@ func (j *BackupBulkDeleteJob) Execute(ctx context.Context, reporter ProgressRepo
 	logger.Debug("acquired backup operation lock for server")
 	logger.Info("executing bulk backup delete job")
 
+	// Emit a per-uuid "running" backup.status event for every selected backup
+	// up front, BEFORE the blocking forget+prune begins. The single backup_delete
+	// job's manager-driven lifecycle publishes a non-terminal running event with
+	// operation "delete"; the bulk job's manager event only carries
+	// operation "bulk_delete" (no backup_uuid), so we mirror the per-uuid running
+	// shape here. This makes each row show its deleting bar immediately instead of
+	// only flipping to completed at the end of the batch.
+	for _, group := range j.groups {
+		for _, b := range group.backups {
+			j.emitBackupDeleteStart(s, b.backupUUID, group.adapterType)
+		}
+	}
+
 	// Per-uuid results reported back to the panel per the cross-repo contract.
 	results := make([]map[string]interface{}, 0)
 	successfulCount := 0
@@ -1366,6 +1379,12 @@ func (j *BackupBulkDeleteJob) Execute(ctx context.Context, reporter ProgressRepo
 				failedCount++
 			}
 			continue
+		}
+
+		// Bump each uuid in this group to a mid-progress "running" state right
+		// before the blocking forget so the bar advances past its start value.
+		for _, b := range group.backups {
+			j.emitBackupDeleteProgress(s, b.backupUUID, group.adapterType)
 		}
 
 		var deleteErr error
@@ -1419,6 +1438,37 @@ func (j *BackupBulkDeleteJob) Execute(ctx context.Context, reporter ProgressRepo
 		"failed_count":     failedCount,
 		"backups":          results,
 	}, nil
+}
+
+// emitBackupDeleteStart publishes a per-uuid NON-terminal backup.status event
+// (status "running", progress 0) mirroring the single backup_delete job's
+// in-progress lifecycle event so the panel shows a deleting bar for the backup
+// immediately. Field names match emitBackupResult / the manager's terminal event.
+func (j *BackupBulkDeleteJob) emitBackupDeleteStart(s *server.Server, backupUUID, adapterType string) {
+	j.publishBackupDeleteProgress(s, backupUUID, adapterType, 0, "Deleting…")
+}
+
+// emitBackupDeleteProgress publishes a per-uuid intermediate "running" event so
+// the row's bar advances before the single blocking forget completes.
+func (j *BackupBulkDeleteJob) emitBackupDeleteProgress(s *server.Server, backupUUID, adapterType string) {
+	j.publishBackupDeleteProgress(s, backupUUID, adapterType, 50, "Deleting backup…")
+}
+
+// publishBackupDeleteProgress is the shared non-terminal emitter for the bulk
+// delete's per-uuid running events.
+func (j *BackupBulkDeleteJob) publishBackupDeleteProgress(s *server.Server, backupUUID, adapterType string, progress int, message string) {
+	s.Events().Publish("backup.status", map[string]interface{}{
+		"job_id":      j.id,
+		"job_type":    j.GetType(),
+		"status":      string(StatusRunning),
+		"progress":    progress,
+		"message":     message,
+		"timestamp":   time.Now().Unix(),
+		"backup_uuid": backupUUID,
+		"operation":   "delete",
+		"adapter":     adapterType,
+		"deleted":     false,
+	})
 }
 
 // emitBackupResult publishes a per-uuid backup.status WebSocket event mirroring

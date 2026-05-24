@@ -309,9 +309,9 @@ func (r *LocalRepository) DeleteSnapshot(ctx context.Context, id string) error {
 	deleteCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
-	// Use forget with --prune and --keep-delete to safely reclaim storage space
-	// The 1-day delay ensures any parallel backups have time to complete and reference shared blobs
-	cmd, err := r.buildCommand(deleteCtx, "forget", "--prune", "--keep-delete", "1d", id)
+	// Forget the snapshot only — NO --prune. Repack/space reclamation is decoupled
+	// into the scheduled `rustic prune` maintenance job so deletes stay fast.
+	cmd, err := r.buildCommand(deleteCtx, "forget", id)
 	if err != nil {
 		return errors.Wrap(err, "failed to build delete command")
 	}
@@ -349,10 +349,10 @@ func (r *LocalRepository) DeleteSnapshots(ctx context.Context, ids []string) err
 	deleteCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
-	// forget <id1> <id2> … --prune --keep-delete 1d : one repack for all IDs.
+	// forget <id1> <id2> … — NO --prune. Metadata-only, so large batches don't
+	// time out. Repack/space reclamation is handled by the scheduled prune job.
 	args := []string{"forget"}
 	args = append(args, existing...)
-	args = append(args, "--prune", "--keep-delete", "1d")
 
 	cmd, err := r.buildCommand(deleteCtx, args...)
 	if err != nil {

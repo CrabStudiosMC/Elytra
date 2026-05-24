@@ -412,9 +412,12 @@ func (r *S3Repository) deleteSnapshotWithTimeout(ctx context.Context, id string,
 	deleteCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// Use forget with --prune and --keep-delete to safely reclaim storage space
-	// The 1-day delay ensures any parallel backups have time to complete and reference shared blobs
-	cmd, err := r.buildCommand(deleteCtx, "forget", "--prune", "--keep-delete", "1d", id)
+	// Forget the snapshot only — NO --prune. Removing a snapshot is fast and
+	// metadata-only; the repack/prune is the expensive step and scales with how
+	// much is forgotten, so it's decoupled into the scheduled `rustic prune`
+	// maintenance job (panel: p:maintenance:prune-rustic-repos, daily 03:30)
+	// instead of blocking — and timing out — the delete.
+	cmd, err := r.buildCommand(deleteCtx, "forget", id)
 	if err != nil {
 		return errors.Wrap(err, "failed to build delete command")
 	}
@@ -549,10 +552,11 @@ func (r *S3Repository) deleteSnapshotsWithTimeout(ctx context.Context, ids []str
 	deleteCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// forget <id1> <id2> … --prune --keep-delete 1d : one repack for all IDs.
+	// forget <id1> <id2> … — NO --prune. Forgetting is metadata-only, so even a
+	// large batch completes fast and no longer times out. Repack/space
+	// reclamation is handled out-of-band by the scheduled `rustic prune` job.
 	args := []string{"forget"}
 	args = append(args, ids...)
-	args = append(args, "--prune", "--keep-delete", "1d")
 
 	cmd, err := r.buildCommand(deleteCtx, args...)
 	if err != nil {
