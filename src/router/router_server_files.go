@@ -3,6 +3,8 @@ package router
 import (
 	"bufio"
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -648,4 +650,76 @@ func handleFileUpload(p string, s *server.Server, header *multipart.FileHeader) 
 		return err
 	}
 	return nil
+}
+
+// postServerHashFiles computes content hashes for a set of server files so the
+// panel can identify plugin/mod jars (e.g. for Modrinth lookups). Each path is
+// resolved safely within the server root. A single bad file (missing, not a
+// regular file, or read error) is reported in "failed" and does not abort the
+// rest of the request.
+func postServerHashFiles(c *gin.Context) {
+	s := ExtractServer(c)
+
+	var data struct {
+		Files     []string `json:"files"`
+		Algorithm string   `json:"algorithm"`
+	}
+	// BindJSON sends 400 if the request fails, all we need to do is return.
+	if err := c.BindJSON(&data); err != nil {
+		return
+	}
+
+	// Only sha1 is supported in v1. Default to it when unspecified.
+	algorithm := strings.ToLower(strings.TrimSpace(data.Algorithm))
+	if algorithm == "" {
+		algorithm = "sha1"
+	}
+	if algorithm != "sha1" {
+		c.AbortWithStatusJSON(http.StatusUnprocessableEntity, gin.H{
+			"error": "Unsupported hash algorithm; only \"sha1\" is supported.",
+		})
+		return
+	}
+
+	// Guard against abuse from excessively large requests.
+	if len(data.Files) > 1000 {
+		c.AbortWithStatusJSON(http.StatusUnprocessableEntity, gin.H{
+			"error": "Too many files requested; a maximum of 1000 files may be hashed per request.",
+		})
+		return
+	}
+
+	hashes := make(map[string]string)
+	failed := make([]string, 0)
+
+	for _, original := range data.Files {
+		digest, err := func() (string, error) {
+			// File resolves the path safely within the server root and stats it.
+			f, st, err := s.Filesystem().File(original)
+			if err != nil {
+				return "", err
+			}
+			defer f.Close()
+
+			if !st.Mode().IsRegular() {
+				return "", errors.New("not a regular file")
+			}
+
+			h := sha1.New()
+			if _, err := io.Copy(h, f); err != nil {
+				return "", err
+			}
+			return hex.EncodeToString(h.Sum(nil)), nil
+		}()
+		if err != nil {
+			failed = append(failed, original)
+			continue
+		}
+		hashes[original] = digest
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"hashes": hashes,
+		"failed": failed,
+	})
 }
