@@ -21,7 +21,6 @@ import (
 )
 
 type Client interface {
-	GetBackupRemoteUploadURLs(ctx context.Context, backup string, size int64) (BackupRemoteUploadResponse, error)
 	GetServerRusticConfig(ctx context.Context, serverUuid string, backupType string) (RusticBackupRequest, error)
 	GetInstallationScript(ctx context.Context, uuid string) (InstallationScript, error)
 	GetServerConfiguration(ctx context.Context, uuid string) (ServerConfigurationResponse, error)

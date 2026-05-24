@@ -330,6 +330,79 @@ func (r *LocalRepository) DeleteSnapshot(ctx context.Context, id string) error {
 	return nil
 }
 
+// DeleteSnapshots forgets many snapshots with a SINGLE `forget … --prune`
+// invocation. Requested IDs that no longer exist are skipped (resolved via one
+// `snapshots --json` query) so a missing snapshot does not fail the batch.
+// Reuses the same 60s timeout treatment as DeleteSnapshot.
+func (r *LocalRepository) DeleteSnapshots(ctx context.Context, ids []string) error {
+	// Resolve which requested IDs still exist via a single snapshots query.
+	existing, err := r.filterExistingSnapshots(ctx, ids)
+	if err != nil {
+		return errors.Wrap(err, "failed to resolve snapshots before bulk delete")
+	}
+	if len(existing) == 0 {
+		r.logger.Info("no requested snapshots exist, nothing to delete")
+		return nil
+	}
+
+	// Create a timeout context for the batched deletion operation.
+	deleteCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	// forget <id1> <id2> … --prune --keep-delete 1d : one repack for all IDs.
+	args := []string{"forget"}
+	args = append(args, existing...)
+	args = append(args, "--prune", "--keep-delete", "1d")
+
+	cmd, err := r.buildCommand(deleteCtx, args...)
+	if err != nil {
+		return errors.Wrap(err, "failed to build batched delete command")
+	}
+
+	if _, err := cmd.CombinedOutput(); err != nil {
+		if deleteCtx.Err() == context.DeadlineExceeded {
+			r.logger.Error("batched snapshot deletion timed out")
+			return errors.New("batched snapshot deletion timed out after 60 seconds")
+		}
+		// Never expose raw rustic errors - they may contain credentials
+		r.logger.WithField("snapshot_count", len(existing)).WithError(err).Error("batched snapshot deletion failed")
+		return errors.New("failed to delete snapshots")
+	}
+
+	r.logger.WithField("snapshot_count", len(existing)).Info("batched snapshots deleted")
+	return nil
+}
+
+// filterExistingSnapshots returns the subset of ids that are still present in
+// the repository, using a SINGLE `snapshots --json` listing. Invalid IDs are
+// dropped. Any rustic/transport failure is surfaced as an error.
+func (r *LocalRepository) filterExistingSnapshots(ctx context.Context, ids []string) ([]string, error) {
+	snapshots, err := r.ListSnapshots(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	present := make(map[string]struct{}, len(snapshots))
+	for _, s := range snapshots {
+		present[s.ID] = struct{}{}
+	}
+
+	var existing []string
+	for _, id := range ids {
+		if !isValidSnapshotID(id) {
+			r.logger.WithField("snapshot_id", id).Warn("skipping invalid snapshot ID in bulk delete")
+			continue
+		}
+		if _, ok := present[id]; ok {
+			existing = append(existing, id)
+		} else {
+			r.logger.WithField("snapshot_id", id).Info("snapshot does not exist, skipping in bulk delete")
+		}
+	}
+
+	return existing, nil
+}
+
 // Prune reclaims disk space from snapshots that have been forgotten.
 // Used by the panel's scheduled / on-demand prune to clear chunks that
 // the per-delete `forget --prune --keep-delete 1d` left behind once their

@@ -30,7 +30,7 @@ func postServerBackup(c *gin.Context) {
 
 	// Validate adapter type
 	switch data.Adapter {
-	case backup.LocalBackupAdapter, backup.S3BackupAdapter, backup.RusticLocalAdapter, backup.RusticS3Adapter:
+	case backup.RusticLocalAdapter, backup.RusticS3Adapter:
 		// Valid adapter types
 	default:
 		c.JSON(http.StatusBadRequest, gin.H{
@@ -71,19 +71,11 @@ func postServerRestoreBackup(c *gin.Context) {
 	backupUuid := c.Param("backup")
 
 	var data struct {
-		Adapter           backup.AdapterType `binding:"required,oneof=elytra s3 rustic_local rustic_s3" json:"adapter"`
+		Adapter           backup.AdapterType `binding:"required,oneof=rustic_local rustic_s3" json:"adapter"`
 		TruncateDirectory bool               `json:"truncate_directory"`
 		DownloadUrl       string             `json:"download_url"`
 	}
 	if err := c.BindJSON(&data); err != nil {
-		return
-	}
-
-	// Validate S3 backup requirements
-	if data.Adapter == backup.S3BackupAdapter && data.DownloadUrl == "" {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "The download_url field is required when the backup adapter is set to S3.",
-		})
 		return
 	}
 
@@ -128,7 +120,7 @@ func deleteServerBackup(c *gin.Context) {
 
 	// Validate adapter type
 	switch backup.AdapterType(data.AdapterType) {
-	case backup.LocalBackupAdapter, backup.S3BackupAdapter, backup.RusticLocalAdapter, backup.RusticS3Adapter:
+	case backup.RusticLocalAdapter, backup.RusticS3Adapter:
 		// Valid adapter types
 	default:
 		c.JSON(http.StatusBadRequest, gin.H{

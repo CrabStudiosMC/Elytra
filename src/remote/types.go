@@ -152,11 +152,6 @@ type ProcessConfiguration struct {
 	ConfigurationFiles []parser.ConfigurationFile `json:"configs"`
 }
 
-type BackupRemoteUploadResponse struct {
-	Parts    []string `json:"parts"`
-	PartSize int64    `json:"part_size"`
-}
-
 // S3Credentials represents S3 credentials passed from the panel for rustic backups
 type S3Credentials struct {
 	AccessKeyID     string `json:"access_key_id"`

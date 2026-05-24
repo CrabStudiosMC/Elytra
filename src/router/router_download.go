@@ -3,7 +3,6 @@ package router
 import (
 	"bufio"
 	"net/http"
-	"os"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -43,30 +42,6 @@ func getDownloadBackup(c *gin.Context) {
 
 	// Check backup disk type from JWT token to determine how to handle download
 	switch token.BackupDisk {
-	case "elytra":
-		// Legacy Elytra backup - try local file system
-		b, st, err := backup.LocateLocal(client, token.BackupUuid)
-		if err != nil {
-			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
-				"error": "The requested backup was not found on this server.",
-			})
-			return
-		}
-
-		f, err := os.Open(b.Path())
-		if err != nil {
-			middleware.CaptureAndAbort(c, err)
-			return
-		}
-		defer f.Close()
-
-		c.Header("Content-Length", strconv.Itoa(int(st.Size())))
-		c.Header("Content-Disposition", "attachment; filename="+strconv.Quote(st.Name()))
-		c.Header("Content-Type", "application/octet-stream")
-
-		_, _ = bufio.NewReader(f).WriteTo(c.Writer)
-		return
-
 	case "rustic_local", "rustic_s3":
 		// Rustic backup - get configuration and locate backup
 		rusticConfig, err := client.GetServerRusticConfig(c.Request.Context(), token.ServerUuid, token.RepositoryType)
@@ -137,25 +112,6 @@ func getDownloadBackup(c *gin.Context) {
 		return
 
 	default:
-		// Try legacy approach for backwards compatibility if backup disk is not specified
-		b, st, err := backup.LocateLocal(client, token.BackupUuid)
-		if err == nil {
-			// Legacy local backup found, serve it directly
-			f, err := os.Open(b.Path())
-			if err != nil {
-				middleware.CaptureAndAbort(c, err)
-				return
-			}
-			defer f.Close()
-
-			c.Header("Content-Length", strconv.Itoa(int(st.Size())))
-			c.Header("Content-Disposition", "attachment; filename="+strconv.Quote(st.Name()))
-			c.Header("Content-Type", "application/octet-stream")
-
-			_, _ = bufio.NewReader(f).WriteTo(c.Writer)
-			return
-		}
-
 		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
 			"error": "The requested backup was not found on this server.",
 		})

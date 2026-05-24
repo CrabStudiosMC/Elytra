@@ -11,7 +11,6 @@ import (
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
-	"github.com/mholt/archives"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/pyrohost/elytra/src/config"
@@ -19,17 +18,9 @@ import (
 	"github.com/pyrohost/elytra/src/server/filesystem"
 )
 
-var format = archives.CompressedArchive{
-	Compression: archives.Gz{},
-	Archival:    archives.Tar{},
-	Extraction:  archives.Tar{},
-}
-
 type AdapterType string
 
 const (
-	LocalBackupAdapter AdapterType = "elytra"
-	S3BackupAdapter    AdapterType = "s3"
 	RusticLocalAdapter AdapterType = "rustic_local"
 	RusticS3Adapter    AdapterType = "rustic_s3"
 )

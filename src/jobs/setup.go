@@ -27,4 +27,8 @@ func SetupJobs(manager *Manager, serverManager *server.Manager, client remote.Cl
 		return NewBackupPruneJob(data, serverManager, client)
 	})
 
+	manager.RegisterJobType("backup_bulk_delete", func(data map[string]interface{}) (Job, error) {
+		return NewBackupBulkDeleteJob(data, serverManager, client)
+	})
+
 }

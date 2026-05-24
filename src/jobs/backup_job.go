@@ -3,7 +3,6 @@ package jobs
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"strings"
 	"time"
 
@@ -72,7 +71,7 @@ func NewBackupCreateJob(data map[string]interface{}, serverManager *server.Manag
 
 	adapterType, _ := data["adapter_type"].(string)
 	if adapterType == "" {
-		adapterType = "elytra" // default
+		adapterType = "rustic_local" // default
 	}
 
 	ignore, _ := data["ignore"].(string)
@@ -217,10 +216,6 @@ func (j *BackupCreateJob) Execute(ctx context.Context, reporter ProgressReporter
 
 	var adapter backup.BackupInterface
 	switch backup.AdapterType(j.adapterType) {
-	case backup.LocalBackupAdapter:
-		adapter = backup.NewLocal(j.client, j.backupUUID, j.ignore)
-	case backup.S3BackupAdapter:
-		adapter = backup.NewS3(j.client, j.backupUUID, j.ignore)
 	case backup.RusticLocalAdapter:
 		rusticConfig, err := j.client.GetServerRusticConfig(ctx, s.ID(), "local")
 		if err != nil {
@@ -373,12 +368,6 @@ func (j *BackupDeleteJob) Execute(ctx context.Context, reporter ProgressReporter
 	logger.Info("executing backup delete job")
 
 	switch backup.AdapterType(j.adapterType) {
-	case backup.LocalBackupAdapter:
-		return j.deleteLocalBackup(ctx, reporter, logger)
-
-	case backup.S3BackupAdapter:
-		return j.deleteS3Backup(ctx, reporter, logger)
-
 	case backup.RusticLocalAdapter:
 		return j.deleteRusticLocalBackup(ctx, reporter, s, logger)
 
@@ -388,50 +377,6 @@ func (j *BackupDeleteJob) Execute(ctx context.Context, reporter ProgressReporter
 	default:
 		return nil, errors.New("unsupported backup adapter type: " + j.adapterType)
 	}
-}
-
-// deleteLocalBackup deletes a local backup
-func (j *BackupDeleteJob) deleteLocalBackup(ctx context.Context, reporter ProgressReporter, logger *log.Entry) (map[string]interface{}, error) {
-	reporter.ReportProgress(30, "Locating local backup...")
-
-	b, _, err := backup.LocateLocal(j.client, j.backupUUID)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to locate local backup")
-	}
-
-	reporter.ReportProgress(70, "Deleting local backup...")
-
-	if removeErr := b.Remove(); removeErr != nil {
-		return nil, errors.Wrap(removeErr, "failed to delete local backup")
-	}
-
-	reporter.ReportProgress(100, "Backup deleted successfully")
-
-	logger.Info("successfully deleted local backup")
-	return map[string]interface{}{
-		"deleted":    true,
-		"type":       "local",
-		"successful": true,
-	}, nil
-}
-
-// deleteS3Backup deletes an S3 backup
-func (j *BackupDeleteJob) deleteS3Backup(ctx context.Context, reporter ProgressReporter, logger *log.Entry) (map[string]interface{}, error) {
-	reporter.ReportProgress(30, "Deleting S3 backup...")
-
-	s3Backup := backup.NewS3(j.client, j.backupUUID, "")
-	if removeErr := s3Backup.Remove(); removeErr != nil {
-		return nil, errors.Wrap(removeErr, "failed to delete S3 backup")
-	}
-
-	reporter.ReportProgress(100, "Backup deleted successfully")
-
-	logger.Info("successfully deleted S3 backup")
-	return map[string]interface{}{
-		"deleted":    true,
-		"type":       "s3",
-		"successful": true,
-	}, nil
 }
 
 // deleteRusticLocalBackup deletes a rustic local backup
@@ -757,55 +702,16 @@ func (j *BackupRestoreJob) Execute(ctx context.Context, reporter ProgressReporte
 	logger.WithField("adapter_type", j.adapterType).Info("determining backup adapter type for restoration")
 
 	switch backup.AdapterType(j.adapterType) {
-	case backup.LocalBackupAdapter:
-		logger.Info("calling restoreLocalBackup")
-		return j.restoreLocalBackup(ctx, reporter, s, logger)
 	case backup.RusticLocalAdapter:
 		logger.Info("calling restoreRusticBackup with local adapter")
 		return j.restoreRusticBackup(ctx, reporter, s, "local", logger)
 	case backup.RusticS3Adapter:
 		logger.Info("calling restoreRusticBackup with s3 adapter")
 		return j.restoreRusticBackup(ctx, reporter, s, "s3", logger)
-	case backup.S3BackupAdapter:
-		logger.Info("calling restoreS3Backup")
-		return j.restoreS3Backup(ctx, reporter, s, logger)
 	default:
 		logger.WithField("adapter_type", j.adapterType).Error("unsupported backup adapter type")
 		return nil, errors.New("unsupported backup adapter for restore: " + j.adapterType)
 	}
-}
-
-// restoreLocalBackup restores a local backup
-func (j *BackupRestoreJob) restoreLocalBackup(ctx context.Context, reporter ProgressReporter, s *server.Server, logger *log.Entry) (map[string]interface{}, error) {
-	reporter.ReportProgress(50, "Locating local backup...")
-
-	b, _, err := backup.LocateLocal(j.client, j.backupUUID)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to locate local backup")
-	}
-
-	reporter.ReportProgress(60, "Starting restoration process...")
-
-	logger.Info("starting restoration process for local backup")
-	if err := s.RestoreBackup(b, nil); err != nil {
-		logger.WithError(err).Error("failed to restore local backup")
-		return nil, errors.Wrap(err, "failed to restore local backup")
-	}
-
-	reporter.ReportProgress(95, "Publishing completion events...")
-
-	s.Events().Publish(server.DaemonMessageEvent, "Completed server restoration from local backup.")
-	s.Events().Publish(server.BackupRestoreCompletedEvent, "")
-
-	reporter.ReportProgress(100, "Backup restored successfully")
-
-	logger.Info("completed server restoration from local backup")
-
-	return map[string]interface{}{
-		"restored":   true,
-		"type":       "local",
-		"successful": true,
-	}, nil
 }
 
 // restoreRusticBackup restores a rustic backup (local or S3)
@@ -853,122 +759,6 @@ func (j *BackupRestoreJob) restoreRusticBackup(ctx context.Context, reporter Pro
 	return map[string]interface{}{
 		"restored":   true,
 		"type":       "rustic_" + backupType,
-		"successful": true,
-	}, nil
-}
-
-// restoreS3Backup restores an S3 backup
-func (j *BackupRestoreJob) restoreS3Backup(ctx context.Context, reporter ProgressReporter, s *server.Server, logger *log.Entry) (map[string]interface{}, error) {
-	logger.WithField("download_url", j.downloadURL).Info("starting S3 backup restoration")
-	reporter.ReportProgress(50, "Downloading S3 backup...")
-
-	if j.downloadURL == "" {
-		logger.Error("download URL is empty for S3 backup restoration")
-		return nil, errors.New("download URL is required for S3 backup restoration")
-	}
-
-	logger.Info("download URL validation passed, proceeding with S3 restoration")
-
-	// Create HTTP client with context
-	httpClient := &http.Client{
-		Timeout: 30 * time.Minute, // Large timeout for backup downloads
-	}
-
-	logger.Info("downloading backup from S3 location")
-	reporter.ReportProgress(60, "Establishing connection to S3...")
-
-	// Create request with context for cancellation support
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, j.downloadURL, nil)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to create download request")
-	}
-
-	reporter.ReportProgress(70, "Downloading backup archive...")
-
-	res, err := httpClient.Do(req)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to download backup")
-	}
-	defer res.Body.Close()
-
-	// Validate HTTP response status
-	if res.StatusCode != http.StatusOK {
-		return nil, errors.Errorf("failed to download backup: HTTP %d %s", res.StatusCode, res.Status)
-	}
-
-	// Validate content type
-	contentType := res.Header.Get("Content-Type")
-	if contentType != "" && !strings.Contains(contentType, "application/x-gzip") && !strings.Contains(contentType, "application/gzip") && !strings.Contains(contentType, "application/octet-stream") {
-		return nil, errors.Errorf("unsupported content type: %s (expected gzip)", contentType)
-	}
-
-	reporter.ReportProgress(80, "Starting file restoration...")
-
-	logger.Info("starting restoration process for S3 backup")
-
-	// Log server state before restoration
-	serverState := s.Environment.State()
-	logger.WithField("server_state", serverState).Info("server state before restoration")
-
-	// Create a timeout context for the restoration operation
-	restoreCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-	defer cancel()
-
-	// Use a channel to handle the restoration with timeout
-	type restoreResult struct {
-		err error
-	}
-
-	resultChan := make(chan restoreResult, 1)
-
-	go func() {
-		s3Backup := backup.NewS3(j.client, j.backupUUID, "")
-
-		// Create a context-aware restoration by monitoring the context
-		err := func() error {
-			// Check if context is cancelled before starting
-			select {
-			case <-restoreCtx.Done():
-				logger.Info("restoration context cancelled before starting")
-				return restoreCtx.Err()
-			default:
-			}
-
-			logger.Info("calling RestoreBackup with S3 data stream")
-
-			// Perform the restoration
-			return s.RestoreBackup(s3Backup, res.Body)
-		}()
-
-		logger.WithError(err).Info("RestoreBackup completed")
-		resultChan <- restoreResult{err: err}
-	}()
-
-	// Wait for either completion or timeout
-	select {
-	case result := <-resultChan:
-		if result.err != nil {
-			logger.WithError(result.err).Error("failed to restore S3 backup")
-			return nil, errors.Wrap(result.err, "failed to restore S3 backup")
-		}
-		logger.Info("S3 backup restoration completed successfully")
-	case <-restoreCtx.Done():
-		logger.Error("S3 backup restoration timed out after 30 minutes")
-		return nil, errors.New("S3 backup restoration timed out after 30 minutes")
-	}
-
-	reporter.ReportProgress(95, "Publishing completion events...")
-
-	s.Events().Publish(server.DaemonMessageEvent, "Completed server restoration from S3 backup.")
-	s.Events().Publish(server.BackupRestoreCompletedEvent, "")
-
-	reporter.ReportProgress(100, "Backup restored successfully")
-
-	logger.Info("completed server restoration from S3 backup")
-
-	return map[string]interface{}{
-		"restored":   true,
-		"type":       "s3",
 		"successful": true,
 	}, nil
 }
@@ -1060,7 +850,6 @@ func (j *BackupDeleteAllJob) Execute(ctx context.Context, reporter ProgressRepor
 			backupUUID, _ := backupData["uuid"].(string)
 			adapter, _ := backupData["adapter"].(string)
 			snapshotID, _ := backupData["snapshot_id"].(string)
-			checksum, _ := backupData["checksum"].(string)
 
 			progress := 10 + (40 * (i + 1) / len(j.backups))
 			reporter.ReportProgress(progress, fmt.Sprintf("Deleting backup %d of %d...", i+1, len(j.backups)))
@@ -1074,57 +863,43 @@ func (j *BackupDeleteAllJob) Execute(ctx context.Context, reporter ProgressRepor
 			var deleteErr error
 			adapterType := backup.AdapterType(adapter)
 
-			// Handle local backup types (elytra, wings, or local)
-			if adapterType == backup.LocalBackupAdapter || adapter == "wings" || adapter == "elytra" {
-				b, _, err := backup.LocateLocal(j.client, backupUUID)
-				if err != nil {
-					deleteErr = errors.Wrap(err, "failed to locate local backup")
-				} else {
-					deleteErr = b.Remove()
-				}
-			} else {
-				switch adapterType {
-				case backup.S3BackupAdapter:
-					s3Backup := backup.NewS3(j.client, backupUUID, checksum)
-					deleteErr = s3Backup.Remove()
-
-				case backup.RusticLocalAdapter:
-					if snapshotID != "" {
-						rusticConfig, err := j.client.GetServerRusticConfig(ctx, s.ID(), "local")
+			switch adapterType {
+			case backup.RusticLocalAdapter:
+				if snapshotID != "" {
+					rusticConfig, err := j.client.GetServerRusticConfig(ctx, s.ID(), "local")
+					if err != nil {
+						deleteErr = errors.Wrap(err, "failed to get rustic local config")
+					} else {
+						rusticBackup, err := backup.LocateRusticBySnapshotID(j.client, s.ID(), snapshotID, "local", nil, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
 						if err != nil {
-							deleteErr = errors.Wrap(err, "failed to get rustic local config")
+							deleteErr = errors.Wrap(err, "failed to locate rustic local backup")
 						} else {
-							rusticBackup, err := backup.LocateRusticBySnapshotID(j.client, s.ID(), snapshotID, "local", nil, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
-							if err != nil {
-								deleteErr = errors.Wrap(err, "failed to locate rustic local backup")
-							} else {
-								deleteErr = rusticBackup.Remove()
-								rusticBackup.Close()
-							}
+							deleteErr = rusticBackup.Remove()
+							rusticBackup.Close()
 						}
 					}
-
-				case backup.RusticS3Adapter:
-					if snapshotID != "" {
-						rusticS3Config, err := j.client.GetServerRusticConfig(ctx, s.ID(), "s3")
-						if err != nil {
-							deleteErr = errors.Wrap(err, "failed to get rustic S3 config")
-						} else if rusticS3Config.S3Credentials != nil {
-							rusticBackup, err := backup.LocateRusticBySnapshotID(j.client, s.ID(), snapshotID, "s3", rusticS3Config.S3Credentials, rusticS3Config.RepositoryPassword, "")
-							if err != nil {
-								deleteErr = errors.Wrap(err, "failed to locate rustic S3 backup")
-							} else {
-								deleteErr = rusticBackup.Remove()
-								rusticBackup.Close()
-							}
-						}
-					}
-
-				default:
-					backupLogger.Warn("unsupported adapter type, skipping")
-					failedCount++
-					continue
 				}
+
+			case backup.RusticS3Adapter:
+				if snapshotID != "" {
+					rusticS3Config, err := j.client.GetServerRusticConfig(ctx, s.ID(), "s3")
+					if err != nil {
+						deleteErr = errors.Wrap(err, "failed to get rustic S3 config")
+					} else if rusticS3Config.S3Credentials != nil {
+						rusticBackup, err := backup.LocateRusticBySnapshotID(j.client, s.ID(), snapshotID, "s3", rusticS3Config.S3Credentials, rusticS3Config.RepositoryPassword, "")
+						if err != nil {
+							deleteErr = errors.Wrap(err, "failed to locate rustic S3 backup")
+						} else {
+							deleteErr = rusticBackup.Remove()
+							rusticBackup.Close()
+						}
+					}
+				}
+
+			default:
+				backupLogger.Warn("unsupported adapter type, skipping")
+				failedCount++
+				continue
 			}
 
 			if deleteErr != nil {
@@ -1412,5 +1187,320 @@ func (j *BackupPruneJob) openRepository(ctx context.Context, serverID string, ad
 		})
 	default:
 		return nil, errors.New("unsupported adapter for prune: " + string(adapterType))
+	}
+}
+
+// bulkDeleteBackup is a single backup entry within a bulk delete group.
+type bulkDeleteBackup struct {
+	backupUUID string
+	snapshotID string
+}
+
+// bulkDeleteGroup is a set of backups pre-grouped by adapter/repo by the panel.
+type bulkDeleteGroup struct {
+	adapterType string
+	backups     []bulkDeleteBackup
+}
+
+// BackupBulkDeleteJob forgets many rustic snapshots with ONE
+// `forget … --prune` per repository instead of N separate delete jobs.
+type BackupBulkDeleteJob struct {
+	id            string
+	serverID      string
+	groups        []bulkDeleteGroup
+	progress      int
+	message       string
+	serverManager *server.Manager
+	client        remote.Client
+}
+
+// NewBackupBulkDeleteJob creates a new bulk backup deletion job from the
+// panel's grouped payload (see the cross-repo contract).
+func NewBackupBulkDeleteJob(data map[string]interface{}, serverManager *server.Manager, client remote.Client) (Job, error) {
+	serverID, ok := data["server_id"].(string)
+	if !ok || serverID == "" {
+		return nil, fmt.Errorf("server_id is required")
+	}
+
+	groupsData, ok := data["groups"].([]interface{})
+	if !ok {
+		return nil, fmt.Errorf("groups is required")
+	}
+
+	var groups []bulkDeleteGroup
+	for _, g := range groupsData {
+		groupMap, ok := g.(map[string]interface{})
+		if !ok {
+			continue
+		}
+
+		adapterType, _ := groupMap["adapter_type"].(string)
+		if adapterType == "" {
+			return nil, fmt.Errorf("adapter_type is required for each group")
+		}
+
+		backupsData, _ := groupMap["backups"].([]interface{})
+		var backups []bulkDeleteBackup
+		for _, b := range backupsData {
+			backupMap, ok := b.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			backupUUID, _ := backupMap["backup_uuid"].(string)
+			snapshotID, _ := backupMap["snapshot_id"].(string)
+			if backupUUID == "" {
+				continue
+			}
+			backups = append(backups, bulkDeleteBackup{
+				backupUUID: backupUUID,
+				snapshotID: snapshotID,
+			})
+		}
+
+		// Skip empty groups - nothing to forget for this adapter.
+		if len(backups) == 0 {
+			continue
+		}
+
+		groups = append(groups, bulkDeleteGroup{
+			adapterType: adapterType,
+			backups:     backups,
+		})
+	}
+
+	return &BackupBulkDeleteJob{
+		id:            uuid.New().String(),
+		serverID:      serverID,
+		groups:        groups,
+		progress:      0,
+		message:       "Bulk backup deletion queued",
+		serverManager: serverManager,
+		client:        client,
+	}, nil
+}
+
+// Job interface implementation
+func (j *BackupBulkDeleteJob) GetID() string      { return j.id }
+func (j *BackupBulkDeleteJob) GetType() string    { return "backup_bulk_delete" }
+func (j *BackupBulkDeleteJob) GetProgress() int   { return j.progress }
+func (j *BackupBulkDeleteJob) GetMessage() string { return j.message }
+
+// WebSocketJob interface implementation
+func (j *BackupBulkDeleteJob) GetServerID() string           { return j.serverID }
+func (j *BackupBulkDeleteJob) GetWebSocketEventType() string { return "backup.status" }
+func (j *BackupBulkDeleteJob) GetWebSocketEventData() map[string]interface{} {
+	return map[string]interface{}{
+		"operation": "bulk_delete",
+	}
+}
+
+func (j *BackupBulkDeleteJob) Validate() error {
+	if j.serverID == "" {
+		return fmt.Errorf("server_id is required")
+	}
+	if len(j.groups) == 0 {
+		return fmt.Errorf("at least one non-empty group is required")
+	}
+	for _, group := range j.groups {
+		adapterType := backup.AdapterType(group.adapterType)
+		if adapterType != backup.RusticLocalAdapter && adapterType != backup.RusticS3Adapter {
+			return fmt.Errorf("unsupported adapter_type for bulk delete: %s", group.adapterType)
+		}
+	}
+	return nil
+}
+
+func (j *BackupBulkDeleteJob) Execute(ctx context.Context, reporter ProgressReporter) (interface{}, error) {
+	logger := log.WithFields(log.Fields{
+		"job_id":      j.id,
+		"server_id":   j.serverID,
+		"group_count": len(j.groups),
+	})
+
+	reporter.ReportProgress(5, "Locating server...")
+
+	s, exists := j.serverManager.Get(j.serverID)
+	if !exists {
+		return nil, errors.New("server not found: " + j.serverID)
+	}
+
+	// Acquire the backup lock ONCE for the whole batch (serialize per server).
+	j.serverManager.AcquireBackupLock(j.serverID)
+	defer j.serverManager.ReleaseBackupLock(j.serverID)
+
+	logger.Debug("acquired backup operation lock for server")
+	logger.Info("executing bulk backup delete job")
+
+	// Per-uuid results reported back to the panel per the cross-repo contract.
+	results := make([]map[string]interface{}, 0)
+	successfulCount := 0
+	failedCount := 0
+
+	totalGroups := len(j.groups)
+	for i, group := range j.groups {
+		// Spread group progress across 10..90.
+		baseProgress := 10 + (80 * i / totalGroups)
+		reporter.ReportProgress(baseProgress, fmt.Sprintf("Deleting %d backup(s) via %s...", len(group.backups), group.adapterType))
+
+		groupLogger := logger.WithFields(log.Fields{
+			"adapter":      group.adapterType,
+			"backup_count": len(group.backups),
+		})
+
+		// Collect snapshot IDs to forget for this group, and a uuid->snapshot map
+		// for events. Backups without a snapshot ID cannot be forgotten in rustic
+		// (e.g. failed backups); treat them as already gone / successful cleanup.
+		var snapshotIDs []string
+		for _, b := range group.backups {
+			if b.snapshotID != "" {
+				snapshotIDs = append(snapshotIDs, b.snapshotID)
+			}
+		}
+
+		repository, repoErr := j.openRepository(ctx, s.ID(), backup.AdapterType(group.adapterType))
+		if repoErr != nil {
+			// Whole group fails - mark every uuid in it failed and continue.
+			groupLogger.WithError(repoErr).Error("failed to open repository for group")
+			for _, b := range group.backups {
+				results = append(results, j.emitBackupResult(s, b.backupUUID, group.adapterType, false, repoErr.Error()))
+				failedCount++
+			}
+			continue
+		}
+
+		var deleteErr error
+		if len(snapshotIDs) > 0 {
+			deleteErr = repository.DeleteSnapshots(ctx, snapshotIDs)
+		}
+
+		if deleteErr != nil {
+			groupLogger.WithError(deleteErr).Error("batched forget failed for group")
+			for _, b := range group.backups {
+				results = append(results, j.emitBackupResult(s, b.backupUUID, group.adapterType, false, deleteErr.Error()))
+				failedCount++
+			}
+			repository.Close()
+			continue
+		}
+
+		// Success for the whole batch - mark every uuid successful.
+		for _, b := range group.backups {
+			results = append(results, j.emitBackupResult(s, b.backupUUID, group.adapterType, true, ""))
+			successfulCount++
+		}
+
+		// GetRepositorySize ONCE at the end of the group.
+		sizeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		repoSize, sizeErr := repository.GetRepositorySize(sizeCtx)
+		cancel()
+		if sizeErr != nil {
+			groupLogger.WithError(sizeErr).Warn("failed to get repository size after bulk delete")
+		} else {
+			groupLogger.WithField("repository_size_bytes", repoSize).Info("repository size retrieved after bulk delete")
+		}
+
+		repository.Close()
+	}
+
+	reporter.ReportProgress(100, fmt.Sprintf("Bulk delete complete: %d succeeded, %d failed", successfulCount, failedCount))
+
+	logger.WithFields(log.Fields{
+		"successful_count": successfulCount,
+		"failed_count":     failedCount,
+	}).Info("bulk backup delete job complete")
+
+	// The job manager spreads this result map into both the panel completion
+	// notification and the job's WebSocket event, so the contract's "backups"
+	// list rides the standard completion envelope.
+	return map[string]interface{}{
+		"operation":        "bulk_delete",
+		"successful":       failedCount == 0,
+		"successful_count": successfulCount,
+		"failed_count":     failedCount,
+		"backups":          results,
+	}, nil
+}
+
+// emitBackupResult publishes a per-uuid backup.status WebSocket event mirroring
+// the single backup_delete job's completion event, and returns the per-uuid
+// entry for the contract's completion "backups" list.
+func (j *BackupBulkDeleteJob) emitBackupResult(s *server.Server, backupUUID, adapterType string, successful bool, errMsg string) map[string]interface{} {
+	status := string(StatusCompleted)
+	message := "Backup deleted successfully"
+	if !successful {
+		status = string(StatusFailed)
+		message = "Backup deletion failed"
+	}
+
+	// Mirror the single backup_delete job's terminal backup.status event so the
+	// panel UI's per-row delete toasts resolve identically (operation "delete").
+	eventData := map[string]interface{}{
+		"job_id":      j.id,
+		"job_type":    j.GetType(),
+		"status":      status,
+		"progress":    100,
+		"message":     message,
+		"timestamp":   time.Now().Unix(),
+		"backup_uuid": backupUUID,
+		"operation":   "delete",
+		"adapter":     adapterType,
+		"deleted":     successful,
+		"successful":  successful,
+	}
+	if errMsg != "" {
+		eventData["error"] = errMsg
+	}
+
+	s.Events().Publish("backup.status", eventData)
+
+	result := map[string]interface{}{
+		"backup_uuid": backupUUID,
+		"successful":  successful,
+	}
+	if errMsg != "" {
+		result["error"] = errMsg
+	}
+	return result
+}
+
+// openRepository builds the right rustic repository for the given adapter
+// using the server's stored rustic config (password, path, S3 creds).
+func (j *BackupBulkDeleteJob) openRepository(ctx context.Context, serverID string, adapterType backup.AdapterType) (backup.Repository, error) {
+	switch adapterType {
+	case backup.RusticLocalAdapter:
+		cfg, err := j.client.GetServerRusticConfig(ctx, serverID, "local")
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to get server rustic config")
+		}
+		return backup.NewLocalRepository(backup.Config{
+			ServerUUID: serverID,
+			Password:   cfg.RepositoryPassword,
+			BackupType: "local",
+			LocalPath:  cfg.RepositoryPath,
+		})
+	case backup.RusticS3Adapter:
+		cfg, err := j.client.GetServerRusticConfig(ctx, serverID, "s3")
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to get server rustic S3 config")
+		}
+		if cfg.S3Credentials == nil {
+			return nil, errors.New("rustic S3 credentials not configured")
+		}
+		return backup.NewS3Repository(backup.Config{
+			ServerUUID: serverID,
+			Password:   cfg.RepositoryPassword,
+			BackupType: "s3",
+			S3Config: &backup.S3Config{
+				Bucket:          cfg.S3Credentials.Bucket,
+				Region:          cfg.S3Credentials.Region,
+				Endpoint:        cfg.S3Credentials.Endpoint,
+				AccessKeyID:     cfg.S3Credentials.AccessKeyID,
+				SecretAccessKey: cfg.S3Credentials.SecretAccessKey,
+				SessionToken:    cfg.S3Credentials.SessionToken,
+				ForcePathStyle:  cfg.S3Credentials.ForcePathStyle,
+			},
+		})
+	default:
+		return nil, errors.New("unsupported adapter for bulk delete: " + string(adapterType))
 	}
 }

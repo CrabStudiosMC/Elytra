@@ -455,6 +455,140 @@ func (r *S3Repository) deleteSnapshotWithTimeout(ctx context.Context, id string,
 	}
 }
 
+// DeleteSnapshots forgets many snapshots with a SINGLE `forget … --prune`
+// invocation. Requested IDs that no longer exist are skipped (resolved via one
+// `snapshots --json` query) so a missing snapshot does not fail the batch. The
+// forget itself reuses the same retry/timeout treatment as DeleteSnapshot.
+func (r *S3Repository) DeleteSnapshots(ctx context.Context, ids []string) error {
+	// Resolve which requested IDs still exist via a single snapshots query.
+	existing, err := r.filterExistingSnapshots(ctx, ids)
+	if err != nil {
+		return errors.Wrap(err, "failed to resolve snapshots before bulk delete")
+	}
+	if len(existing) == 0 {
+		r.logger.Info("no requested snapshots exist, nothing to delete")
+		return nil
+	}
+
+	// Try the batched forget+prune up to 3 times with 3-minute timeouts.
+	// Pruning requires scanning the repository and deleting unreferenced S3
+	// blobs which can take time; mirrors DeleteSnapshot's retry treatment.
+	maxRetries := 3
+	timeout := 3 * time.Minute
+
+	for attempt := 1; attempt <= maxRetries; attempt++ {
+		r.logger.WithFields(log.Fields{
+			"snapshot_count": len(existing),
+			"attempt":        attempt,
+			"max_retries":    maxRetries,
+			"timeout":        timeout,
+		}).Info("attempting batched S3 snapshot deletion with pruning")
+
+		err := r.deleteSnapshotsWithTimeout(ctx, existing, timeout)
+		if err == nil {
+			r.logger.WithField("snapshot_count", len(existing)).Info("batched S3 snapshots deleted successfully")
+			return nil
+		}
+
+		// Retry only on timeout, same as the single-delete path.
+		if strings.Contains(err.Error(), "timed out") && attempt < maxRetries {
+			r.logger.WithFields(log.Fields{
+				"attempt": attempt,
+				"error":   err.Error(),
+			}).Warn("batched deletion attempt timed out, retrying")
+			continue
+		}
+
+		r.logger.WithFields(log.Fields{
+			"attempt": attempt,
+			"error":   err.Error(),
+		}).Error("batched deletion attempt failed")
+
+		if attempt == maxRetries {
+			return errors.Wrapf(err, "failed to delete snapshots after %d attempts", maxRetries)
+		}
+	}
+
+	return errors.New("batched deletion failed after all retry attempts")
+}
+
+// filterExistingSnapshots returns the subset of ids that are still present in
+// the repository, using a SINGLE `snapshots --json` listing. Invalid IDs are
+// dropped. Any rustic/transport failure is surfaced as an error.
+func (r *S3Repository) filterExistingSnapshots(ctx context.Context, ids []string) ([]string, error) {
+	snapshots, err := r.ListSnapshots(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	present := make(map[string]struct{}, len(snapshots))
+	for _, s := range snapshots {
+		present[s.ID] = struct{}{}
+	}
+
+	var existing []string
+	for _, id := range ids {
+		if !isValidSnapshotID(id) {
+			r.logger.WithField("snapshot_id", id).Warn("skipping invalid snapshot ID in bulk delete")
+			continue
+		}
+		if _, ok := present[id]; ok {
+			existing = append(existing, id)
+		} else {
+			r.logger.WithField("snapshot_id", id).Info("snapshot does not exist, skipping in bulk delete")
+		}
+	}
+
+	return existing, nil
+}
+
+// deleteSnapshotsWithTimeout performs a single batched deletion attempt with
+// the specified timeout. Mirrors deleteSnapshotWithTimeout but passes multiple
+// snapshot IDs so rustic runs the repack ONCE after forgetting all of them.
+func (r *S3Repository) deleteSnapshotsWithTimeout(ctx context.Context, ids []string, timeout time.Duration) error {
+	deleteCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	// forget <id1> <id2> … --prune --keep-delete 1d : one repack for all IDs.
+	args := []string{"forget"}
+	args = append(args, ids...)
+	args = append(args, "--prune", "--keep-delete", "1d")
+
+	cmd, err := r.buildCommand(deleteCtx, args...)
+	if err != nil {
+		return errors.Wrap(err, "failed to build batched delete command")
+	}
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		return errors.Wrap(err, "failed to start batched delete command")
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			// Never expose raw rustic errors - they may contain credentials
+			r.logger.WithField("snapshot_count", len(ids)).WithError(err).Error("batched snapshot deletion failed")
+			return errors.New("failed to delete snapshots")
+		}
+		return nil
+	case <-deleteCtx.Done():
+		if cmd.Process != nil {
+			cmd.Process.Kill()
+		}
+		r.logger.Error("batched snapshot deletion timed out")
+		return errors.Errorf("batched snapshot deletion timed out after %v", timeout)
+	}
+}
+
 // Prune reclaims space from snapshots that were forgotten by previous
 // `forget --prune --keep-delete 1d` calls but whose chunks are still on the
 // bucket. Uses a longer timeout than local because S3 prune is network-bound.

@@ -86,6 +86,11 @@ type Repository interface {
 	GetSnapshot(ctx context.Context, id string) (*Snapshot, error)
 	ListSnapshots(ctx context.Context, filter map[string]string) ([]*Snapshot, error)
 	DeleteSnapshot(ctx context.Context, id string) error
+	// DeleteSnapshots forgets multiple snapshots in a single rustic invocation
+	// (one `forget … --prune` per repository) instead of one call per ID.
+	// IDs that no longer exist are skipped gracefully rather than failing the
+	// whole batch.
+	DeleteSnapshots(ctx context.Context, ids []string) error
 
 	// Data operations
 	RestoreSnapshot(ctx context.Context, snapshotID string, targetPath string, sourcePath string) error

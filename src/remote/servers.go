@@ -146,19 +146,6 @@ func (c *client) ValidateSftpCredentials(ctx context.Context, request SftpAuthRe
 	return auth, nil
 }
 
-func (c *client) GetBackupRemoteUploadURLs(ctx context.Context, backup string, size int64) (BackupRemoteUploadResponse, error) {
-	var data BackupRemoteUploadResponse
-	res, err := c.Get(ctx, fmt.Sprintf("/backups/%s", backup), q{"size": strconv.FormatInt(size, 10)})
-	if err != nil {
-		return data, err
-	}
-	defer res.Body.Close()
-	if err := res.BindJSON(&data); err != nil {
-		return data, err
-	}
-	return data, nil
-}
-
 func (c *client) GetServerRusticConfig(ctx context.Context, serverUuid string, backupType string) (RusticBackupRequest, error) {
 	var data RusticBackupRequest
 	res, err := c.Get(ctx, fmt.Sprintf("/servers/%s/rustic-config", serverUuid), q{"type": backupType})
