@@ -90,21 +90,55 @@ func (fs *UnixFS) Chmodat(dirfd int, name string, mode FileMode) error {
 }
 
 func (fs *UnixFS) fchmodat(op string, dirfd int, name string, mode FileMode) error {
-	// Pass AT_SYMLINK_NOFOLLOW so that a symlink planted in the path cannot be
-	// used to redirect the mode change onto a file outside of the sandbox.
-	return ensurePathError(unix.Fchmodat(dirfd, name, uint32(mode), AT_SYMLINK_NOFOLLOW), op, name)
+	// Never follow a final-component symlink when changing a file's mode. A
+	// symlink planted inside the server directory could otherwise point at a
+	// file on the host, and following it would let a user change permissions on
+	// files outside of their container (GHSA-rhq6-9rgh-v45c).
+	//
+	// Linux's fchmodat(2) ignores AT_SYMLINK_NOFOLLOW; the x/sys wrapper instead
+	// routes to fchmodat2(2) (Linux >= 6.6) and returns EOPNOTSUPP/ENOSYS when it
+	// is unavailable. To keep chmod working on older kernels while still never
+	// following a symlink, fall back to a race-free open of the leaf with
+	// O_PATH|O_NOFOLLOW and chmod the pinned inode through /proc/self/fd; a
+	// symlink leaf then resolves to its own inode and the chmod fails harmlessly
+	// instead of touching the link target.
+	err := unix.Fchmodat(dirfd, name, uint32(mode), AT_SYMLINK_NOFOLLOW)
+	if errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOSYS) {
+		err = fs.fchmodatNoFollow(dirfd, name, mode)
+	}
+	return ensurePathError(err, op, name)
+}
+
+// fchmodatNoFollow changes a file's mode without following a final-component
+// symlink, for kernels that lack fchmodat2(2). It opens the leaf with
+// O_PATH|O_NOFOLLOW, which does not traverse a trailing symlink: a regular file
+// yields a descriptor to that file, while a symlink yields a descriptor to the
+// symlink's own inode (not its target). The mode is then applied through the
+// /proc/self/fd magic symlink (fchmod(2) cannot operate on an O_PATH descriptor
+// directly). For a regular file this changes its mode; for a symlink the chmod
+// targets the symlink inode and fails with EOPNOTSUPP, so the link target on the
+// host is never modified. Because the descriptor pins the opened inode before
+// the mode change, there is no symlink-swap race.
+func (fs *UnixFS) fchmodatNoFollow(dirfd int, name string, mode FileMode) error {
+	fd, err := unix.Openat(dirfd, name, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	return unix.Fchmodat(unix.AT_FDCWD, "/proc/self/fd/"+strconv.Itoa(fd), uint32(mode), 0)
 }
 
 // Chown changes the numeric uid and gid of the named file.
 //
-// If the file is a symbolic link, it changes the uid and gid of the link's target.
 // A uid or gid of -1 means to not change that value.
 // If there is an error, it will be of type *PathError.
 //
-// On Windows or Plan 9, Chown always returns the syscall.EWINDOWS or
-// EPLAN9 error, wrapped in *PathError.
+// Unlike os.Chown, this does NOT follow a final-component symlink: inside the
+// sandbox, following one could change ownership of a file outside the server
+// directory, so it behaves like Lchown. The live chown paths already route
+// through Lchown/Lchownat; this hardens the otherwise-unused follow variant.
 func (fs *UnixFS) Chown(name string, uid, gid int) error {
-	return ensurePathError(fs.fchown(name, uid, gid, 0), "chown", name)
+	return ensurePathError(fs.fchown(name, uid, gid, AT_SYMLINK_NOFOLLOW), "chown", name)
 }
 
 // Lchown changes the numeric uid and gid of the named file.
@@ -133,7 +167,10 @@ func (fs *UnixFS) fchown(name string, uid, gid, flags int) error {
 // Chownat is like Chown but allows passing an existing directory file
 // descriptor rather than needing to resolve one.
 func (fs *UnixFS) Chownat(dirfd int, name string, uid, gid int) error {
-	return ensurePathError(unix.Fchownat(dirfd, name, uid, gid, 0), "chownat", name)
+	// Do not follow a final-component symlink: inside the sandbox, following one
+	// would allow changing ownership of a file outside the server directory.
+	// Fchownat supports AT_SYMLINK_NOFOLLOW natively on all kernels.
+	return ensurePathError(unix.Fchownat(dirfd, name, uid, gid, AT_SYMLINK_NOFOLLOW), "chownat", name)
 }
 
 // Lchownat is like Lchown but allows passing an existing directory file
@@ -172,8 +209,11 @@ func (fs *UnixFS) Chtimesat(dirfd int, name string, atime, mtime time.Time) erro
 	set(0, atime)
 	set(1, mtime)
 
-	// This does support `AT_SYMLINK_NOFOLLOW` as well if needed.
-	return ensurePathError(unix.UtimesNanoAt(dirfd, name, utimes[0:], 0), "chtimes", name)
+	// Do not follow a final-component symlink: inside the sandbox, following one
+	// would let a user redirect the timestamp change to a file outside the
+	// server directory. UtimesNanoAt supports AT_SYMLINK_NOFOLLOW natively, and
+	// every legitimate caller operates on a regular file it just wrote.
+	return ensurePathError(unix.UtimesNanoAt(dirfd, name, utimes[0:], AT_SYMLINK_NOFOLLOW), "chtimes", name)
 }
 
 // Create creates or truncates the named file. If the file already exists,
