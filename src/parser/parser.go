@@ -188,13 +188,36 @@ func (cfr *ConfigurationFileReplacement) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// templatableConfig is the subset of the daemon configuration that is safe to
+// expose to configuration-file templating. Anything not present here cannot be
+// referenced via a {{config.<path>}} placeholder.
+type templatableConfig struct {
+	Docker struct {
+		Interface string `json:"interface"`
+		Network   struct {
+			Interface string `json:"interface"`
+		} `json:"network"`
+	} `json:"docker"`
+}
+
+func newTemplatableConfig(c *config.Configuration) templatableConfig {
+	var t templatableConfig
+	t.Docker.Interface = c.Docker.Network.Interface
+	t.Docker.Network.Interface = c.Docker.Network.Interface
+	return t
+}
+
 // Parse parses a given configuration file and updates all the values within
 // as defined in the API response from the Panel.
 func (f *ConfigurationFile) Parse(file ufs.File) error {
 	// log.WithField("path", path).WithField("parser", f.Parser.String()).Debug("parsing server configuration file")
 
-	// What the fuck is going on here?
-	if mb, err := json.Marshal(config.Get()); err != nil {
+	// Only expose a tightly-scoped view of the daemon configuration to the
+	// templating engine. Marshalling the entire configuration here previously
+	// allowed a {{config.<path>}} placeholder in a user-controlled config file
+	// to resolve daemon secrets (e.g. the remote auth token) and write them
+	// into a file the server user can read.
+	if mb, err := json.Marshal(newTemplatableConfig(config.Get())); err != nil {
 		return err
 	} else {
 		f.configuration = mb

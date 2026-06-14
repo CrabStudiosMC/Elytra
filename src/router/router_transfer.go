@@ -42,6 +42,13 @@ func postTransfers(c *gin.Context) {
 		return
 	}
 
+	if !token.HasScope(tokens.ServerTransfer) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"error": "Forbidden.",
+		})
+		return
+	}
+
 	manager := middleware.ExtractManager(c)
 	u, err := uuid.Parse(token.Subject)
 	if err != nil {
