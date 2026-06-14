@@ -39,6 +39,12 @@ const (
 	PermissionReceiveBackups   = "backup.read"
 )
 
+// MaxMessageSize is the maximum size in bytes of an inbound websocket message.
+// Larger frames are rejected at the frame layer via Conn.SetReadLimit (so they
+// are never fully buffered into memory) and are also dropped by the router read
+// loop as defense in depth. See GHSA-8w7m-w749-rx98.
+const MaxMessageSize = 32768
+
 type Handler struct {
 	sync.RWMutex `json:"-"`
 	Connection   *websocket.Conn `json:"-"`
@@ -46,7 +52,6 @@ type Handler struct {
 	server       *server.Server
 	ra           server.RequestActivity
 	uuid         uuid.UUID
-	limiter      *LimiterBucket
 }
 
 var (
@@ -105,6 +110,14 @@ func GetHandler(s *server.Server, w http.ResponseWriter, r *http.Request, c *gin
 	if err != nil {
 		return nil, err
 	}
+
+	// Cap the size of inbound messages at the frame layer. Without this, gorilla
+	// has no read limit (the default of 0 disables its frame-size guard) and
+	// ReadMessage buffers an entire attacker-sized frame into memory before the
+	// router can range-check it. SetReadLimit enforces the cap incrementally
+	// while reading and tears the connection down once it is exceeded, so a
+	// client cannot force large transient allocations. See GHSA-8w7m-w749-rx98.
+	conn.SetReadLimit(MaxMessageSize)
 
 	u, err := uuid.NewRandom()
 	if err != nil {

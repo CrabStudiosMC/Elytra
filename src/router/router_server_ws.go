@@ -136,11 +136,11 @@ func getServerWebsocket(c *gin.Context) {
 
 		throttled = false
 
-		// If the message isn't a format we expect, or the length of the message is far larger
-		// than we'd ever expect, drop it. The websocket upgrader logic does enforce a maximum
-		// _compressed_ message size of 4Kb but that could decompress to a much larger amount
-		// of data.
-		if t != ws.TextMessage || len(p) > 32_768 {
+		// If the message isn't a format we expect, drop it. Oversized frames are
+		// already rejected at the frame layer by Conn.SetReadLimit(MaxMessageSize)
+		// in the upgrader (which closes the connection before buffering the whole
+		// frame), so this length check on the received frame is defense in depth.
+		if t != ws.TextMessage || len(p) > websocket.MaxMessageSize {
 			continue
 		}
 
