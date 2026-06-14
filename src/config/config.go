@@ -291,14 +291,23 @@ type Backups struct {
 	// Defaults to "best_speed" (level 1)
 	CompressionLevel string `default:"best_speed" yaml:"compression_level"`
 
-	// Rustic configuration for backup repositories
-	Rustic RusticConfiguration `yaml:"rustic"`
+	// Rustic configuration for backup repositories.
+	//
+	// This entire subtree is node-local operator configuration (binary path,
+	// repository filesystem paths, storage credentials) and must never be
+	// settable by the Panel via POST /api/update — otherwise a holder of the
+	// node token could repoint BinaryPath at an arbitrary executable or redirect
+	// repository paths outside their jail (CWE-552, same class as the
+	// arbitrary-file advisory GHSA-gqmf-jqgv-v8fw). json:"-" keeps it loadable
+	// only from the local config file via the yaml tags.
+	Rustic RusticConfiguration `json:"-" yaml:"rustic"`
 }
 
 // RusticConfiguration defines the configuration for rustic backup repositories
 type RusticConfiguration struct {
-	// The binary path for the rustic executable
-	BinaryPath string `default:"rustic" yaml:"binary_path"`
+	// The binary path for the rustic executable. json:"-" so it can never be
+	// repointed at an arbitrary executable via POST /api/update (CWE-552).
+	BinaryPath string `default:"rustic" json:"-" yaml:"binary_path"`
 
 	// Local repository configuration
 	Local LocalRepositoryConfig `yaml:"local"`
@@ -319,14 +328,16 @@ type LocalRepositoryConfig struct {
 	// Whether local backups are enabled
 	Enabled bool `default:"true" yaml:"enabled"`
 
-	// Base directory for local repositories
-	RepositoryPath string `default:"/var/lib/elytra/rustic-repos" yaml:"repository_path"`
+	// Base directory for local repositories. json:"-" so it can never be set to
+	// a path outside the jail via POST /api/update (CWE-552).
+	RepositoryPath string `default:"/var/lib/elytra/rustic-repos" json:"-" yaml:"repository_path"`
 
 	// Whether to use hot/cold storage setup for local repos
 	UseColdStorage bool `default:"false" yaml:"use_cold_storage"`
 
-	// Path for hot storage if using cold storage setup
-	HotRepositoryPath string `yaml:"hot_repository_path"`
+	// Path for hot storage if using cold storage setup. json:"-" so it can never
+	// be set to a path outside the jail via POST /api/update (CWE-552).
+	HotRepositoryPath string `json:"-" yaml:"hot_repository_path"`
 }
 
 // S3RepositoryConfig defines configuration for S3 rustic repositories
