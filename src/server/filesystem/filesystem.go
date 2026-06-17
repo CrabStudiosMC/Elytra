@@ -117,6 +117,10 @@ func (fs *Filesystem) Writefile(p string, r io.Reader) error {
 		currentSize = st.Size()
 	}
 
+	// Determine which parent directories don't exist yet so they can be chowned
+	// to the server user after Touch implicitly creates them.
+	pendingDirs := fs.pendingDirs(filepath.Dir(p))
+
 	// Touch the file and return the handle to it at this point. This will
 	// create or truncate the file, and create any necessary parent directories
 	// if they are missing.
@@ -135,6 +139,11 @@ func (fs *Filesystem) Writefile(p string, r io.Reader) error {
 
 	if err := fs.chownFile(p); err != nil {
 		return fmt.Errorf("error chowning file: %w", err)
+	}
+	for _, dir := range pendingDirs {
+		if err := fs.chownFile(dir); err != nil {
+			return fmt.Errorf("error chowning directory: %w", err)
+		}
 	}
 	// Return the error from io.Copy.
 	return err
@@ -159,6 +168,10 @@ func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode ufs.FileM
 	if err := fs.HasSpaceFor(newSize - currentSize); err != nil {
 		return err
 	}
+
+	// Determine which parent directories don't exist yet so they can be chowned
+	// to the server user after Touch implicitly creates them.
+	pendingDirs := fs.pendingDirs(filepath.Dir(p))
 
 	// Touch the file and return the handle to it at this point. This will
 	// create or truncate the file, and create any necessary parent directories
@@ -185,6 +198,11 @@ func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode ufs.FileM
 	if err := fs.chownFile(p); err != nil {
 		return err
 	}
+	for _, dir := range pendingDirs {
+		if err := fs.chownFile(dir); err != nil {
+			return err
+		}
+	}
 	// Return any remaining error.
 	return err
 }
@@ -192,7 +210,54 @@ func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode ufs.FileM
 // CreateDirectory creates a new directory (name) at a specified path (p) for
 // the server.
 func (fs *Filesystem) CreateDirectory(name string, p string) error {
-	return fs.unixFS.MkdirAll(filepath.Join(p, name), 0o755)
+	return fs.mkdirAll(filepath.Join(p, name), 0o755)
+}
+
+// pendingDirs walks up from p and returns every path component that does not
+// yet exist, ordered from the deepest to the shallowest. It is used to figure
+// out exactly which directories a MkdirAll/Touch call will create so that they
+// can be chowned to the server user afterwards. Components that already exist
+// are left untouched.
+//
+// This is intentionally best-effort: the subsequent MkdirAll/Touch call remains
+// the authoritative gate for path resolution, so if we encounter anything other
+// than a "does not exist" error (e.g. a symlink escaping the root) we simply
+// return no candidates and let that call surface the real error.
+func (fs *Filesystem) pendingDirs(p string) []string {
+	var pending []string
+	for {
+		p = filepath.Clean(p)
+		if p == "." || p == "/" || p == "" {
+			break
+		}
+		if _, err := fs.unixFS.Lstat(p); err == nil {
+			// This component (and therefore everything above it) already exists.
+			break
+		} else if !errors.Is(err, ufs.ErrNotExist) {
+			return nil
+		}
+		pending = append(pending, p)
+		p = filepath.Dir(p)
+	}
+	return pending
+}
+
+// mkdirAll creates a directory along with any missing parents and ensures that
+// every directory it creates is owned by the server user rather than the user
+// Elytra runs as (which would otherwise leave them owned by root:root).
+//
+// @see https://github.com/pterodactyl/wings/pull/328
+func (fs *Filesystem) mkdirAll(p string, mode ufs.FileMode) error {
+	pending := fs.pendingDirs(p)
+	if err := fs.unixFS.MkdirAll(p, mode); err != nil {
+		return err
+	}
+	for _, dir := range pending {
+		if err := fs.chownFile(dir); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (fs *Filesystem) Rename(oldpath, newpath string) error {
