@@ -3,7 +3,9 @@ package environment
 import (
 	"fmt"
 	"math"
+	"os"
 	"strconv"
+	"sync"
 
 	"github.com/apex/log"
 	"github.com/docker/docker/api/types/container"
@@ -107,9 +109,18 @@ func (l Limits) AsContainerResources() container.Resources {
 		Memory:            l.BoundedMemoryLimit(),
 		MemoryReservation: l.MemoryLimit * 1024 * 1024,
 		MemorySwap:        l.ConvertedSwap(),
-		BlkioWeight:       l.IoWeight,
 		OomKillDisable:    &l.OOMDisabled,
 		PidsLimit:         &pids,
+	}
+
+	// Only set the block IO weight when the host actually supports it. On cgroup
+	// v2 systems the io.weight knob is only present when a compatible IO
+	// scheduler (e.g. BFQ) is in use; setting BlkioWeight without it causes
+	// Docker to refuse to start the container.
+	//
+	// @see https://github.com/pterodactyl/wings/pull/324
+	if blkioWeightSupported() {
+		resources.BlkioWeight = l.IoWeight
 	}
 
 	// If the CPU Limit is not set, don't send any of these fields through. Providing
@@ -129,6 +140,43 @@ func (l Limits) AsContainerResources() container.Resources {
 	}
 
 	return resources
+}
+
+var (
+	blkioWeightOnce      sync.Once
+	blkioWeightAvailable bool
+)
+
+// blkioWeightSupported reports whether the host supports setting a block IO
+// weight on containers. The result is cached as it is a property of the host
+// and cannot change while Elytra is running.
+//
+// On cgroup v1 (or hybrid) hosts the weight is always supported. On a unified
+// cgroup v2 hierarchy the io.weight knob is only present when a compatible IO
+// scheduler is active, so we probe for it directly.
+func blkioWeightSupported() bool {
+	blkioWeightOnce.Do(func() {
+		// The presence of cgroup.controllers at the root indicates a unified
+		// cgroup v2 hierarchy. If it is absent we are on cgroup v1/hybrid where
+		// the weight is always supported.
+		if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err != nil {
+			blkioWeightAvailable = true
+			return
+		}
+
+		// On cgroup v2 the io.weight knob must actually be present for Docker to
+		// accept the value.
+		for _, p := range []string{
+			"/sys/fs/cgroup/system.slice/io.weight",
+			"/sys/fs/cgroup/io.weight",
+		} {
+			if _, err := os.Stat(p); err == nil {
+				blkioWeightAvailable = true
+				return
+			}
+		}
+	})
+	return blkioWeightAvailable
 }
 
 type Variables map[string]interface{}
