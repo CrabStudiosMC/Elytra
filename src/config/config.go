@@ -426,6 +426,36 @@ type Configuration struct {
 	// validate against it.
 	AuthenticationToken string `json:"token" yaml:"token"`
 
+	// ValidateTokenIssuerAudience controls whether the daemon validates the "iss"
+	// (issuer) and "aud" (audience) claims of incoming JWTs in addition to the
+	// signature and expiration checks that are always performed.
+	//
+	// The Panel mints every node token with `iss` set to the Panel's `app.url`
+	// and `aud` set to the node's connection address. Validating these claims
+	// hardens the daemon against tokens that were issued by, or intended for, a
+	// different Panel/node.
+	//
+	// This option is DEFAULT-DISABLED because a mismatch between the configured
+	// expected values and the values the Panel actually puts on the token would
+	// reject EVERY request and lock operators out of their node. Operators should
+	// only enable this AFTER confirming that their Panel `app.url` exactly matches
+	// the daemon's configured remote (`remote`) and that their expected audience
+	// matches the node connection address the Panel uses for this node.
+	ValidateTokenIssuerAudience bool `default:"false" json:"validate_jwt_iss_aud" yaml:"validate_jwt_iss_aud"`
+
+	// TokenExpectedIssuer optionally overrides the expected "iss" claim used when
+	// ValidateTokenIssuerAudience is enabled. When left empty, the daemon falls
+	// back to its known Panel remote URL (the `remote` / PanelLocation value),
+	// which is what the Panel uses as the token issuer (`app.url`).
+	TokenExpectedIssuer string `json:"token_expected_issuer" yaml:"token_expected_issuer"`
+
+	// TokenExpectedAudience optionally sets the expected "aud" claim used when
+	// ValidateTokenIssuerAudience is enabled. The Panel sets `aud` to this node's
+	// connection address, which the daemon cannot reliably derive on its own, so
+	// audience validation is only performed when a non-empty value is configured
+	// here. When empty, only the issuer claim is validated.
+	TokenExpectedAudience string `json:"token_expected_audience" yaml:"token_expected_audience"`
+
 	Api    ApiConfiguration    `json:"api" yaml:"api"`
 	System SystemConfiguration `json:"system" yaml:"system"`
 	Docker DockerConfiguration `json:"docker" yaml:"docker"`
