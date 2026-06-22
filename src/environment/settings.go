@@ -207,10 +207,17 @@ func (v Variables) Get(key string) string {
 		return strconv.FormatBool(v)
 	case string:
 		return v
+	case nil:
+		// A nullable field on the Panel (e.g. an unset allocation_limit) is sent
+		// as JSON null and arrives here as a nil interface. That is an expected,
+		// normal state — not an anomaly — so treat it as an empty value silently
+		// rather than warning on every server boot/sync.
+		return ""
 	}
 
-	// TODO: I think we can add a check for val == nil and return an empty string for those
-	//  and this warning should theoretically never happen?
+	// Reaching here means the Panel sent a value of a type we don't know how to
+	// stringify (e.g. an object or array), which indicates a genuine
+	// Panel/daemon mismatch worth surfacing.
 	log.Warn(fmt.Sprintf("failed to marshal environment variable \"%s\" of type %+v into string", key, val))
 
 	return ""
