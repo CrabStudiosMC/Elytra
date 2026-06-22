@@ -21,6 +21,13 @@ import (
 	"github.com/pyrohost/elytra/src/internal/ufs"
 )
 
+// maxConfigFileSize bounds how much of a server-controlled configuration file we
+// will slurp into memory while parsing. A malicious or buggy server could
+// otherwise hand us an arbitrarily large file and OOM the daemon. 64 MB is far
+// larger than any legitimate configuration file; io.LimitReader silently
+// truncates anything beyond this, which is the safe behavior here.
+const maxConfigFileSize = 64 * 1024 * 1024 // 64 MB
+
 // The file parsing options that are available for a server configuration file.
 const (
 	File       = "file"
@@ -245,7 +252,7 @@ func (f *ConfigurationFile) Parse(file ufs.File) error {
 // Parses an xml file.
 func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
 	doc := etree.NewDocument()
-	if _, err := doc.ReadFrom(file); err != nil {
+	if _, err := doc.ReadFrom(io.LimitReader(file, maxConfigFileSize)); err != nil {
 		return err
 	}
 
@@ -272,26 +279,50 @@ func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
 
 		// If we're not doing a wildcard replacement go ahead and create the
 		// missing element if we cannot find it yet.
+		//
+		// Note: this only ensures a single chain of elements exists so that the
+		// value-update loop below has something to address. We deliberately use the
+		// caller-supplied path (which may include etree path predicates such as
+		// "[1]" or "[@attr='x']") to look up the existing structure so that an
+		// explicitly disambiguated path does not get clobbered by, or create a
+		// spurious duplicate of, an already-present sibling.
+		//
+		// Limitation: when the match path uses bare, non-predicated tag names and
+		// the document already contains duplicate-named siblings, we can only
+		// reference the first such sibling here (etree's FindElement on a bare tag
+		// returns the first match). Creating additional independent duplicate
+		// siblings from a bare path is intentionally out of scope; eggs that need to
+		// target a specific duplicate should use an indexed/attribute predicate in
+		// the match (e.g. "Root.Property[2]"), which the value-update loop below
+		// honours via doc.FindElements.
 		if !strings.Contains(path, "*") {
-			parts := strings.Split(replacement.Match, ".")
+			// If the fully-qualified path (predicates included) already resolves to
+			// one or more elements, the required structure exists and we must not
+			// create anything — doing so could shadow or duplicate a disambiguated
+			// sibling. The value-update loop below will handle all matches.
+			if len(doc.FindElements(path)) == 0 {
+				parts := strings.Split(replacement.Match, ".")
 
-			// Set the initial element to be the root element, and then work from there.
-			element := doc.Root()
+				// Set the initial element to be the root element, and then work from there.
+				element := doc.Root()
 
-			// Iterate over the path to create the required structure for the given element's path.
-			// This does not set a value, only ensures that the base structure exists. We start at index
-			// 1 because an XML document can only contain a single root element, and from there we'll
-			// work our way down the chain.
-			for _, tag := range parts[1:] {
-				if e := element.FindElement(tag); e == nil {
-					element = element.CreateElement(tag)
-				} else {
-					element = e
+				// Iterate over the path to create the required structure for the given element's path.
+				// This does not set a value, only ensures that the base structure exists. We start at index
+				// 1 because an XML document can only contain a single root element, and from there we'll
+				// work our way down the chain.
+				for _, tag := range parts[1:] {
+					if e := element.FindElement(tag); e == nil {
+						element = element.CreateElement(tag)
+					} else {
+						element = e
+					}
 				}
 			}
 		}
 
-		// Iterate over the elements we found and update their values.
+		// Iterate over the elements we found and update their values. This already
+		// iterates over *all* matching elements, so duplicate-named nodes that the
+		// path resolves to are each updated correctly.
 		for _, element := range doc.FindElements(path) {
 			if xmlValueMatchRegex.MatchString(value) {
 				k := xmlValueMatchRegex.ReplaceAllString(value, "$1")
@@ -404,7 +435,7 @@ func (f *ConfigurationFile) parseIniFile(file ufs.File) error {
 // value is set regardless in the file. See the commentary in parseYamlFile for more details
 // about what is happening during this process.
 func (f *ConfigurationFile) parseJsonFile(file ufs.File) error {
-	b, err := io.ReadAll(file)
+	b, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize))
 	if err != nil {
 		return err
 	}
@@ -431,7 +462,7 @@ func (f *ConfigurationFile) parseJsonFile(file ufs.File) error {
 // Parses a yaml file and updates any matching key/value pairs before persisting
 // it back to the disk.
 func (f *ConfigurationFile) parseYamlFile(file ufs.File) error {
-	b, err := io.ReadAll(file)
+	b, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize))
 	if err != nil {
 		return err
 	}
@@ -542,7 +573,7 @@ func (f *ConfigurationFile) parseTextFile(file ufs.File) error {
 // @see https://github.com/pterodactyl/panel/issues/2308 (original)
 // @see https://github.com/pterodactyl/panel/issues/3009 ("bug" introduced as result)
 func (f *ConfigurationFile) parsePropertiesFile(file ufs.File) error {
-	b, err := io.ReadAll(file)
+	b, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize))
 	if err != nil {
 		return err
 	}

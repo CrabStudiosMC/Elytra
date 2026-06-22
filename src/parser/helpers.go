@@ -1,7 +1,6 @@
 package parser
 
 import (
-	"bytes"
 	"regexp"
 	"strconv"
 	"strings"
@@ -42,9 +41,19 @@ func (cfr *ConfigurationFileReplacement) getKeyValue(value string) interface{} {
 		return v
 	}
 
-	// Try to parse into an int, if this fails just ignore the error and continue
-	// through, returning the string.
-	if v, err := strconv.Atoi(value); err == nil {
+	// Try to coerce the value into a numeric type, preferring a 64-bit integer so
+	// that large/precise integers are not silently mangled (strconv.Atoi is only
+	// guaranteed 32-bit, and floats were previously not handled at all and fell
+	// through to a string). Integers are attempted first so that whole numbers do
+	// not get represented as floats. If neither parse succeeds we fall back to the
+	// string representation.
+	//
+	// Returning int64/float64/bool/string keeps everything downstream
+	// (setValueAtPath, gabs and JSON marshalling) happy.
+	if v, err := strconv.ParseInt(value, 10, 64); err == nil {
+		return v
+	}
+	if v, err := strconv.ParseFloat(value, 64); err == nil {
 		return v
 	}
 
@@ -187,9 +196,10 @@ func (cfr *ConfigurationFileReplacement) SetAtPathway(c *gabs.Container, path st
 
 	// Check if we are replacing instead of overwriting.
 	if strings.HasPrefix(cfr.IfValue, "regex:") {
-		// Doing a regex replacement requires an existing value.
+		// Doing a regex replacement requires an existing value. If the path does
+		// not exist there is nothing to match the regex against, so bail out.
 		// TODO: Do we try passing an empty string to the regex?
-		if c.ExistsP(path) {
+		if !c.ExistsP(path) {
 			return gabs.ErrNotFound
 		}
 
@@ -207,7 +217,14 @@ func (cfr *ConfigurationFileReplacement) SetAtPathway(c *gabs.Container, path st
 		return nil
 	}
 
-	if c.ExistsP(path) && !bytes.Equal(c.Bytes(), []byte(cfr.IfValue)) {
+	// Only overwrite when the *current value at the path* equals the requested
+	// if_value (a conditional replace). Previously this compared c.Bytes() — the
+	// entire document — against if_value, which never matched for any real
+	// document, so if_value silently did nothing. We extract the scalar value at
+	// the path the same way the regex branch above does. When the path does not
+	// exist we fall through and set the value, preserving the original guard which
+	// only skips when the path exists.
+	if c.ExistsP(path) && strings.Trim(c.Path(path).String(), "\"") != cfr.IfValue {
 		return nil
 	}
 
@@ -223,38 +240,60 @@ func (f *ConfigurationFile) LookupConfigurationValue(cfr ConfigurationFileReplac
 		return cfr.ReplaceWith.String(), nil
 	}
 
-	// If there is a match, lookup the value in the configuration for the Daemon. If no key
-	// is found, just return the string representation, otherwise use the value from the
-	// daemon configuration here.
-	huntPath := configMatchRegex.ReplaceAllString(
-		configMatchRegex.FindString(cfr.ReplaceWith.String()), "$1",
-	)
+	// Resolve EACH {{config.<path>}} placeholder against its OWN dot-path. The
+	// previous implementation derived a single hunt path from the first match and
+	// then replaced every placeholder with that one value, so a value containing
+	// two different placeholders (e.g.
+	// "{{config.docker.interface}}:{{config.allocations.default.port}}")
+	// resolved incorrectly.
+	//
+	// Error handling: a genuine (non KeyPathNotFound) error from jsonparser.Get is
+	// captured and surfaced as a hard error after substitution completes so the
+	// parse fails loudly rather than silently writing a half-resolved value. For a
+	// missing key we keep the original token intact (matching the historic
+	// "obvious there is a replace issue" behaviour) and only log at Debug.
+	var lookupErr error
+	replaced := configMatchRegex.ReplaceAllStringFunc(cfr.ReplaceWith.String(), func(token string) string {
+		// Extract the inner dot-path for this specific placeholder and snake-case
+		// each segment, just as the original single-value code did.
+		huntPath := configMatchRegex.ReplaceAllString(token, "$1")
 
-	var path []string
-	for _, value := range strings.Split(huntPath, ".") {
-		path = append(path, strcase.ToSnake(value))
-	}
-
-	// Look for the key in the configuration file, and if found return that value to the
-	// calling function.
-	match, dataType, _, err := jsonparser.Get(f.configuration, path...)
-	if err != nil {
-		if err != jsonparser.KeyPathNotFoundError {
-			return string(match), err
+		var path []string
+		for _, value := range strings.Split(huntPath, ".") {
+			path = append(path, strcase.ToSnake(value))
 		}
 
-		log.WithFields(log.Fields{"path": path, "filename": f.FileName}).Debug("attempted to load a configuration value that does not exist")
+		match, dataType, _, err := jsonparser.Get(f.configuration, path...)
+		if err != nil {
+			if err != jsonparser.KeyPathNotFoundError {
+				// Remember the first hard error and leave the token intact for now;
+				// the whole parse will fail once substitution returns.
+				if lookupErr == nil {
+					lookupErr = err
+				}
+				return token
+			}
 
-		// If there is no key, keep the original value intact, that way it is obvious there
-		// is a replace issue at play.
-		return string(match), nil
+			log.WithFields(log.Fields{"path": path, "filename": f.FileName}).Debug("attempted to load a configuration value that does not exist")
+
+			// If there is no key, keep the original token intact, that way it is
+			// obvious there is a replace issue at play.
+			return token
+		}
+
+		// Only substitute scalar values. Substituting a whole object or array would
+		// allow a placeholder to splat structured configuration data into the file.
+		// Preserve the existing security guard by leaving the token untouched.
+		if dataType == jsonparser.Object || dataType == jsonparser.Array {
+			return token
+		}
+
+		return string(match)
+	})
+
+	if lookupErr != nil {
+		return cfr.ReplaceWith.String(), lookupErr
 	}
 
-	// Only substitute scalar values. Substituting a whole object or array would
-	// allow a placeholder to splat structured configuration data into the file.
-	if dataType == jsonparser.Object || dataType == jsonparser.Array {
-		return cfr.ReplaceWith.String(), nil
-	}
-
-	return configMatchRegex.ReplaceAllString(cfr.ReplaceWith.String(), string(match)), nil
+	return replaced, nil
 }
