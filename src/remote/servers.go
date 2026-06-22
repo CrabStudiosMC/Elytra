@@ -30,7 +30,16 @@ func (c *client) GetServers(ctx context.Context, limit int) ([]RawServerData, er
 
 	var mu sync.Mutex
 	if meta.LastPage > 1 {
+		// meta.LastPage comes from the Panel response; a compromised or buggy
+		// Panel could return a huge value here. Clamp it to a sane maximum and
+		// cap goroutine concurrency to avoid unbounded fan-out / OOM.
+		const maxPages = 1000
+		if meta.LastPage > maxPages {
+			meta.LastPage = maxPages
+		}
+
 		g, ctx := errgroup.WithContext(ctx)
+		g.SetLimit(8)
 		for page := meta.CurrentPage + 1; page <= meta.LastPage; page++ {
 			page := page
 			g.Go(func() error {

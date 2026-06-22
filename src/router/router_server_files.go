@@ -572,6 +572,15 @@ func postServerChmodFile(c *gin.Context) {
 	c.Status(http.StatusNoContent)
 }
 
+// maxUploadAggregateSize is a generous ceiling on the combined size of all
+// files in a single multipart upload request. It exists purely as a DoS guard
+// against a request that declares an enormous number of (or extremely large)
+// parts; it is intentionally set very high so that normal multi-file uploads
+// are never affected. Per-file limits are still enforced separately via the
+// configured UploadLimit. 1 TiB is far above any realistic legitimate
+// single-request upload total.
+const maxUploadAggregateSize int64 = 1 << 40 // 1 TiB
+
 func postServerUploadFiles(c *gin.Context) {
 	manager := middleware.ExtractManager(c)
 
@@ -618,6 +627,16 @@ func postServerUploadFiles(c *gin.Context) {
 			return
 		}
 		totalSize += header.Size
+	}
+
+	// Enforce a generous aggregate cap across all parts so a single request
+	// cannot declare an unbounded combined upload size. Legitimate uploads stay
+	// well under maxUploadAggregateSize; only abusive requests are rejected.
+	if totalSize > maxUploadAggregateSize {
+		c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{
+			"error": "The total size of the uploaded files exceeds the maximum allowed upload size for a single request.",
+		})
+		return
 	}
 
 	for _, header := range headers {

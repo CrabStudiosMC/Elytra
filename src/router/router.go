@@ -1,6 +1,7 @@
 package router
 
 import (
+	"net/http"
 	"regexp"
 
 	"emperror.dev/errors"
@@ -18,11 +19,47 @@ import (
 // out of request logs.
 var tokenRegex = regexp.MustCompile(`([?|&]token=)([^&]+)($|&)`)
 
+const (
+	// maxMultipartMemory bounds how much of a multipart/form-data request gin
+	// buffers in memory before spilling the remaining parts to temporary files
+	// on disk. This is purely a RAM-protection knob: it does NOT cap the total
+	// size of an upload (parts larger than this simply stream to disk), so
+	// large file uploads continue to work unchanged.
+	maxMultipartMemory = 8 << 20 // 8 MiB
+
+	// maxControlBodySize caps the request body size accepted by control-plane
+	// (JSON) endpoints such as power, commands, system updates, job and backup
+	// management, and the various small-JSON file operations (rename, copy,
+	// delete, chmod, hash, etc.). These payloads are tiny lists of paths and
+	// flags, so a modest cap mitigates memory-exhaustion DoS without affecting
+	// legitimate use. It is deliberately NOT applied to any data-plane route
+	// that streams file contents (file write, upload, pull, decompress,
+	// downloads, transfer ingest).
+	maxControlBodySize = 1 << 20 // 1 MiB
+)
+
+// limitControlBodySize returns a middleware that wraps the request body in an
+// http.MaxBytesReader, rejecting control-plane requests whose body exceeds
+// maxControlBodySize. Reads past the limit fail, which the downstream JSON
+// binding surfaces as a normal request error. This MUST only be attached to
+// JSON/control endpoints, never to routes that legitimately stream large file
+// data.
+func limitControlBodySize() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxControlBodySize)
+		c.Next()
+	}
+}
+
 // Configure configures the routing infrastructure for this daemon instance.
 func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manager) *gin.Engine {
 	gin.SetMode("release")
 
 	router := gin.New()
+	// Bound multipart in-memory buffering so large uploads spill to disk
+	// instead of being held entirely in RAM. This does not limit total upload
+	// size; see maxMultipartMemory.
+	router.MaxMultipartMemory = maxMultipartMemory
 	router.Use(gin.Recovery())
 	if err := router.SetTrustedProxies(config.Get().Api.TrustedProxies); err != nil {
 		panic(errors.WithStack(err))
@@ -65,12 +102,12 @@ func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manage
 	// All the routes beyond this mount will use an authorization middleware
 	// and will not be accessible without the correct Authorization header provided.
 	protected := router.Use(middleware.RequireAuthorization())
-	protected.POST("/api/update", postUpdateConfiguration)
+	protected.POST("/api/update", limitControlBodySize(), postUpdateConfiguration)
 	protected.GET("/api/system", getSystemInformation)
 	protected.GET("/api/servers", getAllServers)
-	protected.POST("/api/servers", postCreateServer)
+	protected.POST("/api/servers", limitControlBodySize(), postCreateServer)
 	protected.DELETE("/api/transfers/:server", deleteTransfer)
-	protected.POST("/api/deauthorize-user", postDeauthorizeUser)
+	protected.POST("/api/deauthorize-user", limitControlBodySize(), postDeauthorizeUser)
 
 	// These are server specific routes, and require that the request be authorized, and
 	// that the server exist on the Daemon.
@@ -81,32 +118,38 @@ func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manage
 		server.DELETE("", deleteServer)
 
 		server.GET("/logs", getServerLogs)
-		server.POST("/power", postServerPower)
-		server.POST("/commands", postServerCommands)
-		server.POST("/install", postServerInstall)
-		server.POST("/reinstall", postServerReinstall)
-		server.POST("/sync", postServerSync)
-		server.POST("/ws/deny", postServerDenyWSTokens)
+		server.POST("/power", limitControlBodySize(), postServerPower)
+		server.POST("/commands", limitControlBodySize(), postServerCommands)
+		server.POST("/install", limitControlBodySize(), postServerInstall)
+		server.POST("/reinstall", limitControlBodySize(), postServerReinstall)
+		server.POST("/sync", limitControlBodySize(), postServerSync)
+		server.POST("/ws/deny", limitControlBodySize(), postServerDenyWSTokens)
 
 		// This archive request causes the archive to start being created
 		// this should only be triggered by the panel.
-		server.POST("/transfer", postServerTransfer)
+		server.POST("/transfer", limitControlBodySize(), postServerTransfer)
 		server.DELETE("/transfer", deleteServerTransfer)
 
 		files := server.Group("/files")
 		{
 			files.GET("/contents", getServerFileContents)
 			files.GET("/list-directory", getServerListDirectory)
-			files.PUT("/rename", putServerRenameFiles)
-			files.POST("/copy", postServerCopyFile)
+			files.PUT("/rename", limitControlBodySize(), putServerRenameFiles)
+			files.POST("/copy", limitControlBodySize(), postServerCopyFile)
+			// NOTE: /write streams arbitrary file contents and is intentionally
+			// NOT body-size limited here (bounded instead by disk quota).
 			files.POST("/write", postServerWriteFile)
-			files.POST("/create-directory", postServerCreateDirectory)
-			files.POST("/delete", postServerDeleteFiles)
-			files.POST("/compress", postServerCompressFiles)
+			files.POST("/create-directory", limitControlBodySize(), postServerCreateDirectory)
+			files.POST("/delete", limitControlBodySize(), postServerDeleteFiles)
+			files.POST("/compress", limitControlBodySize(), postServerCompressFiles)
+			// NOTE: /decompress is treated as a data-plane route and is left
+			// uncapped to avoid any risk to large archive operations.
 			files.POST("/decompress", postServerDecompressFiles)
-			files.POST("/chmod", postServerChmodFile)
-			files.POST("/hash", postServerHashFiles)
+			files.POST("/chmod", limitControlBodySize(), postServerChmodFile)
+			files.POST("/hash", limitControlBodySize(), postServerHashFiles)
 
+			// NOTE: /pull endpoints are part of the remote-download data plane
+			// and are intentionally left uncapped.
 			files.GET("/pull", middleware.RemoteDownloadEnabled(), getServerPullingFiles)
 			files.POST("/pull", middleware.RemoteDownloadEnabled(), postServerPullRemoteFile)
 			files.DELETE("/pull/:download", middleware.RemoteDownloadEnabled(), deleteServerPullRemoteFile)
@@ -114,18 +157,18 @@ func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manage
 
 		backup := server.Group("/backup")
 		{
-			backup.POST("", postServerBackup)
-			backup.POST("/:backup/restore", postServerRestoreBackup)
+			backup.POST("", limitControlBodySize(), postServerBackup)
+			backup.POST("/:backup/restore", limitControlBodySize(), postServerRestoreBackup)
 			backup.DELETE("/:backup", deleteServerBackup)
-			backup.POST("/integrity-check", postServerBackupIntegrityCheck)
+			backup.POST("/integrity-check", limitControlBodySize(), postServerBackupIntegrityCheck)
 		}
 
 		// Job management endpoints
 		jobs := server.Group("/jobs")
 		{
-			jobs.POST("", postCreateJob)
+			jobs.POST("", limitControlBodySize(), postCreateJob)
 			jobs.GET("/:job_id", getJobStatus)
-			jobs.PUT("/:job_id", putUpdateJob)
+			jobs.PUT("/:job_id", limitControlBodySize(), putUpdateJob)
 			jobs.DELETE("/:job_id", deleteJob)
 		}
 	}

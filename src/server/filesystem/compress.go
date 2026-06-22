@@ -19,6 +19,30 @@ import (
 	"github.com/pyrohost/elytra/src/server/filesystem/archiverext"
 )
 
+// The following caps are an UNCONDITIONAL backstop against archive bombs
+// (zip/tar/inode bombs) during extraction. They apply on top of, and
+// independently from, the per-server disk quota: the quota check is a no-op on
+// servers with unlimited disk (MaxDisk <= 0), so without these caps a malicious
+// archive could exhaust the host's disk or inodes even though every individual
+// quota check passes.
+//
+// These limits are intentionally GENEROUS. They are sized to stop pathological,
+// effectively-unbounded archives, not to constrain legitimate large archives.
+// A real-world archive that exceeds either of these is exceptionally unusual.
+const (
+	// maxExtractEntries caps the number of entries (files + directories) that
+	// may be extracted from a single archive. One million entries is far beyond
+	// any realistic game-server backup or mod pack, but small enough to stop an
+	// inode-bomb that ships millions of empty files.
+	maxExtractEntries = 1_000_000
+
+	// maxExtractTotalBytes caps the aggregate uncompressed size written across
+	// all entries of a single archive. 256 GiB comfortably exceeds any
+	// legitimate server archive while still bounding a decompression bomb whose
+	// uncompressed payload would otherwise be effectively unbounded.
+	maxExtractTotalBytes = 256 * 1024 * 1024 * 1024 // 256 GiB
+)
+
 // CompressFiles compresses all the files matching the given paths in the
 // specified directory. This function also supports passing nested paths to only
 // compress certain files and folders when working in a larger directory. This
@@ -51,29 +75,37 @@ func (fs *Filesystem) CompressFiles(dir string, paths []string) (ufs.FileInfo, e
 	return f.Stat()
 }
 
-func (fs *Filesystem) archiverFileSystem(ctx context.Context, p string) (iofs.FS, error) {
+// archiverFileSystem opens the archive at p and returns an iofs.FS view over
+// it. Because the returned filesystem keeps reading from the underlying file
+// handle, the handle is NOT closed here on the success paths; instead it is
+// returned as an io.Closer so the caller can close it once it is done walking
+// the filesystem. Failure to close the returned closer leaks a file descriptor
+// on every call (see Leak-2). On error paths the handle is closed here and a
+// nil closer is returned.
+func (fs *Filesystem) archiverFileSystem(ctx context.Context, p string) (iofs.FS, io.Closer, error) {
 	f, err := fs.unixFS.Open(p)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	// Do not use defer to close `f`, it will likely be used later.
+	// Do not use defer to close `f`, it is used later by the returned
+	// filesystem and is handed back to the caller as an io.Closer.
 
 	format, _, err := archives.Identify(ctx, filepath.Base(p), f)
 	if err != nil && !errors.Is(err, archives.NoMatch) {
 		_ = f.Close()
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Reset the file reader.
 	if _, err := f.Seek(0, io.SeekStart); err != nil {
 		_ = f.Close()
-		return nil, err
+		return nil, nil, err
 	}
 
 	info, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return nil, err
+		return nil, nil, err
 	}
 
 	if format != nil {
@@ -83,15 +115,20 @@ func (fs *Filesystem) archiverFileSystem(ctx context.Context, p string) (iofs.FS
 			// and zip.Reader can open several content files concurrently because of io.ReaderAt requirement
 			// while ArchiveFS can't.
 			// zip.Reader doesn't suffer from issue #330 and #310 according to local test (but they should be fixed anyway)
-			return zip.NewReader(f, info.Size())
+			zr, err := zip.NewReader(f, info.Size())
+			if err != nil {
+				_ = f.Close()
+				return nil, nil, err
+			}
+			return zr, f, nil
 		case archives.Extraction:
-			return &archives.ArchiveFS{Stream: io.NewSectionReader(f, 0, info.Size()), Format: ff, Context: ctx}, nil
+			return &archives.ArchiveFS{Stream: io.NewSectionReader(f, 0, info.Size()), Format: ff, Context: ctx}, f, nil
 		case archives.Compression:
-			return archiverext.FileFS{File: f, Compression: ff}, nil
+			return archiverext.FileFS{File: f, Compression: ff}, f, nil
 		}
 	}
 	_ = f.Close()
-	return nil, archives.NoMatch
+	return nil, nil, archives.NoMatch
 }
 
 // SpaceAvailableForDecompression looks through a given archive and determines
@@ -103,13 +140,17 @@ func (fs *Filesystem) SpaceAvailableForDecompression(ctx context.Context, dir st
 		return nil
 	}
 
-	fsys, err := fs.archiverFileSystem(ctx, filepath.Join(dir, file))
+	fsys, closer, err := fs.archiverFileSystem(ctx, filepath.Join(dir, file))
 	if err != nil {
 		if errors.Is(err, archives.NoMatch) {
 			return newFilesystemError(ErrCodeUnknownArchive, err)
 		}
 		return err
 	}
+	// Close the underlying archive file descriptor once the pre-check walk is
+	// done. Previously this fd was leaked on every successful decompression
+	// pre-check (Leak-2).
+	defer closer.Close()
 
 	var size atomic.Int64
 	return iofs.WalkDir(fsys, ".", func(path string, d iofs.DirEntry, err error) error {
@@ -215,49 +256,56 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 		}
 		defer reader.Close()
 
-		// Open the file for creation/writing
-		f, err := fs.unixFS.OpenFile(p, ufs.O_WRONLY|ufs.O_CREATE, 0o644)
-		if err != nil {
+		// A single-file decompressor (e.g. .log.gz) does not advertise its
+		// uncompressed size up front, so the size cannot be handed to fs.Write
+		// (whose up-front HasSpaceFor check is against a known newSize and whose
+		// io.LimitReader would silently truncate an unknown-length stream).
+		//
+		// Instead we wrap the decompression stream in a quotaLimitedReader and
+		// stream it through fs.streamToFile, which performs the SAME disk
+		// accounting primitive as fs.Write (fs.unixFS.Add based on the bytes
+		// actually copied) rather than the previous racy, ad-hoc per-chunk
+		// HasSpaceFor/addDisk loop writing to a raw *os.File. quotaLimitedReader
+		// enforces, on every Read:
+		//
+		//   - the unconditional archive-bomb cap (maxExtractTotalBytes) so a
+		//     decompression bomb is stopped even on unlimited-disk servers where
+		//     the quota check is a no-op, and
+		//   - the live disk quota (CanFit against current usage + bytes seen so
+		//     far) so the stream aborts BEFORE an over-quota byte is written,
+		//     consistently with the centralized quota path.
+		//
+		// Path confinement is preserved: p is opened through the sandboxed
+		// filesystem (fs.unixFS), exactly as before.
+		lr := &quotaLimitedReader{fs: fs, r: reader, remaining: maxExtractTotalBytes}
+		if err := fs.streamToFile(p, lr); err != nil {
 			return err
-		}
-		defer f.Close()
-
-		// Read in 4 KB chunks
-		buf := make([]byte, 4096)
-		for {
-			n, err := reader.Read(buf)
-			if n > 0 {
-
-				// Check quota before writing the chunk
-				if quotaErr := fs.HasSpaceFor(int64(n)); quotaErr != nil {
-					return quotaErr
-				}
-
-				// Write the chunk
-				if _, writeErr := f.Write(buf[:n]); writeErr != nil {
-					return writeErr
-				}
-
-				// Add to quota
-				fs.addDisk(int64(n))
-			}
-
-			if err != nil {
-				// EOF are expected
-				if err == io.EOF {
-					break
-				}
-
-				// Return any other
-				return err
-			}
 		}
 
 		return nil
 	}
 
+	// Running totals used to enforce the archive-bomb backstop caps. These are
+	// updated UNCONDITIONALLY for every entry, regardless of whether the server
+	// has a disk quota, so they protect hosts with unlimited disk where the
+	// quota-based HasSpaceFor checks are a no-op.
+	var (
+		entryCount int64
+		totalBytes int64
+	)
+
 	// Decompress and extract archive
 	return ex.Extract(ctx, opts.Reader, func(ctx context.Context, f archives.FileInfo) error {
+		// Count every entry (files and directories) towards the entry cap to
+		// guard against inode bombs (millions of tiny/empty entries).
+		entryCount++
+		if entryCount > maxExtractEntries {
+			return wrapError(
+				errors.Errorf("archive exceeds the maximum allowed entry count of %d", maxExtractEntries),
+				opts.FileName,
+			)
+		}
+
 		p := filepath.Join(opts.Directory, f.NameInArchive)
 		// If it is ignored, just don't do anything with the entry and skip over it.
 		if err := fs.IsIgnored(p); err != nil {
@@ -271,6 +319,18 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 			}
 			return nil
 		}
+
+		// Accumulate the uncompressed size and abort if the aggregate exceeds
+		// the total-size cap. This bounds decompression ("zip") bombs whose
+		// uncompressed payload would otherwise be effectively unbounded.
+		totalBytes += f.Size()
+		if totalBytes > maxExtractTotalBytes {
+			return wrapError(
+				errors.Errorf("archive exceeds the maximum allowed uncompressed size of %d bytes", maxExtractTotalBytes),
+				opts.FileName,
+			)
+		}
+
 		r, err := f.Open()
 		if err != nil {
 			return err
@@ -285,4 +345,81 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 		}
 		return nil
 	})
+}
+
+// quotaLimitedReader wraps the decompression stream for a single-file archive
+// (FS2). It enforces two limits on every Read so that no over-limit byte is
+// ever handed to the writer:
+//
+//   - remaining: the unconditional archive-bomb backstop. It is seeded with
+//     maxExtractTotalBytes and decremented by every byte read; once exhausted
+//     the reader fails. This applies even on unlimited-disk servers.
+//   - the live per-server disk quota, checked via fs.unixFS.CanFit against the
+//     number of bytes about to be returned. Because the consumer
+//     (streamToFile) adds those bytes to the tracked usage immediately after
+//     each Read, the next CanFit check sees the updated usage, so the limit is
+//     enforced consistently rather than against a stale snapshot.
+type quotaLimitedReader struct {
+	fs        *Filesystem
+	r         io.Reader
+	remaining int64
+}
+
+func (q *quotaLimitedReader) Read(p []byte) (int, error) {
+	// Bound this read by the remaining archive-bomb allowance so we never read
+	// past the cap.
+	if q.remaining <= 0 {
+		return 0, errors.Errorf("decompressed stream exceeds the maximum allowed uncompressed size of %d bytes", maxExtractTotalBytes)
+	}
+	if int64(len(p)) > q.remaining {
+		p = p[:q.remaining]
+	}
+
+	n, err := q.r.Read(p)
+	if n > 0 {
+		// Ensure the bytes we are about to surface still fit within the
+		// server's disk quota before they get written. CanFit is a no-op
+		// (returns true) when the server has unlimited disk, where the
+		// archive-bomb cap above is the active backstop instead.
+		if !q.fs.unixFS.CanFit(int64(n)) {
+			return 0, newFilesystemError(ErrCodeDiskSpace, nil)
+		}
+		q.remaining -= int64(n)
+	}
+	return n, err
+}
+
+// streamToFile writes an unknown-length reader to p through the sandboxed
+// filesystem, keeping disk-usage accounting consistent with the centralized
+// fs.Write path. It opens the destination through fs.unixFS (preserving path
+// confinement) and, after each chunk is written, reserves the written bytes
+// against the tracked usage with fs.unixFS.Add — the same primitive fs.Write
+// uses — instead of the previous racy HasSpaceFor/addDisk loop. The quota and
+// archive-bomb limits themselves are enforced upstream by quotaLimitedReader.
+func (fs *Filesystem) streamToFile(p string, r io.Reader) error {
+	f, err := fs.unixFS.OpenFile(p, ufs.O_WRONLY|ufs.O_CREATE|ufs.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	buf := make([]byte, 32*1024)
+	for {
+		n, rerr := r.Read(buf)
+		if n > 0 {
+			if _, werr := f.Write(buf[:n]); werr != nil {
+				return werr
+			}
+			// Reserve the bytes just written against the tracked disk usage so
+			// the next quota check (and every other concurrent operation) sees
+			// an up-to-date total.
+			fs.unixFS.Add(int64(n))
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				return nil
+			}
+			return rerr
+		}
+	}
 }
