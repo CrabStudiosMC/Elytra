@@ -42,9 +42,9 @@ func postTransfers(c *gin.Context) {
 		return
 	}
 
-	if !token.HasScope(tokens.ServerTransfer) {
-		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
-			"error": "Forbidden.",
+	if !token.IsUniqueRequest() || !token.HasScope(tokens.ServerTransfer) {
+		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
+			"error": "The requested resource was not found on this server.",
 		})
 		return
 	}
@@ -195,7 +195,7 @@ out:
 
 				hasChecksum = true
 
-				v, err := io.ReadAll(p)
+				v, err := io.ReadAll(io.LimitReader(p, 128))
 				if err != nil {
 					middleware.CaptureAndAbort(c, err)
 					return

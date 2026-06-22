@@ -8,11 +8,82 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"time"
 
 	"github.com/pyrohost/elytra/src/internal/progress"
 )
+
+// internalRanges mirrors the downloader package's block list of internal IP
+// ranges that the daemon must never connect to when given a panel-supplied
+// destination. This prevents the transfer push from being abused to POST a
+// full server archive to arbitrary internal addresses (SSRF).
+var internalRanges = []*net.IPNet{
+	mustParseCIDR("127.0.0.1/8"),
+	mustParseCIDR("10.0.0.0/8"),
+	mustParseCIDR("172.16.0.0/12"),
+	mustParseCIDR("192.168.0.0/16"),
+	mustParseCIDR("169.254.0.0/16"),
+	mustParseCIDR("::1/128"),
+	mustParseCIDR("fe80::/10"),
+	mustParseCIDR("fc00::/7"),
+}
+
+func mustParseCIDR(ip string) *net.IPNet {
+	_, block, err := net.ParseCIDR(ip)
+	if err != nil {
+		panic(fmt.Errorf("transfer: failed to parse CIDR: %s", err))
+	}
+	return block
+}
+
+// newPushClient returns an http.Client hardened against SSRF in the same way
+// as the downloader package: it blocks connections that resolve to loopback,
+// link-local, or RFC1918/ULA ranges at dial time, and refuses to follow
+// redirects. The destination is panel-supplied, so these protections are
+// required.
+func newPushClient() *http.Client {
+	dialer := &net.Dialer{LocalAddr: nil}
+
+	trnspt := http.DefaultTransport.(*http.Transport).Clone()
+	trnspt.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		c, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+
+		ipStr, _, err := net.SplitHostPort(c.RemoteAddr().String())
+		if err != nil {
+			return c, err
+		}
+		ip := net.ParseIP(ipStr)
+		if ip == nil {
+			return c, errors.New("transfer: invalid IP address")
+		}
+		if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsInterfaceLocalMulticast() {
+			return c, errors.New("transfer: destination resolves to internal network location")
+		}
+		for _, block := range internalRanges {
+			if !block.Contains(ip) {
+				continue
+			}
+			return c, errors.New("transfer: destination resolves to internal network location")
+		}
+		return c, nil
+	}
+
+	return &http.Client{
+		Timeout:   0,
+		Transport: trnspt,
+		// Disallow any redirect on an HTTP call. This is a security requirement:
+		// do not modify this logic without first ensuring that the new target
+		// location IS NOT within the current instance's local network.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
 
 // PushArchiveToTarget POSTs the archive to the target node and returns the
 // response body.
@@ -126,12 +197,13 @@ func (t *Transfer) PushArchiveToTarget(url, token string) ([]byte, error) {
 	}()
 
 	t.Log().Debug("sending archive to destination")
-	client := http.Client{Timeout: 0}
+	client := newPushClient()
 	res, err := client.Do(req)
 	if err != nil {
 		t.Log().Debug("error while sending archive to destination")
 		return nil, err
 	}
+	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected status code from destination: %d", res.StatusCode)
 	}
@@ -149,10 +221,9 @@ func (t *Transfer) PushArchiveToTarget(url, token string) ([]byte, error) {
 			t.Log().WithError(err).Debug("failed to send archive to destination")
 			return nil, fmt.Errorf("http error: %w, multipart error: %v", err, err2)
 		}
-		defer res.Body.Close()
 		t.Log().Debug("received response from destination")
 
-		v, err := io.ReadAll(res.Body)
+		v, err := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 		if err != nil {
 			return nil, fmt.Errorf("failed to read response body: %w", err)
 		}
