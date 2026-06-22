@@ -279,6 +279,13 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 		// filesystem (fs.unixFS), exactly as before.
 		lr := &quotaLimitedReader{fs: fs, r: reader, remaining: maxExtractTotalBytes}
 		if err := fs.streamToFile(p, lr); err != nil {
+			// streamToFile opens the destination with O_TRUNC, so on any error
+			// (bomb cap, CanFit, or a mid-stream write failure) a truncated or
+			// partial file is left behind. Remove it through the sandboxed
+			// filesystem so a failed decompression does not leave a corrupt
+			// artifact on disk. The removal error is ignored: the original
+			// extraction error is the meaningful one to surface.
+			_ = fs.unixFS.Remove(p)
 			return err
 		}
 
@@ -323,13 +330,29 @@ func (fs *Filesystem) extractStream(ctx context.Context, opts extractStreamOptio
 		// Accumulate the uncompressed size and abort if the aggregate exceeds
 		// the total-size cap. This bounds decompression ("zip") bombs whose
 		// uncompressed payload would otherwise be effectively unbounded.
-		totalBytes += f.Size()
-		if totalBytes > maxExtractTotalBytes {
+		//
+		// f.Size() comes from the attacker-controlled archive header, so it must
+		// be validated before it is added to the running total. A negative size
+		// would otherwise REDUCE totalBytes (defeating the cap), and a naive
+		// `totalBytes += f.Size()` could overflow int64 to a negative value
+		// (e.g. two entries each declaring ~MaxInt64), making the `>` check
+		// false and silently bypassing the bomb cap on unlimited-disk servers.
+		if f.Size() < 0 {
+			return wrapError(
+				errors.Errorf("archive entry declares a negative uncompressed size of %d bytes", f.Size()),
+				opts.FileName,
+			)
+		}
+		// Overflow-safe accumulation. Both totalBytes and maxExtractTotalBytes
+		// are non-negative here, and the check below guarantees totalBytes never
+		// exceeds the cap, so maxExtractTotalBytes-totalBytes never underflows.
+		if f.Size() > maxExtractTotalBytes-totalBytes {
 			return wrapError(
 				errors.Errorf("archive exceeds the maximum allowed uncompressed size of %d bytes", maxExtractTotalBytes),
 				opts.FileName,
 			)
 		}
+		totalBytes += f.Size()
 
 		r, err := f.Open()
 		if err != nil {
@@ -396,12 +419,38 @@ func (q *quotaLimitedReader) Read(p []byte) (int, error) {
 // against the tracked usage with fs.unixFS.Add — the same primitive fs.Write
 // uses — instead of the previous racy HasSpaceFor/addDisk loop. The quota and
 // archive-bomb limits themselves are enforced upstream by quotaLimitedReader.
+//
+// Because the destination is opened with O_TRUNC, any pre-existing file at p is
+// discarded. To mirror fs.Write's accounting (which adds n-currentSize), the
+// size of any pre-existing file is subtracted up front so the NET amount added
+// across the whole stream equals writtenSize-preExistingSize rather than the
+// full written size. Without this seeding, re-decompressing over an existing
+// destination would over-count the tracked disk usage by the old file's size.
 func (fs *Filesystem) streamToFile(p string, r io.Reader) error {
+	// Capture the size of any file already at the destination before it is
+	// truncated, so it can be removed from the accounting below.
+	var currentSize int64
+	if st, err := fs.unixFS.Stat(p); err == nil {
+		if !st.IsDir() {
+			currentSize = st.Size()
+		}
+	} else if !errors.Is(err, ufs.ErrNotExist) {
+		return err
+	}
+
 	f, err := fs.unixFS.OpenFile(p, ufs.O_WRONLY|ufs.O_CREATE|ufs.O_TRUNC, 0o644)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+
+	// The destination has now been truncated to zero bytes, so drop the
+	// pre-existing size from the tracked usage. The per-chunk Add calls below
+	// then re-add the bytes actually written, leaving a net delta of
+	// writtenSize-currentSize — identical to fs.Write.
+	if currentSize > 0 {
+		fs.unixFS.Add(-currentSize)
+	}
 
 	buf := make([]byte, 32*1024)
 	for {
