@@ -456,6 +456,20 @@ type Configuration struct {
 	// here. When empty, only the issuer claim is validated.
 	TokenExpectedAudience string `json:"token_expected_audience" yaml:"token_expected_audience"`
 
+	// RestrictTransferDestinations controls whether the daemon refuses to push
+	// server transfers to loopback, RFC1918 (10/8, 172.16/12, 192.168/16),
+	// link-local, or other internal/private addresses. This is a defense against
+	// a compromised Panel directing a node to exfiltrate a full server archive to
+	// an arbitrary internal address (SSRF).
+	//
+	// This option is DEFAULT-DISABLED because the transfer destination is the
+	// Panel-trusted connection address of another node (`$node->getConnectionAddress()`),
+	// and real Pterodactyl/Pelican clusters routinely run their nodes on PRIVATE
+	// IP addresses. Enabling this blocking by default would break legitimate
+	// node-to-node transfers on the most common deployment topology. Only enable
+	// this if your transfer destinations are NOT on private networks.
+	RestrictTransferDestinations bool `default:"false" json:"restrict_transfer_destinations" yaml:"restrict_transfer_destinations"`
+
 	Api    ApiConfiguration    `json:"api" yaml:"api"`
 	System SystemConfiguration `json:"system" yaml:"system"`
 	Docker DockerConfiguration `json:"docker" yaml:"docker"`

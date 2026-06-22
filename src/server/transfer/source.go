@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/internal/progress"
 )
 
@@ -38,11 +39,30 @@ func mustParseCIDR(ip string) *net.IPNet {
 	return block
 }
 
+// newTransferClient returns the http.Client used to push the server archive to
+// the transfer destination.
+//
+// When config.Get().RestrictTransferDestinations is FALSE (the default), a
+// plain http.Client is returned with no internal-IP dial restrictions and the
+// default redirect behaviour. This is required because the transfer
+// destination is the Panel-trusted connection address of another node, and
+// real clusters routinely run their nodes on private networks — blocking those
+// would break legitimate node-to-node transfers.
+//
+// When the flag is TRUE, the hardened newPushClient is returned, which blocks
+// internal/private destinations at dial time and refuses to follow redirects.
+func newTransferClient() *http.Client {
+	if config.Get().RestrictTransferDestinations {
+		return newPushClient()
+	}
+	return &http.Client{Timeout: 0}
+}
+
 // newPushClient returns an http.Client hardened against SSRF in the same way
 // as the downloader package: it blocks connections that resolve to loopback,
 // link-local, or RFC1918/ULA ranges at dial time, and refuses to follow
-// redirects. The destination is panel-supplied, so these protections are
-// required.
+// redirects. This is only used when RestrictTransferDestinations is enabled, as
+// the destination is panel-supplied.
 func newPushClient() *http.Client {
 	dialer := &net.Dialer{LocalAddr: nil}
 
@@ -197,7 +217,7 @@ func (t *Transfer) PushArchiveToTarget(url, token string) ([]byte, error) {
 	}()
 
 	t.Log().Debug("sending archive to destination")
-	client := newPushClient()
+	client := newTransferClient()
 	res, err := client.Do(req)
 	if err != nil {
 		t.Log().Debug("error while sending archive to destination")
