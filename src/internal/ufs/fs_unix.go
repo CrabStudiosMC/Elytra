@@ -632,6 +632,36 @@ func (fs *UnixFS) Symlink(oldpath, newpath string) error {
 	return nil
 }
 
+// Readlinkat returns the destination of the named symbolic link.
+//
+// It is like os.Readlink but allows passing an existing directory file
+// descriptor rather than needing to resolve one, keeping the operation
+// confined to the sandbox. The dirfd is expected to have been resolved via
+// safePath (or provided by a sandboxed walk), and name must be a single path
+// component within that directory.
+//
+// Like readlink(2), this reads the link itself and never follows it, so it
+// cannot be tricked into traversing a symlink planted inside the sandbox to
+// read a path on the host.
+func (fs *UnixFS) Readlinkat(dirfd int, name string) (string, error) {
+	for size := 128; ; size *= 2 {
+		buf := make([]byte, size)
+		var n int
+		if err := ignoringEINTR(func() error {
+			var err error
+			n, err = unix.Readlinkat(dirfd, name, buf)
+			return err
+		}); err != nil {
+			return "", ensurePathError(err, "readlinkat", name)
+		}
+		// If the buffer was filled completely the link target may have been
+		// truncated; grow the buffer and try again.
+		if n < size {
+			return string(buf[:n]), nil
+		}
+	}
+}
+
 // Touch will attempt to open a file for reading and/or writing. If the file
 // does not exist it will be created, and any missing parent directories will
 // also be created. The opened file may be truncated, only if `flag` has

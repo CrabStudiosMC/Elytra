@@ -9,18 +9,51 @@ import (
 
 // Checks if the given file or path is in the server's file denylist. If so, an Error
 // is returned, otherwise nil is returned.
+//
+// The matcher is always fed a clean, root-relative path so that callers passing
+// inconsistently-normalized inputs (e.g. "./foo", "a/../foo", or a leading "/")
+// cannot evade the denylist by referencing a protected file through a
+// non-canonical path.
 func (fs *Filesystem) IsIgnored(paths ...string) error {
 	for _, p := range paths {
-		//sp, err := fs.SafePath(p)
-		//if err != nil {
-		//	return err
-		//}
-		// TODO: update logic to use unixFS
-		if fs.denylist.MatchesPath(p) {
+		// Normalize the path to the same clean, root-relative form used
+		// throughout this package before matching against the denylist. If the
+		// path cannot be normalized to a location inside the server root we
+		// conservatively treat it as ignored/blocked rather than allowing it.
+		sp, err := fs.canonicalRelativePath(p)
+		if err != nil {
 			return errors.WithStack(&Error{code: ErrCodeDenylistFile, path: p, resolved: p})
+		}
+		if fs.denylist.MatchesPath(sp) {
+			return errors.WithStack(&Error{code: ErrCodeDenylistFile, path: p, resolved: sp})
 		}
 	}
 	return nil
+}
+
+// canonicalRelativePath cleans the provided path and returns it relative to the
+// server's root data directory, mirroring the normalization performed by the
+// underlying unixFS (see unsafePath). The returned path never contains any
+// "../" traversal arguments and never begins with a leading slash, which is the
+// form the denylist matcher expects. The server root itself is represented as
+// ".".
+//
+// An error is returned if the cleaned path resolves outside of the server root.
+func (fs *Filesystem) canonicalRelativePath(p string) (string, error) {
+	// unsafeFilePath cleans the path and strips/re-joins the server root,
+	// resolving any "../" traversal and leaving us with an absolute path rooted
+	// at the server data directory.
+	resolved := fs.unsafeFilePath(p)
+	if !fs.unsafeIsInDataDirectory(resolved) {
+		return "", errors.WithStack(&Error{code: ErrCodeDenylistFile, path: p, resolved: resolved})
+	}
+	// Trim the server root and any leading slash to produce a root-relative
+	// path. An empty result means the path pointed at the root itself.
+	rel := strings.TrimPrefix(strings.TrimPrefix(resolved, fs.Path()), "/")
+	if rel == "" {
+		return ".", nil
+	}
+	return rel, nil
 }
 
 // Generate a path to the file by cleaning it up and appending the root server path to it. This

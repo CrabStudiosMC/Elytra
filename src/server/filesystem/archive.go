@@ -282,7 +282,13 @@ func (a *Archive) addToArchive(dirfd int, name, relative string, entry ufs.DirEn
 		// the logs, but we're not going to stop the backup. There are far too many cases of
 		// symlinks causing all sorts of unnecessary pain in this process. Sucks to suck if
 		// it doesn't work.
-		target, err = os.Readlink(s.Name())
+		//
+		// Resolve the link through the sandbox using the same directory context the
+		// walk handed us (dirfd + basename), exactly like OpenFileat does for regular
+		// files below. Using os.Readlink with s.Name() (a basename) would resolve the
+		// link relative to the daemon's process CWD instead of the server directory,
+		// causing legitimate symlinks to be silently dropped from the archive.
+		target, err = a.Filesystem.unixFS.Readlinkat(dirfd, name)
 		if err != nil {
 			// Ignore the not exist errors specifically, since there is nothing important about that.
 			if !os.IsNotExist(err) {
