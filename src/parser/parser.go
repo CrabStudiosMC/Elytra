@@ -277,6 +277,19 @@ func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
 
 		path := "./" + strings.Replace(replacement.Match, ".", "/", -1)
 
+		// The match path is supplied by the Panel's egg configuration and is
+		// therefore attacker-influenced. etree's string-based FindElement and
+		// FindElements helpers compile the path with MustCompilePath, which
+		// PANICS on a malformed filter (e.g. "Root.Property[", "Foo[@x=]", or a
+		// path with mismatched quotes). Validate the compiled path exactly once
+		// here so that none of the FindElements/FindElement calls below can
+		// trigger that panic; if the path is invalid we simply skip this
+		// replacement rather than crashing the daemon.
+		if _, err := etree.CompilePath(path); err != nil {
+			log.WithField("path", path).WithField("error", err).Debug("parser: skipping replacement with malformed xml match path")
+			continue
+		}
+
 		// If we're not doing a wildcard replacement go ahead and create the
 		// missing element if we cannot find it yet.
 		//

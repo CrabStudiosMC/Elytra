@@ -70,6 +70,15 @@ func (e *Environment) Attach(ctx context.Context) error {
 	readerStarted := make(chan struct{})
 
 	go func() {
+		// Recover from any panic within this detached goroutine. A panic here would
+		// otherwise crash the entire daemon since there is no recover further up the
+		// stack. We only want to stop this container's attach loop, not the process.
+		defer func() {
+			if rec := recover(); rec != nil {
+				log.WithField("error", rec).WithField("container_id", e.Id).Error("recovered from panic in container attach goroutine")
+			}
+		}()
+
 		// Don't use the context provided to the function, that'll cause the polling to
 		// exit unexpectedly. We want a custom context for this, the one passed to the
 		// function is to avoid a hang situation when trying to attach to a container.
@@ -98,7 +107,11 @@ func (e *Environment) Attach(ctx context.Context) error {
 		if err := system.ScanReader(e.stream.Reader, func(v []byte) {
 			e.logCallbackMx.Lock()
 			defer e.logCallbackMx.Unlock()
-			e.logCallback(v)
+			// A line may arrive before SetLogCallback has been called, in which case
+			// the callback will still be nil. Guard against that to avoid a panic.
+			if e.logCallback != nil {
+				e.logCallback(v)
+			}
 		}); err != nil && err != io.EOF {
 			log.WithField("error", err).WithField("container_id", e.Id).Warn("error processing scanner line in console output")
 			return

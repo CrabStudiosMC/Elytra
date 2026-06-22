@@ -54,6 +54,11 @@ func (re *RequestError) Error() string {
 
 // StatusCode returns the status code of the response.
 func (re *RequestError) StatusCode() int {
+	// A RequestError decoded directly from a Panel JSON error payload has a
+	// nil unexported response, so guard against a nil-pointer dereference.
+	if re.response == nil {
+		return 0
+	}
 	return re.response.StatusCode
 }
 

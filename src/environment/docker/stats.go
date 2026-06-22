@@ -32,10 +32,20 @@ func (e *Environment) Uptime(ctx context.Context) (int64, error) {
 
 // Attach to the instance and then automatically emit an event whenever the resource usage for the
 // server process changes.
-func (e *Environment) pollResources(ctx context.Context) error {
+func (e *Environment) pollResources(ctx context.Context) (err error) {
 	if e.st.Load() == environment.ProcessOfflineState {
 		return errors.New("cannot enable resource polling on a stopped server")
 	}
+
+	// Recover from any panic within this detached goroutine. A panic in the stats
+	// decode loop would otherwise crash the entire daemon since there is no recover
+	// further up the stack. Convert it into an error so the loop exits cleanly.
+	defer func() {
+		if rec := recover(); rec != nil {
+			e.log().WithField("error", rec).Error("recovered from panic during environment resource polling")
+			err = errors.Errorf("environment/docker: recovered from panic during resource polling: %v", rec)
+		}
+	}()
 
 	e.log().Info("starting resource polling for container")
 	defer e.log().Debug("stopped resource polling for container")

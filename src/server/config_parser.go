@@ -3,6 +3,7 @@ package server
 import (
 	"runtime"
 
+	"github.com/apex/log"
 	"github.com/gammazero/workerpool"
 
 	"github.com/pyrohost/elytra/src/internal/ufs"
@@ -20,6 +21,19 @@ func (s *Server) UpdateConfigurationFiles() {
 		f := cf
 
 		pool.Submit(func() {
+			// The replacement Match/Replace values come from the Panel's egg
+			// configuration and are attacker-influenced. A malformed value can
+			// cause f.Parse (and the helpers it calls, e.g. etree path compilation
+			// or ReplaceValue.String()/Bytes() on bad escape sequences) to panic.
+			// The worker pool has no internal recover, so an unhandled panic here
+			// would unwind the worker goroutine and crash the whole daemon. Recover
+			// so that a single bad configuration file is logged and skipped instead.
+			defer func() {
+				if r := recover(); r != nil {
+					log.WithField("file_name", f.FileName).WithField("panic", r).Error("recovered from panic while processing server configuration file")
+				}
+			}()
+
 			file, err := s.Filesystem().UnixFS().Touch(f.FileName, ufs.O_RDWR|ufs.O_CREATE, 0o644)
 			if err != nil {
 				s.Log().WithField("file_name", f.FileName).WithField("error", err).Error("failed to open file for configuration")

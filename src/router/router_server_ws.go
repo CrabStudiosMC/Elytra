@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 
 	"net/http"
+	"runtime/debug"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -153,6 +154,18 @@ func getServerWebsocket(c *gin.Context) {
 		}
 
 		go func(msg websocket.Message) {
+			// This goroutine is detached from the gin request handler, so gin.Recovery()
+			// does not cover it. Any panic inside HandleInbound (power actions, command
+			// send, JSON marshal, environment calls, etc.) would otherwise crash the
+			// entire daemon and take down every server on the host. Recover here, log the
+			// panic with a stack trace, and keep the daemon alive.
+			defer func() {
+				if r := recover(); r != nil {
+					handler.Logger().WithField("panic", r).WithField("event", msg.Event).
+						Errorf("recovered from panic in websocket inbound handler:\n%s", debug.Stack())
+				}
+			}()
+
 			if err := handler.HandleInbound(ctx, msg); err != nil {
 				if errors.Is(err, server.ErrSuspended) {
 					cancel()
