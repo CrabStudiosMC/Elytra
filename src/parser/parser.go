@@ -323,12 +323,31 @@ func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
 				// This does not set a value, only ensures that the base structure exists. We start at index
 				// 1 because an XML document can only contain a single root element, and from there we'll
 				// work our way down the chain.
+				//
+				// The full slash-joined path was validated above with
+				// etree.CompilePath, but that guard is not sufficient here: a Match
+				// such as "Root.Property['a.b']" carries a dot *inside* a quoted
+				// predicate. Splitting on "." shatters that predicate across tags
+				// (e.g. "Property['a" and "b']"), and element.FindElement internally
+				// calls MustCompilePath, which PANICS on such a malformed segment.
+				// Validate each individual tag here and skip the whole replacement if
+				// any segment is malformed rather than crashing the daemon.
+				malformedTag := false
 				for _, tag := range parts[1:] {
+					if _, err := etree.CompilePath(tag); err != nil {
+						log.WithField("tag", tag).WithField("match", replacement.Match).WithField("error", err).
+							Debug("parser: skipping replacement with malformed xml tag segment")
+						malformedTag = true
+						break
+					}
 					if e := element.FindElement(tag); e == nil {
 						element = element.CreateElement(tag)
 					} else {
 						element = e
 					}
+				}
+				if malformedTag {
+					continue
 				}
 			}
 		}

@@ -201,6 +201,8 @@ func TestGetKeyValueCoercion(t *testing.T) {
 	})
 
 	t.Run("float", func(t *testing.T) {
+		// A Number-typed value (the egg author declared a numeric replacement) must
+		// still coerce into a float64.
 		cfr := stringReplacement("k", "", "")
 		cfr.ReplaceWith.valueType = jsonparser.Number
 
@@ -211,6 +213,55 @@ func TestGetKeyValueCoercion(t *testing.T) {
 		}
 		if v != 3.14159 {
 			t.Errorf("expected 3.14159, got %f", v)
+		}
+	})
+
+	t.Run("string-typed float-like value stays a string", func(t *testing.T) {
+		// "1.0" parses as a float, but the value is declared as a String, so it must
+		// be left untouched. Coercing it would turn "1.0" into the number 1.
+		cfr := stringReplacement("k", "", "")
+		cfr.ReplaceWith.valueType = jsonparser.String
+
+		got := cfr.getKeyValue("1.0")
+		if got != "1.0" {
+			t.Errorf("expected string \"1.0\", got %T (%v)", got, got)
+		}
+	})
+
+	t.Run("string-typed Infinity stays a string", func(t *testing.T) {
+		// strconv.ParseFloat accepts "Infinity"; coercing it would produce a
+		// non-finite float64 that JSON cannot marshal (it becomes null). A
+		// string-typed "Infinity" must be preserved verbatim.
+		cfr := stringReplacement("k", "", "")
+		cfr.ReplaceWith.valueType = jsonparser.String
+
+		got := cfr.getKeyValue("Infinity")
+		if got != "Infinity" {
+			t.Errorf("expected string \"Infinity\", got %T (%v)", got, got)
+		}
+	})
+
+	t.Run("string-typed underscore number stays a string", func(t *testing.T) {
+		// strconv.ParseFloat accepts Go-style underscores ("1_000" -> 1000). A
+		// string-typed value must not be silently rewritten into a number.
+		cfr := stringReplacement("k", "", "")
+		cfr.ReplaceWith.valueType = jsonparser.String
+
+		got := cfr.getKeyValue("1_000")
+		if got != "1_000" {
+			t.Errorf("expected string \"1_000\", got %T (%v)", got, got)
+		}
+	})
+
+	t.Run("number-typed non-finite value falls back to string", func(t *testing.T) {
+		// Even when the egg declared a Number, a non-finite literal must not reach
+		// JSON marshalling. We reject it and keep the raw string instead.
+		cfr := stringReplacement("k", "", "")
+		cfr.ReplaceWith.valueType = jsonparser.Number
+
+		got := cfr.getKeyValue("Infinity")
+		if got != "Infinity" {
+			t.Errorf("expected string \"Infinity\", got %T (%v)", got, got)
 		}
 	})
 

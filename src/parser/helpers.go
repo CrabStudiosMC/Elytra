@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -41,20 +42,29 @@ func (cfr *ConfigurationFileReplacement) getKeyValue(value string) interface{} {
 		return v
 	}
 
-	// Try to coerce the value into a numeric type, preferring a 64-bit integer so
-	// that large/precise integers are not silently mangled (strconv.Atoi is only
-	// guaranteed 32-bit, and floats were previously not handled at all and fell
-	// through to a string). Integers are attempted first so that whole numbers do
-	// not get represented as floats. If neither parse succeeds we fall back to the
-	// string representation.
-	//
-	// Returning int64/float64/bool/string keeps everything downstream
-	// (setValueAtPath, gabs and JSON marshalling) happy.
+	// Attempt a 64-bit integer coercion unconditionally. This matches long-standing
+	// upstream pterodactyl/wings behavior (which historically used strconv.Atoi
+	// without gating on the declared type), so a resolved numeric string such as a
+	// port "25565" still becomes a JSON number. ParseInt with a 64-bit width also
+	// avoids silently mangling large/precise integers (strconv.Atoi is only
+	// guaranteed 32-bit). Integers are attempted first so whole numbers do not get
+	// represented as floats.
 	if v, err := strconv.ParseInt(value, 10, 64); err == nil {
 		return v
 	}
-	if v, err := strconv.ParseFloat(value, 64); err == nil {
-		return v
+
+	// Float coercion is intentionally narrow. strconv.ParseFloat is far more
+	// permissive than ParseInt: it accepts Go-style underscores ("1_000"),
+	// trailing-zero strings ("1.0"), and the non-finite literals "Infinity"/"NaN".
+	// Applying it unconditionally corrupts genuinely string-typed config values
+	// (e.g. "1.0" -> 1, "1_000" -> 1000, and "Infinity"/"NaN" -> JSON null, since
+	// those cannot be marshalled). Only coerce when the egg author actually
+	// declared a numeric value, and reject non-finite results so they never reach
+	// JSON marshalling. Anything else falls through to the string representation.
+	if cfr.ReplaceWith.Type() == jsonparser.Number {
+		if v, err := strconv.ParseFloat(value, 64); err == nil && !math.IsInf(v, 0) && !math.IsNaN(v) {
+			return v
+		}
 	}
 
 	return value

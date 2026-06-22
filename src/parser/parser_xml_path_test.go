@@ -46,6 +46,12 @@ func TestParseXmlFileMalformedPathDoesNotPanic(t *testing.T) {
 		"Foo[@x=]",                // empty attribute value
 		"Root.Property['mismatch", // mismatched quotes
 		"Root.Property[@a='b'",    // unterminated predicate with quotes
+		// A dot inside a quoted predicate. The slash-joined full path
+		// ("./Root/Property['a/b']") compiles cleanly and so passes the
+		// joined-path CompilePath guard, but the structure-creation loop splits
+		// Match on "." and calls FindElement("Property['a"), which previously
+		// panicked the daemon via MustCompilePath.
+		"Root.Property['a.b']",
 	}
 
 	for _, m := range malformedMatches {
