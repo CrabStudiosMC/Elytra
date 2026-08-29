@@ -54,16 +54,18 @@ func limitControlBodySize() gin.HandlerFunc {
 // Configure configures the routing infrastructure for this daemon instance.
 func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manager) *gin.Engine {
 	gin.SetMode("release")
+	if config.Get().Api.AllowLegacyRequestIDlessMutations {
+		log.Warn("legacy request-ID-less job mutations are enabled by node-local configuration; use only during a controlled Panel rolling upgrade")
+	}
 
 	router := gin.New()
 	// Bound multipart in-memory buffering so large uploads spill to disk
 	// instead of being held entirely in RAM. This does not limit total upload
 	// size; see maxMultipartMemory.
 	router.MaxMultipartMemory = maxMultipartMemory
-	router.Use(gin.Recovery())
+	router.Use(transportAwareRecovery())
 	if err := router.SetTrustedProxies(config.Get().Api.TrustedProxies); err != nil {
 		panic(errors.WithStack(err))
-		return nil
 	}
 	router.Use(middleware.AttachRequestID(), middleware.CaptureErrors(), middleware.SetAccessControlHeaders())
 	router.Use(middleware.AttachServerManager(m), middleware.AttachApiClient(client), middleware.AttachJobManager(jobManager))
@@ -85,7 +87,10 @@ func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manage
 	}))
 
 	// These routes use signed URLs to validate access to the resource being requested.
-	router.GET("/download/backup", getDownloadBackup)
+	downloadPolicy := newBackupDownloadPolicy(config.Get().System.Backups)
+	router.GET("/download/backup", func(c *gin.Context) {
+		getDownloadBackup(c, downloadPolicy)
+	})
 	router.GET("/download/file", getDownloadFile)
 	router.POST("/upload/file", postServerUploadFiles)
 
@@ -109,6 +114,15 @@ func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manage
 	protected.DELETE("/api/transfers/:server", deleteTransfer)
 	protected.POST("/api/deauthorize-user", limitControlBodySize(), postDeauthorizeUser)
 
+	// Version 2 is intentionally mounted at a path an older daemon cannot
+	// accidentally match. It is the durable, request-id-required submission
+	// contract used by new Panel releases. Legacy mutation routes below also
+	// require request IDs by default; the node-local compatibility flag is a
+	// temporary escape hatch for a controlled old-Panel/new-daemon rollout.
+	v2Server := router.Group("/api/v2/servers/:server")
+	v2Server.Use(middleware.RequireAuthorization(), middleware.ServerExists())
+	v2Server.POST("/jobs", limitControlBodySize(), postCreateJobV2)
+
 	// These are server specific routes, and require that the request be authorized, and
 	// that the server exist on the Daemon.
 	server := router.Group("/api/servers/:server")
@@ -131,25 +145,30 @@ func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manage
 		server.DELETE("/transfer", deleteServerTransfer)
 
 		files := server.Group("/files")
+		fileOperations := files.Group("")
+		fileOperations.Use(middleware.FilesystemLease())
 		{
-			files.GET("/contents", getServerFileContents)
-			files.GET("/list-directory", getServerListDirectory)
-			files.PUT("/rename", limitControlBodySize(), putServerRenameFiles)
-			files.POST("/copy", limitControlBodySize(), postServerCopyFile)
+			fileOperations.GET("/contents", getServerFileContents)
+			fileOperations.GET("/list-directory", getServerListDirectory)
+			fileOperations.PUT("/rename", limitControlBodySize(), putServerRenameFiles)
+			fileOperations.POST("/copy", limitControlBodySize(), postServerCopyFile)
 			// NOTE: /write streams arbitrary file contents and is intentionally
 			// NOT body-size limited here (bounded instead by disk quota).
-			files.POST("/write", postServerWriteFile)
-			files.POST("/create-directory", limitControlBodySize(), postServerCreateDirectory)
-			files.POST("/delete", limitControlBodySize(), postServerDeleteFiles)
-			files.POST("/compress", limitControlBodySize(), postServerCompressFiles)
+			fileOperations.POST("/write", postServerWriteFile)
+			fileOperations.POST("/create-directory", limitControlBodySize(), postServerCreateDirectory)
+			fileOperations.POST("/delete", limitControlBodySize(), postServerDeleteFiles)
+			fileOperations.POST("/compress", limitControlBodySize(), postServerCompressFiles)
 			// NOTE: /decompress is treated as a data-plane route and is left
 			// uncapped to avoid any risk to large archive operations.
-			files.POST("/decompress", postServerDecompressFiles)
-			files.POST("/chmod", limitControlBodySize(), postServerChmodFile)
-			files.POST("/hash", limitControlBodySize(), postServerHashFiles)
+			fileOperations.POST("/decompress", postServerDecompressFiles)
+			fileOperations.POST("/chmod", limitControlBodySize(), postServerChmodFile)
+			fileOperations.POST("/hash", limitControlBodySize(), postServerHashFiles)
 
 			// NOTE: /pull endpoints are part of the remote-download data plane
-			// and are intentionally left uncapped.
+			// and are intentionally left uncapped. They deliberately sit outside
+			// the request lease: the Downloader owns a lease for the asynchronous
+			// streamed write, avoiding a nested RWMutex acquisition in foreground
+			// mode while restore is waiting for the request to drain.
 			files.GET("/pull", middleware.RemoteDownloadEnabled(), getServerPullingFiles)
 			files.POST("/pull", middleware.RemoteDownloadEnabled(), postServerPullRemoteFile)
 			files.DELETE("/pull/:download", middleware.RemoteDownloadEnabled(), deleteServerPullRemoteFile)
@@ -159,7 +178,7 @@ func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manage
 		{
 			backup.POST("", limitControlBodySize(), postServerBackup)
 			backup.POST("/:backup/restore", limitControlBodySize(), postServerRestoreBackup)
-			backup.DELETE("/:backup", deleteServerBackup)
+			backup.DELETE("/:backup", limitControlBodySize(), deleteServerBackup)
 			backup.POST("/integrity-check", limitControlBodySize(), postServerBackupIntegrityCheck)
 		}
 

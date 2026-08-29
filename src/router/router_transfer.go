@@ -11,8 +11,8 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
-	"os"
 	"strings"
+	"time"
 
 	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
@@ -82,6 +82,12 @@ func postTransfers(c *gin.Context) {
 		}
 
 		i.Server().SetTransferring(true)
+		if err := reactivateDeletedServerForAdd(c, manager, i.Server().ID()); err != nil {
+			i.Server().CleanupForDestroy()
+			_ = i.Server().Filesystem().UnixFS().Close()
+			middleware.CaptureAndAbort(c, err)
+			return
+		}
 		manager.Add(i.Server())
 
 		// We add the transfer to the list of transfers once we have a server instance to use.
@@ -91,6 +97,17 @@ func postTransfers(c *gin.Context) {
 		ctx, cancel = context.WithCancel(trnsfr.Context())
 		defer cancel()
 	}
+	filesystemLease, err := trnsfr.Server.AcquireFilesystemLeaseContext(ctx)
+	if err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+	defer func() {
+		if filesystemLease != nil {
+			filesystemLease.Release()
+		}
+	}()
+	fsys := filesystemLease.Filesystem()
 
 	// Any errors past this point (until the transfer is complete) will abort
 	// the transfer.
@@ -111,13 +128,16 @@ func postTransfers(c *gin.Context) {
 			// Only delete the files if the transfer actually failed, otherwise we could have
 			// unrecoverable data-loss.
 			if !successful && err != nil {
-				// Delete all extracted files.
-				go func(trnsfr *transfer.Transfer) {
-					_ = trnsfr.Server.Filesystem().UnixFS().Close()
-					if err := os.RemoveAll(trnsfr.Server.Filesystem().Path()); err != nil && !os.IsNotExist(err) {
-						trnsfr.Log().WithError(err).Warn("failed to delete local server files")
-					}
-				}(trnsfr)
+				// Release this request's shared lease before taking the exclusive
+				// teardown side of the same gate. Retirement rejects requests that
+				// authenticated while the temporary server was in the manager.
+				filesystemLease.Release()
+				filesystemLease = nil
+				cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 2*time.Minute)
+				defer cancelCleanup()
+				if cleanupErr := trnsfr.Server.RetireFilesystemAndRemove(cleanupCtx); cleanupErr != nil {
+					trnsfr.Log().WithError(cleanupErr).Warn("failed to retire and delete local server files")
+				}
 			}
 
 			trnsfr.Log().WithField("status", successful).WithError(err).Error("failed to set transfer status on panel")
@@ -179,7 +199,7 @@ out:
 				}
 
 				tee := io.TeeReader(p, h)
-				if err := trnsfr.Server.Filesystem().ExtractStreamUnsafe(ctx, "/", tee); err != nil {
+				if err := fsys.ExtractStreamUnsafe(ctx, "/", tee); err != nil {
 					middleware.CaptureAndAbort(c, err)
 					return
 				}

@@ -1,10 +1,12 @@
 package router
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 
+	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/jobs"
 	"github.com/pyrohost/elytra/src/router/middleware"
 )
@@ -32,7 +34,7 @@ func getJobStatus(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	response := gin.H{
 		"job_id":     instance.Job.GetID(),
 		"type":       instance.Job.GetType(),
 		"status":     instance.Status,
@@ -42,18 +44,44 @@ func getJobStatus(c *gin.Context) {
 		"result":     instance.Result,
 		"created_at": instance.CreatedAt,
 		"updated_at": instance.UpdatedAt,
-	})
+		"sequence":   instance.CallbackSequence,
+	}
+	if instance.RequestID != "" {
+		response["request_id"] = instance.RequestID
+	}
+	c.JSON(http.StatusOK, response)
+}
+
+type createJobRequest struct {
+	JobType   string                 `json:"job_type" binding:"required"`
+	JobData   map[string]interface{} `json:"job_data" binding:"required"`
+	RequestID string                 `json:"request_id"`
 }
 
 func postCreateJob(c *gin.Context) {
+	postCreateJobWithPolicy(c, false)
+}
+
+// postCreateJobV2 is the durable Panel submission contract. Unlike the legacy
+// route, request_id is mandatory so an ambiguous HTTP retry cannot create a
+// second mutation. Replays return the original binding with the same 202 body.
+func postCreateJobV2(c *gin.Context) {
+	postCreateJobWithPolicy(c, true)
+}
+
+func postCreateJobWithPolicy(c *gin.Context, requireRequestID bool) {
 	manager := middleware.ExtractJobManager(c)
 
-	var request struct {
-		JobType string                 `json:"job_type" binding:"required"`
-		JobData map[string]interface{} `json:"job_data" binding:"required"`
-	}
+	var request createJobRequest
 
 	if err := c.BindJSON(&request); err != nil {
+		return
+	}
+	if requireRequestID && request.RequestID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "request_id is required"})
+		return
+	}
+	if !requireRequestID && !legacyMutationRequestIDAllowed(c, request.RequestID) {
 		return
 	}
 
@@ -64,16 +92,51 @@ func postCreateJob(c *gin.Context) {
 	}
 	request.JobData["server_id"] = c.Param("server")
 
-	jobID, err := manager.CreateJob(request.JobType, request.JobData)
+	jobID, err := manager.CreateJobWithRequestID(request.JobType, request.JobData, request.RequestID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		c.JSON(jobCreationErrorStatus(err), gin.H{"error": err.Error()})
 		return
 	}
 
-	c.JSON(http.StatusAccepted, gin.H{
+	response := gin.H{
 		"job_id": jobID,
 		"status": "pending",
+	}
+	if instance, exists := manager.GetJob(jobID); exists {
+		response["status"] = instance.Status
+	}
+	if request.RequestID != "" {
+		response["request_id"] = request.RequestID
+	}
+	c.JSON(http.StatusAccepted, response)
+}
+
+// legacyMutationRequestIDAllowed fails closed for legacy mutation routes. The
+// opt-in exists solely to bridge a controlled rolling upgrade from a Panel that
+// cannot supply request IDs; v2 never consults it and always requires an ID.
+func legacyMutationRequestIDAllowed(c *gin.Context, requestID string) bool {
+	if requestID != "" || config.Get().Api.AllowLegacyRequestIDlessMutations {
+		return true
+	}
+	c.JSON(http.StatusBadRequest, gin.H{
+		"error": "request_id is required for mutating legacy job submissions",
 	})
+	return false
+}
+
+func jobCreationErrorStatus(err error) int {
+	switch {
+	case errors.Is(err, jobs.ErrRequestIDConflict), errors.Is(err, jobs.ErrServerSealed):
+		return http.StatusConflict
+	case errors.Is(err, jobs.ErrInvalidRequestID), errors.Is(err, jobs.ErrUnknownJobType):
+		return http.StatusBadRequest
+	case errors.Is(err, jobs.ErrInvalidJob):
+		return http.StatusUnprocessableEntity
+	case errors.Is(err, jobs.ErrQueueFull), errors.Is(err, jobs.ErrManagerStopped):
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusInternalServerError
+	}
 }
 
 func putUpdateJob(c *gin.Context) {

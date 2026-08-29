@@ -2,8 +2,8 @@ package router
 
 import (
 	"context"
+	"fmt"
 	"net/http"
-	"os"
 	"strconv"
 	"time"
 
@@ -194,131 +194,269 @@ func postServerReinstall(c *gin.Context) {
 // Deletes a server from the elytra daemon and dissociate its objects.
 func deleteServer(c *gin.Context) {
 	s := middleware.ExtractServer(c)
-
-	// Immediately suspend the server to prevent a user from attempting
-	// to start it while this process is running.
-	s.Config().SetSuspended(true)
-
-	// Notify all websocket clients that the server is being deleted.
-	// This is useful for two reasons, one to tell clients not to bother
-	// retrying to connect to the websocket.  And two, for transfers when
-	// the server has been successfully transferred to another node, and
-	// the client needs to switch to the new node.
-	if s.IsTransferring() {
-		s.Events().Publish(server.TransferStatusEvent, transfer.StatusCompleted)
+	serverManager := middleware.ExtractManager(c)
+	jobManager := middleware.ExtractJobManager(c)
+	cleanupManager := serverManager.DeletionCleanupManager()
+	serverID := s.ID()
+	wasSuspended := s.IsSuspended()
+	if cleanupManager == nil {
+		middleware.CaptureAndAbort(c, errors.New("durable deletion cleanup is not configured"))
+		return
 	}
-	s.Events().Publish(server.DeletedEvent, nil)
 
-	s.CleanupForDestroy()
+	s.Config().SetSuspended(true)
+	sealed := false
+	handedOff := false
+	var lease *server.BackupLease
+	var filesystemLease *server.FilesystemLease
+	var powerActionLease *server.PowerActionLease
+	defer func() {
+		if filesystemLease != nil {
+			filesystemLease.Release()
+		}
+		if powerActionLease != nil {
+			powerActionLease.Release()
+		}
+		if handedOff {
+			return
+		}
+		if lease != nil {
+			lease.Release()
+		}
+		if sealed {
+			jobManager.UnsealServer(serverID)
+		}
+		s.Config().SetSuspended(wasSuspended)
+	}()
 
-	// Remove any pending remote file downloads for the server.
-	for _, dl := range downloader.ByServer(s.ID()) {
+	// Stop admission and drain/cancel all active jobs before joining the same
+	// per-server repository critical section used by backup jobs and readers.
+	preflightCtx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Minute)
+	defer cancel()
+	sealed = true
+	if err := jobManager.SealServerAndWait(preflightCtx, serverID); err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+
+	var err error
+	lease, err = serverManager.AcquireBackupLeaseContext(preflightCtx, serverID)
+	if err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+
+	// Repository cleanup must finish before the daemon returns 204. The Panel
+	// retains the server record until that response, so every retry can fetch a
+	// fresh repository password and STS session instead of persisting secrets in
+	// the daemon's durable queue. Do not inherit the HTTP disconnect: a Panel
+	// client timeout must leave cleanup running to a bounded completion while the
+	// server remains sealed and its repository lease is held.
+	repositoryCtx, repositoryCancel := context.WithTimeout(s.Context(), 45*time.Minute)
+	defer repositoryCancel()
+	repositoryConfigs, err := captureServerBackupRepositoryConfigs(repositoryCtx, serverManager.Client(), serverID)
+	if err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+	if err := destroyCapturedServerBackupRepositories(repositoryCtx, serverID, repositoryConfigs); err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+
+	// Only non-secret filesystem cleanup is durable. If Elytra crashes before
+	// this record is activated, the Panel still owns the server and a retry will
+	// repeat the idempotent repository cleanup with fresh credentials. Once it is
+	// activated, all remote repositories have already been proven absent.
+	cleanupTask := server.DeletionCleanupTask{
+		ServerID: serverID,
+		RootPath: s.Filesystem().Path(),
+	}
+	if err := cleanupManager.Prepare(cleanupTask); err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+	discardPrepared := true
+	defer func() {
+		if discardPrepared {
+			if err := cleanupManager.DiscardPrepared(serverID); err != nil {
+				log.WithFields(log.Fields{"server_id": serverID, "error": err}).Error("failed to discard uncommitted deletion cleanup task")
+			}
+		}
+	}()
+
+	// Drain every power action before touching the environment. This gate also
+	// joins the underlying power lock used directly by restore, and remains held
+	// through the durable handoff so Paper cannot start between preflight and
+	// committed removal. Like repository cleanup, finishing the already accepted
+	// deletion is independent of an HTTP client disconnect.
+	commitCtx, commitCancel := context.WithTimeout(s.Context(), 2*time.Minute)
+	defer commitCancel()
+	powerActionLease, err = s.AcquireExclusivePowerActionLeaseContext(commitCtx)
+	if err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+
+	// Cancel long-lived SFTP and downloader users before requesting the write
+	// side of the filesystem gate. Open handles and acknowledged background
+	// writers hold shared leases, so acquiring this lease drains them before the
+	// filesystem is closed or its root is removed.
+	s.Sftp().CancelAll()
+	for _, dl := range downloader.ByServer(serverID) {
 		dl.Cancel()
 	}
+	filesystemLease, err = s.AcquireExclusiveFilesystemLeaseContext(commitCtx)
+	if err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+	cleanupFilesystem := filesystemLease.Filesystem()
+	if cleanupFilesystem.Path() != cleanupTask.RootPath {
+		middleware.CaptureAndAbort(c, errors.New("server filesystem changed during deletion preflight"))
+		return
+	}
 
-	// Destroy the environment; in Docker this will handle a running container and
-	// forcibly terminate it before removing the container, so we do not need to handle
-	// that here.
+	// Repository users were drained and their cleanup completed above. Nothing
+	// can touch the environment or live tree until the remaining power and
+	// filesystem users have drained and the root-cleanup record is safely on disk.
 	if err := s.Environment.Destroy(); err != nil {
 		middleware.CaptureAndAbort(c, err)
 		return
 	}
 
-	// Destroy backup repositories to prevent orphaned data on S3 and local storage.
-	// This runs in the background since repository destruction can take time for large repositories.
-	go destroyServerBackupRepositories(c.Request.Context(), s, middleware.ExtractManager(c).Client())
-
-	// Once the environment is terminated, remove the server files from the system. This is
-	// done in a separate process since failure is not the end of the world and can be
-	// manually cleaned up after the fact.
-	//
-	// In addition, servers with large amounts of files can take some time to finish deleting,
-	// so we don't want to block the HTTP call while waiting on this.
-	go func(s *server.Server) {
-		fs := s.Filesystem()
-		p := fs.Path()
-		_ = fs.UnixFS().Close()
-		if err := os.RemoveAll(p); err != nil {
-			log.WithFields(log.Fields{"path": p, "error": err}).Warn("failed to remove server files during deletion process")
+	cleanupLease := lease
+	if err := cleanupManager.ActivateWithHandoff(serverID, cleanupLease.Release, func() {
+		if err := powerActionLease.Retire(); err != nil {
+			// The cleanup task is already durably committed. Failure here can only
+			// indicate programmer misuse, so replay is safer than permitting a
+			// queued start against an environment that is about to be destroyed.
+			log.WithFields(log.Fields{"server_id": serverID, "error": err}).Fatal("failed to retire power actions during committed server deletion")
 		}
-	}(s)
+		if err := filesystemLease.Retire(); err != nil {
+			// This can only indicate programmer misuse of a nil/shared lease. The
+			// cleanup task is already durably committed, so terminating and replaying
+			// is safer than allowing stale requests to mutate the deleted root.
+			log.WithFields(log.Fields{"server_id": serverID, "error": err}).Fatal("failed to retire filesystem during committed server deletion")
+		}
+		// Notify all websocket clients only after cleanup is durably committed.
+		if s.IsTransferring() {
+			s.Events().Publish(server.TransferStatusEvent, transfer.StatusCompleted)
+		}
+		s.Events().Publish(server.DeletedEvent, nil)
+		s.CleanupForDestroy()
 
-	middleware.ExtractManager(c).Remove(func(server *server.Server) bool {
-		return server.ID() == s.ID()
-	})
+		// Retiring the lock wakes and rejects requests which authenticated
+		// before the server was removed. The tombstone is deliberately retained
+		// after cleanup and can only be cleared by an explicit server re-add.
+		serverManager.RetireBackupRepository(serverID)
+		serverManager.Remove(func(match *server.Server) bool {
+			return match.ID() == serverID
+		})
+		if err := cleanupFilesystem.UnixFS().Close(); err != nil {
+			log.WithFields(log.Fields{"server_id": serverID, "error": err}).Warn("failed to close server filesystem before durable deletion cleanup")
+		}
+	}); err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+	discardPrepared = false
+	filesystemLease.Release()
+	filesystemLease = nil
+	powerActionLease.Release()
+	powerActionLease = nil
+	lease = nil
+	handedOff = true
 
 	c.Status(http.StatusNoContent)
 }
 
-// destroyServerBackupRepositories destroys all backup repositories (local and S3) for a server.
-func destroyServerBackupRepositories(ctx context.Context, s *server.Server, client remote.Client) {
-	logger := log.WithField("server_id", s.ID())
+func captureServerBackupRepositoryConfigs(ctx context.Context, client remote.Client, serverID string) ([]server.DeletionCleanupRepository, error) {
+	out := make([]server.DeletionCleanupRepository, 0, 2)
+	for _, backupType := range []string{"local", "s3"} {
+		rusticConfig, err := client.GetServerRusticConfig(ctx, serverID, backupType)
+		if err != nil {
+			return nil, fmt.Errorf("failed to capture %s rustic configuration: %w", backupType, err)
+		}
 
-	repositories := []struct {
-		name       string
-		backupType string
-	}{
-		{"local", "local"},
-		{"s3", "s3"},
+		captured := server.DeletionCleanupRepository{
+			Type:      backupType,
+			Password:  rusticConfig.RepositoryPassword,
+			LocalPath: rusticConfig.RepositoryPath,
+		}
+		if backupType == "local" && captured.LocalPath == "" {
+			continue
+		}
+		if backupType == "s3" {
+			// S3 repository identity comes from the bucket/endpoint. Historical
+			// Panel responses legitimately leave RepositoryPath empty, so path is
+			// not a configuredness signal for this adapter.
+			if captured.LocalPath == "" && rusticConfig.S3Credentials == nil {
+				continue
+			}
+			if rusticConfig.S3Credentials == nil {
+				return nil, errors.New("cannot capture S3 rustic configuration: credentials are missing")
+			}
+			creds := rusticConfig.S3Credentials
+			if creds.Bucket == "" {
+				return nil, errors.New("cannot capture S3 rustic configuration: bucket is missing")
+			}
+			captured.S3Config = &backup.S3Config{
+				Bucket:          creds.Bucket,
+				Region:          creds.Region,
+				Endpoint:        creds.Endpoint,
+				AccessKeyID:     creds.AccessKeyID,
+				SecretAccessKey: creds.SecretAccessKey,
+				SessionToken:    creds.SessionToken,
+				ForcePathStyle:  creds.ForcePathStyle,
+				DisableSSL:      creds.DisableSSL,
+				CACertPath:      creds.CACertPath,
+			}
+		}
+		out = append(out, captured)
 	}
+	return out, nil
+}
 
-	for _, repoInfo := range repositories {
-		func() {
-			rusticConfig, err := client.GetServerRusticConfig(ctx, s.ID(), repoInfo.backupType)
-			if err != nil {
-				logger.WithFields(log.Fields{
-					"type":  repoInfo.backupType,
-					"error": err,
-				}).Warn("failed to get rustic config for repository destruction, repository may not exist")
-				return
-			}
+// destroyCapturedServerBackupRepositories consumes credentials only in memory
+// and proves each configured repository absent before server deletion can be
+// acknowledged to the Panel. Callers fetch a new capture for every HTTP retry,
+// which naturally refreshes temporary S3 credentials.
+func destroyCapturedServerBackupRepositories(ctx context.Context, serverID string, repositories []server.DeletionCleanupRepository) error {
+	for _, captured := range repositories {
+		cfg := backup.Config{
+			ServerUUID: serverID,
+			Password:   captured.Password,
+			BackupType: captured.Type,
+			LocalPath:  captured.LocalPath,
+			S3Config:   captured.S3Config,
+		}
 
-			var repository backup.Repository
-			var repoErr error
+		var repository backup.Repository
+		var err error
+		switch captured.Type {
+		case "local":
+			repository, err = backup.NewLocalRepository(cfg)
+		case "s3":
+			repository, err = backup.NewS3Repository(cfg)
+		default:
+			return fmt.Errorf("unsupported backup repository type %q", captured.Type)
+		}
+		if err != nil {
+			return fmt.Errorf("create %s repository cleanup: %w", captured.Type, err)
+		}
 
-			config := backup.Config{
-				ServerUUID: s.ID(),
-				Password:   rusticConfig.RepositoryPassword,
-				BackupType: repoInfo.backupType,
-			}
-
-			if repoInfo.backupType == "local" {
-				config.LocalPath = rusticConfig.RepositoryPath
-				repository, repoErr = backup.NewLocalRepository(config)
-			} else {
-				config.S3Config = &backup.S3Config{
-					Endpoint:        rusticConfig.S3Credentials.Endpoint,
-					Bucket:          rusticConfig.S3Credentials.Bucket,
-					AccessKeyID:     rusticConfig.S3Credentials.AccessKeyID,
-					SecretAccessKey: rusticConfig.S3Credentials.SecretAccessKey,
-					Region:          rusticConfig.S3Credentials.Region,
-				}
-				config.LocalPath = rusticConfig.RepositoryPath
-				repository, repoErr = backup.NewS3Repository(config)
-			}
-
-			if repoErr != nil {
-				logger.WithFields(log.Fields{
-					"type":  repoInfo.backupType,
-					"error": repoErr,
-				}).Error("failed to create repository instance for destruction")
-				return
-			}
-			defer repository.Close()
-
-			destroyCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-			defer cancel()
-
-			if err := repository.Destroy(destroyCtx); err != nil {
-				logger.WithFields(log.Fields{
-					"type":  repoInfo.backupType,
-					"error": err,
-				}).Error("failed to destroy backup repository")
-			} else {
-				logger.WithField("type", repoInfo.backupType).Info("successfully destroyed backup repository")
-			}
-		}()
+		destroyErr := repository.Destroy(ctx)
+		closeErr := repository.Close()
+		if destroyErr != nil {
+			return fmt.Errorf("destroy %s repository: %w", captured.Type, destroyErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close %s repository cleanup: %w", captured.Type, closeErr)
+		}
+		log.WithFields(log.Fields{"server_id": serverID, "type": captured.Type}).Info("synchronously destroyed backup repository before server deletion")
 	}
+	return nil
 }
 
 // Adds any of the JTIs passed through in the body to the deny list for the websocket

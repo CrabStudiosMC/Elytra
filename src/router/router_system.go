@@ -78,6 +78,12 @@ func postCreateServer(c *gin.Context) {
 		middleware.CaptureAndAbort(c, err)
 		return
 	}
+	if err := reactivateDeletedServerForAdd(c, manager, install.Server().ID()); err != nil {
+		install.Server().CleanupForDestroy()
+		_ = install.Server().Filesystem().UnixFS().Close()
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
 
 	// Plop that server instance onto the request so that it can be referenced in
 	// requests from here-on out.
@@ -87,8 +93,15 @@ func postCreateServer(c *gin.Context) {
 	// cycle. If there are any errors they will be logged and communicated back
 	// to the Panel where a reinstall may take place.
 	go func(i *installer.Installer) {
-		if err := i.Server().CreateEnvironment(); err != nil {
-			i.Server().Log().WithField("error", err).Error("failed to create server environment during install process")
+		filesystemLease, err := i.Server().AcquireFilesystemLeaseContext(i.Server().Context())
+		if err != nil {
+			i.Server().Log().WithField("error", err).Error("failed to acquire server filesystem during environment creation")
+			return
+		}
+		createErr := i.Server().CreateEnvironment()
+		filesystemLease.Release()
+		if createErr != nil {
+			i.Server().Log().WithField("error", createErr).Error("failed to create server environment during install process")
 			return
 		}
 
@@ -112,6 +125,25 @@ func postCreateServer(c *gin.Context) {
 	}(install)
 
 	c.Status(http.StatusAccepted)
+}
+
+// reactivateDeletedServerForAdd is intentionally called only by authenticated
+// server-create and incoming-transfer paths. Ordinary or stale requests can
+// never clear deletion tombstones.
+func reactivateDeletedServerForAdd(c *gin.Context, manager *server.Manager, serverID string) error {
+	cleanups := manager.DeletionCleanupManager()
+	if cleanups == nil {
+		return errors.New("durable deletion cleanup is not configured")
+	}
+	reactivated, err := cleanups.Reactivate(serverID)
+	if err != nil {
+		return err
+	}
+	if reactivated {
+		manager.ReactivateBackupRepository(serverID)
+		middleware.ExtractJobManager(c).UnsealServer(serverID)
+	}
+	return nil
 }
 
 type postUpdateConfigurationResponse struct {

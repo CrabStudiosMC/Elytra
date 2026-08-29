@@ -26,8 +26,49 @@ type Manager struct {
 	mu                 sync.RWMutex
 	client             remote.Client
 	servers            []*Server
+	deletionCleanups   *DeletionCleanupManager
 	backupOperationsMu sync.Mutex
-	backupOperations   map[string]*sync.Mutex
+	backupOperations   map[string]*backupOperationLock
+}
+
+// backupOperationLock is deliberately reference counted. A reference is taken
+// before waiting for the gate, so a server being removed cannot discard the
+// lock and allow a second, concurrent lock for the same repository to appear.
+type backupOperationLock struct {
+	gate             chan struct{}
+	retiredCh        chan struct{}
+	references       int
+	retired          bool
+	removeWhenUnused bool
+}
+
+var ErrBackupRepositoryRetired = errors.New("backup repository access is retired for this server")
+
+func newBackupOperationLock() *backupOperationLock {
+	l := &backupOperationLock{gate: make(chan struct{}, 1), retiredCh: make(chan struct{})}
+	l.gate <- struct{}{}
+	return l
+}
+
+// BackupLease represents exclusive access to a server's backup repositories.
+// It captures the exact lock entry acquired by the caller, rather than looking
+// it up again during release.
+type BackupLease struct {
+	manager  *Manager
+	serverID string
+	lock     *backupOperationLock
+	once     sync.Once
+}
+
+// Release relinquishes this lease. It is safe to call more than once.
+func (l *BackupLease) Release() {
+	if l == nil || l.manager == nil || l.lock == nil {
+		return
+	}
+	l.once.Do(func() {
+		l.lock.gate <- struct{}{}
+		l.manager.releaseBackupLockReference(l.serverID, l.lock)
+	})
 }
 
 // NewManager returns a new server manager instance. This will boot up all the
@@ -47,7 +88,7 @@ func NewManager(ctx context.Context, client remote.Client) (*Manager, error) {
 func NewEmptyManager(client remote.Client) *Manager {
 	return &Manager{
 		client:           client,
-		backupOperations: make(map[string]*sync.Mutex),
+		backupOperations: make(map[string]*backupOperationLock),
 	}
 }
 
@@ -55,6 +96,21 @@ func NewEmptyManager(client remote.Client) *Manager {
 // Panel API.
 func (m *Manager) Client() remote.Client {
 	return m.client
+}
+
+// SetDeletionCleanupManager attaches the durable deletion cleanup queue used by
+// the server deletion route.
+func (m *Manager) SetDeletionCleanupManager(cleanups *DeletionCleanupManager) {
+	m.mu.Lock()
+	m.deletionCleanups = cleanups
+	m.mu.Unlock()
+}
+
+// DeletionCleanupManager returns the durable deletion cleanup queue.
+func (m *Manager) DeletionCleanupManager() *DeletionCleanupManager {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.deletionCleanups
 }
 
 // Len returns the count of servers stored in the manager instance.
@@ -149,13 +205,8 @@ func (m *Manager) Remove(filter func(match *Server) bool) {
 	}
 	m.servers = r
 
-	// Clean up backup operation locks for removed servers
-	if len(removedIDs) > 0 {
-		m.backupOperationsMu.Lock()
-		for _, id := range removedIDs {
-			delete(m.backupOperations, id)
-		}
-		m.backupOperationsMu.Unlock()
+	for _, id := range removedIDs {
+		m.scheduleBackupLockRemoval(id)
 	}
 }
 
@@ -219,6 +270,7 @@ func (m *Manager) InitServer(data remote.ServerConfigurationResponse) (*Server, 
 	if err != nil {
 		return nil, errors.WithStackIf(err)
 	}
+	s.filesystemGeneration = 1
 
 	// Right now we only support a Docker based environment, so I'm going to hard code
 	// this logic in. When we're ready to support other environment we'll need to make
@@ -300,25 +352,141 @@ func (m *Manager) init(ctx context.Context) error {
 	return nil
 }
 
-// AcquireBackupLock acquires a per-server backup operation lock to prevent concurrent backup operations.
-func (m *Manager) AcquireBackupLock(serverID string) {
-	m.backupOperationsMu.Lock()
-	if _, exists := m.backupOperations[serverID]; !exists {
-		m.backupOperations[serverID] = &sync.Mutex{}
+// AcquireBackupLease acquires exclusive access to a server's backup
+// repositories. The returned token must be released by the caller.
+func (m *Manager) AcquireBackupLease(serverID string) *BackupLease {
+	lease, err := m.AcquireBackupLeaseContext(context.Background(), serverID)
+	if err != nil {
+		panic(err)
 	}
-	mu := m.backupOperations[serverID]
-	m.backupOperationsMu.Unlock()
-
-	mu.Lock()
+	return lease
 }
 
-// ReleaseBackupLock releases a per-server backup operation lock.
+// AcquireBackupLeaseContext is AcquireBackupLease with cancellation while
+// waiting. A canceled waiter releases its reference without entering the
+// repository critical section.
+func (m *Manager) AcquireBackupLeaseContext(ctx context.Context, serverID string) (*BackupLease, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	m.backupOperationsMu.Lock()
+	entry, exists := m.backupOperations[serverID]
+	if !exists {
+		entry = newBackupOperationLock()
+		m.backupOperations[serverID] = entry
+	} else if entry.retired {
+		m.backupOperationsMu.Unlock()
+		return nil, ErrBackupRepositoryRetired
+	}
+	entry.references++
+	m.backupOperationsMu.Unlock()
+
+	select {
+	case <-ctx.Done():
+		m.releaseBackupLockReference(serverID, entry)
+		return nil, ctx.Err()
+	case <-entry.retiredCh:
+		m.releaseBackupLockReference(serverID, entry)
+		return nil, ErrBackupRepositoryRetired
+	case <-entry.gate:
+		m.backupOperationsMu.Lock()
+		retired := entry.retired
+		m.backupOperationsMu.Unlock()
+		if retired {
+			entry.gate <- struct{}{}
+			m.releaseBackupLockReference(serverID, entry)
+			return nil, ErrBackupRepositoryRetired
+		}
+		return &BackupLease{manager: m, serverID: serverID, lock: entry}, nil
+	}
+}
+
+func (m *Manager) releaseBackupLockReference(serverID string, entry *backupOperationLock) {
+	m.backupOperationsMu.Lock()
+	defer m.backupOperationsMu.Unlock()
+
+	if entry.references > 0 {
+		entry.references--
+	}
+	if entry.references == 0 && entry.removeWhenUnused && m.backupOperations[serverID] == entry {
+		delete(m.backupOperations, serverID)
+	}
+}
+
+func (m *Manager) scheduleBackupLockRemoval(serverID string) {
+	m.backupOperationsMu.Lock()
+	defer m.backupOperationsMu.Unlock()
+
+	entry, exists := m.backupOperations[serverID]
+	if !exists {
+		return
+	}
+	// Explicit repository retirement is a tombstone. Cleanup completion does
+	// not remove it; only an authenticated, deliberate server re-add may do so.
+	if entry.retired {
+		return
+	}
+	if entry.references == 0 {
+		delete(m.backupOperations, serverID)
+		return
+	}
+	entry.removeWhenUnused = true
+}
+
+// RetireBackupRepository rejects new and already-waiting repository leases.
+// The caller that is orchestrating deletion keeps its existing lease until all
+// cleanup is complete.
+func (m *Manager) RetireBackupRepository(serverID string) {
+	m.backupOperationsMu.Lock()
+	defer m.backupOperationsMu.Unlock()
+
+	entry, exists := m.backupOperations[serverID]
+	if !exists {
+		entry = newBackupOperationLock()
+		m.backupOperations[serverID] = entry
+	}
+	if !entry.retired {
+		entry.retired = true
+		close(entry.retiredCh)
+	}
+}
+
+// ReactivateBackupRepository removes a retired lock for a deliberate server
+// re-add. Outstanding stale waiters keep the tombstone alive until they unwind,
+// so they cannot cross from the deleted repository into the new one.
+func (m *Manager) ReactivateBackupRepository(serverID string) {
+	m.backupOperationsMu.Lock()
+	defer m.backupOperationsMu.Unlock()
+
+	entry, exists := m.backupOperations[serverID]
+	if !exists || !entry.retired {
+		return
+	}
+	entry.removeWhenUnused = true
+	if entry.references == 0 {
+		delete(m.backupOperations, serverID)
+	}
+}
+
+// AcquireBackupLock is retained for compatibility. New code should keep the
+// BackupLease returned by AcquireBackupLease instead.
+func (m *Manager) AcquireBackupLock(serverID string) {
+	_ = m.AcquireBackupLease(serverID)
+}
+
+// ReleaseBackupLock is retained for compatibility with legacy callers. Lock
+// entries cannot be retired while a legacy holder or waiter references them.
 func (m *Manager) ReleaseBackupLock(serverID string) {
 	m.backupOperationsMu.Lock()
-	mu, exists := m.backupOperations[serverID]
+	entry, exists := m.backupOperations[serverID]
 	m.backupOperationsMu.Unlock()
 
 	if exists {
-		mu.Unlock()
+		entry.gate <- struct{}{}
+		m.releaseBackupLockReference(serverID, entry)
 	}
 }

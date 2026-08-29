@@ -111,6 +111,15 @@ func (t *Transfer) PushArchiveToTarget(url, token string) ([]byte, error) {
 	ctx, cancel := context.WithCancel(t.ctx)
 	defer cancel()
 
+	// The transfer streams the live filesystem long after the initiating HTTP
+	// request has returned. Pin that generation for the complete stream so an
+	// atomic restore cannot retire it mid-transfer.
+	filesystemLease, err := t.Server.AcquireFilesystemLeaseContext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to acquire server filesystem for transfer: %w", err)
+	}
+	defer filesystemLease.Release()
+
 	t.SendMessage("Preparing to stream server data to destination...")
 	t.SetStatus(StatusProcessing)
 

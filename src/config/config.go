@@ -98,6 +98,15 @@ type ApiConfiguration struct {
 
 	// A list of IP address of proxies that may send a X-Forwarded-For header to set the true clients IP
 	TrustedProxies []string `json:"trusted_proxies" yaml:"trusted_proxies"`
+
+	// AllowLegacyRequestIDlessMutations temporarily permits mutating legacy job
+	// routes to accept requests without an idempotency key. It exists only for a
+	// controlled old-Panel/new-Elytra rolling upgrade and is deliberately excluded
+	// from API configuration updates so the Panel cannot remotely weaken job
+	// admission. Keep this disabled once every Panel submits jobs through the v2
+	// request-id-required contract; retries without a request ID can otherwise run
+	// the same backup mutation more than once.
+	AllowLegacyRequestIDlessMutations bool `default:"false" json:"-" yaml:"allow_legacy_request_idless_mutations"`
 }
 
 // RemoteQueryConfiguration defines the configuration settings for remote requests
@@ -290,6 +299,25 @@ type Backups struct {
 	//
 	// Defaults to "best_speed" (level 1)
 	CompressionLevel string `default:"best_speed" yaml:"compression_level"`
+
+	// DownloadConcurrency is the maximum number of Rustic backup archives that
+	// may be reconstructed concurrently by this node. Each active stream consumes
+	// S3 bandwidth, CPU, and a Rustic process, so this must remain bounded.
+	DownloadConcurrency int `default:"2" json:"-" yaml:"download_concurrency"`
+
+	// DownloadAdmissionTimeout is the maximum number of seconds a signed backup
+	// request may wait for the server's repository lease before Elytra asks the
+	// user to retry with a fresh signed URL.
+	DownloadAdmissionTimeout int `default:"30" json:"-" yaml:"download_admission_timeout"`
+
+	// DownloadTimeout is the maximum total lifetime of a Rustic download in
+	// seconds. The generous default still bounds abandoned work while allowing a
+	// 50 GiB archive to download at roughly 0.6 MiB/s.
+	DownloadTimeout int `default:"86400" json:"-" yaml:"download_timeout"`
+
+	// DownloadWriteIdleTimeout is the maximum number of seconds a single network
+	// write may make no progress before the stalled client is disconnected.
+	DownloadWriteIdleTimeout int `default:"120" json:"-" yaml:"download_write_idle_timeout"`
 
 	// Rustic configuration for backup repositories.
 	//
@@ -904,6 +932,20 @@ func EnableLogRotation() error {
 // GetStatesPath returns the location of the JSON file that tracks server states.
 func (sc *SystemConfiguration) GetStatesPath() string {
 	return path.Join(sc.RootDirectory, "/states.json")
+}
+
+// GetJobsPath returns the location of the durable daemon job lifecycle state.
+// The file contains pending/terminal jobs, request-id tombstones, and callback
+// outbox entries and is written atomically with owner-only permissions.
+func (sc *SystemConfiguration) GetJobsPath() string {
+	return path.Join(sc.RootDirectory, "/jobs.json")
+}
+
+// GetDeletionCleanupPath returns the location of the durable server-deletion
+// cleanup queue. This file can contain repository credentials and is therefore
+// always written with owner-only permissions.
+func (sc *SystemConfiguration) GetDeletionCleanupPath() string {
+	return path.Join(sc.RootDirectory, "/deletion-cleanups.json")
 }
 
 // ConfigureTimezone sets the timezone data for the configuration if it is

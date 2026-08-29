@@ -20,15 +20,7 @@ func NewRustic(client remote.Client, uuid string, ignore string, backupType stri
 
 	// Convert S3 credentials if provided
 	if s3Creds != nil {
-		config.S3Config = &S3Config{
-			Bucket:          s3Creds.Bucket,
-			Region:          s3Creds.Region,
-			Endpoint:        s3Creds.Endpoint,
-			AccessKeyID:     s3Creds.AccessKeyID,
-			SecretAccessKey: s3Creds.SecretAccessKey,
-			SessionToken:    s3Creds.SessionToken,
-			ForcePathStyle:  s3Creds.ForcePathStyle,
-		}
+		config.S3Config = s3ConfigFromRemote(s3Creds)
 	}
 
 	backup, err := NewRusticBackup(client, config)
@@ -61,15 +53,7 @@ func NewRusticWithServerPath(client remote.Client, serverUuid string, backupUuid
 
 	// Convert S3 credentials if provided
 	if s3Creds != nil {
-		config.S3Config = &S3Config{
-			Bucket:          s3Creds.Bucket,
-			Region:          s3Creds.Region,
-			Endpoint:        s3Creds.Endpoint,
-			AccessKeyID:     s3Creds.AccessKeyID,
-			SecretAccessKey: s3Creds.SecretAccessKey,
-			SessionToken:    s3Creds.SessionToken,
-			ForcePathStyle:  s3Creds.ForcePathStyle,
-		}
+		config.S3Config = s3ConfigFromRemote(s3Creds)
 	}
 
 	backup, err := NewRusticBackup(client, config)
@@ -91,6 +75,19 @@ func NewRusticWithServerPath(client remote.Client, serverUuid string, backupUuid
 
 // LocateRusticBySnapshotID finds a rustic backup by snapshot ID (preferred method)
 func LocateRusticBySnapshotID(client remote.Client, serverUuid string, snapshotID string, backupType string, s3Creds *remote.S3Credentials, password string, repoPath string) (*RusticBackup, error) {
+	return LocateRusticBySnapshotIDContext(context.Background(), client, serverUuid, snapshotID, backupType, s3Creds, password, repoPath)
+}
+
+// LocateRusticBySnapshotIDContext finds a rustic backup using the caller's
+// context for repository access. Restore jobs use this form so cancellation and
+// their deadline propagate through snapshot preflight.
+func LocateRusticBySnapshotIDContext(ctx context.Context, client remote.Client, serverUuid string, snapshotID string, backupType string, s3Creds *remote.S3Credentials, password string, repoPath string) (*RusticBackup, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	config := Config{
 		ServerUUID: serverUuid,
 		Password:   password,
@@ -100,15 +97,7 @@ func LocateRusticBySnapshotID(client remote.Client, serverUuid string, snapshotI
 
 	// Convert S3 credentials if provided
 	if s3Creds != nil {
-		config.S3Config = &S3Config{
-			Bucket:          s3Creds.Bucket,
-			Region:          s3Creds.Region,
-			Endpoint:        s3Creds.Endpoint,
-			AccessKeyID:     s3Creds.AccessKeyID,
-			SecretAccessKey: s3Creds.SecretAccessKey,
-			SessionToken:    s3Creds.SessionToken,
-			ForcePathStyle:  s3Creds.ForcePathStyle,
-		}
+		config.S3Config = s3ConfigFromRemote(s3Creds)
 	}
 
 	backup, err := NewRusticBackup(client, config)
@@ -124,11 +113,33 @@ func LocateRusticBySnapshotID(client remote.Client, serverUuid string, snapshotI
 	}
 
 	// Get the snapshot details from the repository
-	snapshot, err := backup.repository.GetSnapshot(context.Background(), snapshotID)
+	snapshot, err := backup.repository.GetSnapshot(ctx, snapshotID)
 	if err != nil {
+		_ = backup.Close()
 		return nil, errors.Wrap(err, "failed to get snapshot details")
+	}
+	if !snapshotMatchesIdentifier(snapshot, snapshotID) {
+		_ = backup.Close()
+		return nil, errors.New("repository returned a different snapshot than requested")
 	}
 
 	backup.snapshot = snapshot
 	return backup, nil
+}
+
+func s3ConfigFromRemote(credentials *remote.S3Credentials) *S3Config {
+	if credentials == nil {
+		return nil
+	}
+	return &S3Config{
+		Bucket:          credentials.Bucket,
+		Region:          credentials.Region,
+		Endpoint:        credentials.Endpoint,
+		AccessKeyID:     credentials.AccessKeyID,
+		SecretAccessKey: credentials.SecretAccessKey,
+		SessionToken:    credentials.SessionToken,
+		ForcePathStyle:  credentials.ForcePathStyle,
+		DisableSSL:      credentials.DisableSSL,
+		CACertPath:      credentials.CACertPath,
+	}
 }

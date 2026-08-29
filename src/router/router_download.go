@@ -2,21 +2,29 @@ package router
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"net/http"
 	"strconv"
+	"time"
 
+	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/router/middleware"
 	"github.com/pyrohost/elytra/src/router/tokens"
 	"github.com/pyrohost/elytra/src/server/backup"
 )
 
 // Handle a download request for a server backup.
-func getDownloadBackup(c *gin.Context) {
+func getDownloadBackup(c *gin.Context, policy *backupDownloadPolicy) {
 	client := middleware.ExtractApiClient(c)
 	manager := middleware.ExtractManager(c)
+	if policy == nil {
+		policy = newBackupDownloadPolicy(config.Backups{})
+	}
 
 	// Get the payload from the token.
 	token := tokens.BackupPayload{}
@@ -40,11 +48,37 @@ func getDownloadBackup(c *gin.Context) {
 		return
 	}
 
+	// Take the per-server repository lease before consuming scarce node-wide
+	// download capacity. A second request for the same server can then never sit
+	// on a global slot while it waits for the first stream to finish.
+	admissionCtx, cancelAdmission := context.WithTimeout(c.Request.Context(), policy.admissionTimeout)
+	lease, err := manager.AcquireBackupLeaseContext(admissionCtx, token.ServerUuid)
+	cancelAdmission()
+	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && c.Request.Context().Err() == nil {
+			abortBackupDownloadAdmission(c, policy.admissionTimeout)
+			return
+		}
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+	defer lease.Release()
+
+	downloadPermit, admitted := policy.guard.TryAcquire()
+	if !admitted {
+		abortBackupDownloadAdmission(c, policy.admissionTimeout)
+		return
+	}
+	defer downloadPermit.Release()
+
+	downloadCtx, cancelDownload := context.WithTimeout(c.Request.Context(), policy.downloadTimeout)
+	defer cancelDownload()
+
 	// Check backup disk type from JWT token to determine how to handle download
 	switch token.BackupDisk {
 	case "rustic_local", "rustic_s3":
 		// Rustic backup - get configuration and locate backup
-		rusticConfig, err := client.GetServerRusticConfig(c.Request.Context(), token.ServerUuid, token.RepositoryType)
+		rusticConfig, err := client.GetServerRusticConfig(downloadCtx, token.ServerUuid, token.RepositoryType)
 		if err != nil {
 			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
 				"error": "Failed to get rustic configuration for backup.",
@@ -57,11 +91,11 @@ func getDownloadBackup(c *gin.Context) {
 		case "local":
 			if token.SnapshotId != "" {
 				// Use snapshot ID for direct access
-				rusticBackup, err = backup.LocateRusticBySnapshotID(client, token.ServerUuid, token.SnapshotId, "local", nil, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
+				rusticBackup, err = backup.LocateRusticBySnapshotIDContext(downloadCtx, client, token.ServerUuid, token.SnapshotId, "local", nil, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
 			} else {
 				// Fallback to failed backup handling for compatibility
 				// todo: completely refactor this dumahh logic - ellie
-				rusticBackup, err = backup.LocateRusticBySnapshotID(client, token.ServerUuid, "", "local", nil, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
+				rusticBackup, err = backup.LocateRusticBySnapshotIDContext(downloadCtx, client, token.ServerUuid, "", "local", nil, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
 			}
 		case "s3":
 			if rusticConfig.S3Credentials == nil {
@@ -72,10 +106,10 @@ func getDownloadBackup(c *gin.Context) {
 			}
 			if token.SnapshotId != "" {
 				// Use snapshot ID for direct access
-				rusticBackup, err = backup.LocateRusticBySnapshotID(client, token.ServerUuid, token.SnapshotId, "s3", rusticConfig.S3Credentials, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
+				rusticBackup, err = backup.LocateRusticBySnapshotIDContext(downloadCtx, client, token.ServerUuid, token.SnapshotId, "s3", rusticConfig.S3Credentials, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
 			} else {
 				// Fallback to failed backup handling for compatibility
-				rusticBackup, err = backup.LocateRusticBySnapshotID(client, token.ServerUuid, "", "s3", rusticConfig.S3Credentials, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
+				rusticBackup, err = backup.LocateRusticBySnapshotIDContext(downloadCtx, client, token.ServerUuid, "", "s3", rusticConfig.S3Credentials, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
 			}
 		default:
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
@@ -102,14 +136,50 @@ func getDownloadBackup(c *gin.Context) {
 			})
 			return
 		}
+		if err := rusticBackup.ValidateSnapshotForRestore(token.ServerUuid, token.BackupUuid, token.SnapshotId); err != nil {
+			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
+				"error": "The requested backup was not found on this server.",
+			})
+			return
+		}
 
 		// Set response headers for rustic backup download
 		filename := token.BackupUuid + ".tar.gz"
 		c.Header("Content-Disposition", "attachment; filename="+strconv.Quote(filename))
 		c.Header("Content-Type", "application/gzip")
+		c.Header("Cache-Control", "private, no-store, max-age=0")
+		c.Header("Pragma", "no-cache")
+		c.Header("X-Accel-Buffering", "no")
+		c.Header("X-Content-Type-Options", "nosniff")
 
-		// Stream the rustic backup directly to the response
-		if err := rusticBackup.DownloadTarGz(c.Request.Context(), c.Writer); err != nil {
+		// Stream the rustic backup directly to the response. The rolling deadline
+		// limits stalled sockets without buffering the archive or imposing a short
+		// blanket timeout on healthy, continuously progressing large downloads.
+		streamWriter := newBackupDownloadResponseWriter(c.Writer, c.Writer, policy.writeIdleTimeout)
+		defer streamWriter.clearDeadline()
+		if err := rusticBackup.DownloadTarGz(downloadCtx, streamWriter); err != nil {
+			// Once archive bytes have been written it is too late to replace the
+			// response with JSON. Doing so would append an error object to the gzip
+			// stream and make a transport failure look like a successful download.
+			// Close the response and log the failure instead; gzip/tar validation on
+			// the client will then reliably reject the truncated archive.
+			if c.Writer.Written() {
+				logger := middleware.ExtractLogger(c).WithError(err).WithFields(log.Fields{
+					"server_id":   token.ServerUuid,
+					"backup_id":   token.BackupUuid,
+					"snapshot_id": token.SnapshotId,
+				})
+				if errors.Is(err, context.Canceled) || errors.Is(downloadCtx.Err(), context.Canceled) {
+					logger.Debug("backup download stream canceled by client")
+				} else {
+					logger.Error("backup download stream failed after response started")
+				}
+				// Gin's Abort only stops its handler chain. The net/http sentinel is
+				// required to terminate chunked HTTP/1 or reset HTTP/2 so a truncated
+				// archive cannot be mistaken for a cleanly completed download.
+				panic(http.ErrAbortHandler)
+			}
+			clearBackupDownloadHeaders(c)
 			middleware.CaptureAndAbort(c, err)
 			return
 		}
@@ -120,6 +190,23 @@ func getDownloadBackup(c *gin.Context) {
 			"error": "The requested backup was not found on this server.",
 		})
 		return
+	}
+}
+
+func abortBackupDownloadAdmission(c *gin.Context, retryAfter time.Duration) {
+	seconds := int(retryAfter / time.Second)
+	if seconds < 1 {
+		seconds = 1
+	}
+	c.Header("Retry-After", strconv.Itoa(seconds))
+	c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+		"error": "Backup download capacity is currently busy. Please request a new download link and try again.",
+	})
+}
+
+func clearBackupDownloadHeaders(c *gin.Context) {
+	for _, header := range []string{"Content-Disposition", "Content-Type", "Content-Length", "X-Accel-Buffering"} {
+		c.Writer.Header().Del(header)
 	}
 }
 
@@ -139,8 +226,17 @@ func getDownloadFile(c *gin.Context) {
 		})
 		return
 	}
+	// Signed file downloads bypass the server files route group, so pin the
+	// generation manually until the response stream has consumed the file.
+	filesystemLease, err := s.AcquireFilesystemLeaseContext(c.Request.Context())
+	if err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+	defer filesystemLease.Release()
+	fsys := filesystemLease.Filesystem()
 
-	f, st, err := s.Filesystem().File(token.FilePath)
+	f, st, err := fsys.File(token.FilePath)
 	if err != nil {
 		middleware.CaptureAndAbort(c, err)
 		return

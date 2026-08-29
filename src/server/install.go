@@ -180,6 +180,16 @@ func (ip *InstallationProcess) Run() error {
 	if !ip.Server.installing.SwapIf(true) {
 		return errors.New("install: cannot obtain installation lock")
 	}
+	// Installation containers bind-mount and mutate the server root directly,
+	// outside the Filesystem methods. Pin this generation from preflight (which
+	// terminates any stale installer container) until the new installer exits so
+	// restore cannot exchange the directory underneath either container.
+	filesystemLease, err := ip.Server.AcquireFilesystemLeaseContext(ip.Server.Context())
+	if err != nil {
+		ip.Server.installing.Store(false)
+		return errors.Wrap(err, "install: failed to acquire server filesystem")
+	}
+	defer filesystemLease.Release()
 
 	// We now have an exclusive lock on this installation process. Ensure that whenever this
 	// process is finished that the semaphore is released so that other processes and be executed

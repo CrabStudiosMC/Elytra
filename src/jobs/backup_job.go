@@ -2,8 +2,10 @@ package jobs
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"emperror.dev/errors"
@@ -207,8 +209,11 @@ func (j *BackupCreateJob) Execute(ctx context.Context, reporter ProgressReporter
 		return nil, errors.New("server not found: " + j.serverID)
 	}
 
-	j.serverManager.AcquireBackupLock(j.serverID)
-	defer j.serverManager.ReleaseBackupLock(j.serverID)
+	lease, err := j.serverManager.AcquireBackupLeaseContext(ctx, j.serverID)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to acquire backup repository lease")
+	}
+	defer lease.Release()
 
 	logger.Debug("acquired backup operation lock for server")
 
@@ -259,8 +264,60 @@ func (j *BackupCreateJob) performBackupWithProgress(ctx context.Context, reporte
 	// is cleaned up on every return path, including when Generate() fails below,
 	// instead of waiting for the GC finalizer. Generate() no longer closes it.
 	rusticBackup, isRustic := adapter.(*backup.RusticBackup)
-	if isRustic {
-		defer rusticBackup.Close()
+	if !isRustic {
+		return nil, errors.New("durable backup creation requires a rustic adapter")
+	}
+	defer rusticBackup.Close()
+
+	durable, err := requireDurableOperationReporter(reporter)
+	if err != nil {
+		return nil, err
+	}
+	evidence := RusticCreateEvidence{
+		ServerID: s.ID(), BackupUUID: j.backupUUID, Adapter: j.adapterType, SourcePath: s.Filesystem().Path(),
+	}
+	prepareOperation := func() error {
+		now := time.Now().UTC()
+		return durable.PrepareOperation(OperationCheckpoint{
+			Version: operationCheckpointVersion, Kind: OperationRusticCreate, Phase: OperationPrepared,
+			PreparedAt: now, UpdatedAt: now, Create: &evidence,
+		})
+	}
+
+	repository := rusticBackup.GetRepository()
+	if repository == nil {
+		return nil, errors.New("rustic repository is unavailable")
+	}
+	// Preflight every execution by the stable Panel backup UUID. This turns a
+	// replay after an interrupted terminal-state write into a lookup rather than
+	// a second snapshot with the same logical identity.
+	if err := repository.Initialize(ctx); err != nil {
+		return nil, errors.Wrap(err, "failed to initialize repository for create preflight")
+	}
+	existing, err := observeRusticCreate(ctx, repository, evidence)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to preflight existing backup snapshot")
+	}
+	if len(existing) > 1 {
+		return nil, errors.New("multiple rustic snapshots already match this backup UUID; refusing to create another")
+	}
+	if len(existing) == 1 {
+		decision, err := ReconcileRusticCreate(evidence, existing)
+		if err != nil {
+			return nil, err
+		}
+		if decision.Disposition != RecoveryCompleted {
+			return nil, errors.New("existing snapshot could not be reconciled safely")
+		}
+		// Claiming a previously committed snapshot is itself a durable success
+		// path. Persist the identity immediately before recording its result.
+		if err := prepareOperation(); err != nil {
+			return nil, errors.Wrap(err, "failed to persist recovered backup creation checkpoint")
+		}
+		if err := durable.CommitOperation(decision.Result); err != nil {
+			return nil, errors.Wrap(err, "failed to persist recovered backup creation result")
+		}
+		return addRepositorySizeToResult(ctx, repository, decision.Result, "backup creation"), nil
 	}
 
 	ignored := adapter.Ignored()
@@ -271,6 +328,14 @@ func (j *BackupCreateJob) performBackupWithProgress(ctx context.Context, reporte
 		} else {
 			ignored = i
 		}
+	}
+
+	// Everything above this point is read-only (apart from harmless repository
+	// initialization). Persist the ambiguous-operation marker only at the actual
+	// snapshot mutation boundary, so deterministic preflight failures can report
+	// a terminal failure instead of entering recovery forever.
+	if err := prepareOperation(); err != nil {
+		return nil, errors.Wrap(err, "failed to persist backup creation checkpoint")
 	}
 
 	reporter.ReportProgress(40, "Generating backup archive...")
@@ -289,6 +354,11 @@ func (j *BackupCreateJob) performBackupWithProgress(ctx context.Context, reporte
 		"successful":  true,
 		"size":        ad.Size, // Always include individual backup size (DataAdded for rustic, full size for legacy)
 	}
+	// The rustic command has committed the snapshot. Persist the exact essential
+	// result before repository-size accounting or any other optional work.
+	if err := durable.CommitOperation(result); err != nil {
+		return nil, errors.Wrap(err, "failed to persist backup creation result")
+	}
 
 	// For rustic backups, also return total repository size
 	adapterType := backup.AdapterType(j.adapterType)
@@ -296,26 +366,7 @@ func (j *BackupCreateJob) performBackupWithProgress(ctx context.Context, reporte
 	if adapterType == backup.RusticLocalAdapter || adapterType == backup.RusticS3Adapter {
 		reporter.ReportProgress(90, "Calculating repository size...")
 
-		if isRustic {
-			// Close is already deferred above so the temp dir is cleaned up on
-			// every return path.
-			repository := rusticBackup.GetRepository()
-
-			if repository != nil {
-				repoSize, sizeErr := repository.GetRepositorySize(ctx)
-				if sizeErr != nil {
-					log.WithError(sizeErr).Warn("Failed to get repository size after backup creation")
-					result["repository_size_error"] = sizeErr.Error()
-				} else {
-					result["repository_size"] = repoSize
-					log.WithField("repository_size_bytes", repoSize).Info("Repository size retrieved after backup creation")
-				}
-			} else {
-				log.Warn("Repository was nil after backup generation")
-			}
-		} else {
-			log.Warn("Failed to cast adapter to RusticBackup")
-		}
+		addRepositorySizeToResult(ctx, repository, result, "backup creation")
 	}
 
 	return result, nil
@@ -348,6 +399,9 @@ func (j *BackupDeleteJob) Validate() error {
 	if j.adapterType == "" {
 		return fmt.Errorf("adapter_type is required")
 	}
+	if !validRecoverySnapshotID(j.snapshotID) {
+		return fmt.Errorf("a valid snapshot_id is required")
+	}
 	return nil
 }
 
@@ -366,18 +420,33 @@ func (j *BackupDeleteJob) Execute(ctx context.Context, reporter ProgressReporter
 		return nil, errors.New("server not found: " + j.serverID)
 	}
 
-	j.serverManager.AcquireBackupLock(j.serverID)
-	defer j.serverManager.ReleaseBackupLock(j.serverID)
+	lease, err := j.serverManager.AcquireBackupLeaseContext(ctx, j.serverID)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to acquire backup repository lease")
+	}
+	defer lease.Release()
 
 	logger.Debug("acquired backup operation lock for server")
 	logger.Info("executing backup delete job")
+	durable, err := requireDurableOperationReporter(reporter)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	if err := durable.PrepareOperation(OperationCheckpoint{
+		Version: operationCheckpointVersion, Kind: OperationRusticDelete, Phase: OperationPrepared,
+		PreparedAt: now, UpdatedAt: now,
+		Delete: &RusticDeleteEvidence{ServerID: s.ID(), BackupUUID: j.backupUUID, SnapshotID: j.snapshotID, Adapter: j.adapterType},
+	}); err != nil {
+		return nil, errors.Wrap(err, "failed to persist backup deletion checkpoint")
+	}
 
 	switch backup.AdapterType(j.adapterType) {
 	case backup.RusticLocalAdapter:
-		return j.deleteRusticLocalBackup(ctx, reporter, s, logger)
+		return j.deleteRusticLocalBackup(ctx, reporter, durable, s, logger)
 
 	case backup.RusticS3Adapter:
-		return j.deleteRusticS3Backup(ctx, reporter, s, logger)
+		return j.deleteRusticS3Backup(ctx, reporter, durable, s, logger)
 
 	default:
 		return nil, errors.New("unsupported backup adapter type: " + j.adapterType)
@@ -385,7 +454,7 @@ func (j *BackupDeleteJob) Execute(ctx context.Context, reporter ProgressReporter
 }
 
 // deleteRusticLocalBackup deletes a rustic local backup
-func (j *BackupDeleteJob) deleteRusticLocalBackup(ctx context.Context, reporter ProgressReporter, s *server.Server, logger *log.Entry) (map[string]interface{}, error) {
+func (j *BackupDeleteJob) deleteRusticLocalBackup(ctx context.Context, reporter ProgressReporter, durable DurableOperationReporter, s *server.Server, logger *log.Entry) (map[string]interface{}, error) {
 	reporter.ReportProgress(30, "Getting rustic local configuration...")
 
 	rusticConfig, err := j.client.GetServerRusticConfig(ctx, s.ID(), "local")
@@ -395,12 +464,13 @@ func (j *BackupDeleteJob) deleteRusticLocalBackup(ctx context.Context, reporter 
 
 	reporter.ReportProgress(50, "Locating rustic local backup...")
 
-	rusticBackup, err := backup.LocateRusticBySnapshotID(j.client, s.ID(), j.snapshotID, "local", nil, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
+	rusticBackup, err := backup.LocateRusticBySnapshotIDContext(ctx, j.client, s.ID(), j.snapshotID, "local", nil, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
 	if err != nil {
 		logger.WithError(err).Warn("LocateRusticBySnapshotID failed - snapshot may already be deleted")
 
-		// Check if this is a "snapshot not found" error (idempotent deletion)
-		if strings.Contains(err.Error(), "failed to get snapshot") || strings.Contains(err.Error(), "exit status 1") {
+		// Only a typed repository not-found response is idempotent. A generic
+		// rustic exit status can also mean auth, network, or corruption failure.
+		if snapshotLookupIsMissing(err) {
 			logger.Info("Snapshot already deleted - treating as successful deletion for idempotent cleanup")
 
 			// Still need to calculate repository size even though snapshot was already deleted
@@ -412,6 +482,9 @@ func (j *BackupDeleteJob) deleteRusticLocalBackup(ctx context.Context, reporter 
 				"successful":      true,
 				"already_deleted": true,
 			}
+			if err := durable.CommitOperation(result); err != nil {
+				return nil, errors.Wrap(err, "failed to persist idempotent local deletion result")
+			}
 
 			// Create repository directly to calculate size
 			config := backup.Config{
@@ -422,22 +495,24 @@ func (j *BackupDeleteJob) deleteRusticLocalBackup(ctx context.Context, reporter 
 			}
 
 			repository, repoErr := backup.NewLocalRepository(config)
-			if repoErr == nil && repository != nil {
-				defer repository.Close()
+			if repoErr != nil {
+				return nil, errors.Wrap(repoErr, "failed to open rustic local repository after idempotent delete")
+			}
+			if repository == nil {
+				return nil, errors.New("failed to open rustic local repository after idempotent delete")
+			}
+			defer repository.Close()
 
-				sizeCalculationCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-				defer cancel()
+			sizeCalculationCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
 
-				repoSize, sizeErr := repository.GetRepositorySize(sizeCalculationCtx)
-				if sizeErr != nil {
-					logger.WithError(sizeErr).Warn("Failed to get repository size after already-deleted snapshot")
-					result["repository_size_error"] = sizeErr.Error()
-				} else {
-					result["repository_size"] = repoSize
-					logger.WithField("repository_size_bytes", repoSize).Info("Repository size retrieved after already-deleted snapshot")
-				}
-			} else if repoErr != nil {
-				logger.WithError(repoErr).Warn("Failed to create repository for size calculation")
+			repoSize, sizeErr := repository.GetRepositorySize(sizeCalculationCtx)
+			if sizeErr != nil {
+				logger.WithError(sizeErr).Warn("Failed to get repository size after already-deleted snapshot")
+				result["repository_size_error"] = sizeErr.Error()
+			} else {
+				result["repository_size"] = repoSize
+				logger.WithField("repository_size_bytes", repoSize).Info("Repository size retrieved after already-deleted snapshot")
 			}
 
 			reporter.ReportProgress(100, "Backup already deleted - cleanup successful")
@@ -455,7 +530,7 @@ func (j *BackupDeleteJob) deleteRusticLocalBackup(ctx context.Context, reporter 
 
 	reporter.ReportProgress(70, "Deleting rustic local backup...")
 
-	if removeErr := rusticBackup.Remove(); removeErr != nil {
+	if removeErr := rusticBackup.RemoveContext(ctx); removeErr != nil {
 		return nil, errors.Wrap(removeErr, "failed to delete rustic local backup")
 	}
 
@@ -468,6 +543,9 @@ func (j *BackupDeleteJob) deleteRusticLocalBackup(ctx context.Context, reporter 
 		"deleted":    true,
 		"type":       "rustic_local",
 		"successful": true,
+	}
+	if err := durable.CommitOperation(result); err != nil {
+		return nil, errors.Wrap(err, "failed to persist local deletion result")
 	}
 
 	if repository != nil {
@@ -493,7 +571,7 @@ func (j *BackupDeleteJob) deleteRusticLocalBackup(ctx context.Context, reporter 
 }
 
 // deleteRusticS3Backup deletes a rustic S3 backup
-func (j *BackupDeleteJob) deleteRusticS3Backup(ctx context.Context, reporter ProgressReporter, s *server.Server, logger *log.Entry) (map[string]interface{}, error) {
+func (j *BackupDeleteJob) deleteRusticS3Backup(ctx context.Context, reporter ProgressReporter, durable DurableOperationReporter, s *server.Server, logger *log.Entry) (map[string]interface{}, error) {
 	reporter.ReportProgress(30, "Getting rustic S3 configuration...")
 
 	rusticS3Config, err := j.client.GetServerRusticConfig(ctx, s.ID(), "s3")
@@ -509,12 +587,13 @@ func (j *BackupDeleteJob) deleteRusticS3Backup(ctx context.Context, reporter Pro
 
 	reporter.ReportProgress(50, "Locating rustic S3 backup...")
 
-	rusticBackup, err := backup.LocateRusticBySnapshotID(j.client, s.ID(), j.snapshotID, "s3", rusticS3Config.S3Credentials, rusticS3Config.RepositoryPassword, rusticS3Config.RepositoryPath)
+	rusticBackup, err := backup.LocateRusticBySnapshotIDContext(ctx, j.client, s.ID(), j.snapshotID, "s3", rusticS3Config.S3Credentials, rusticS3Config.RepositoryPassword, rusticS3Config.RepositoryPath)
 	if err != nil {
 		logger.WithError(err).Warn("Failed to locate rustic backup - snapshot may already be deleted")
 
-		// Check if this is a "snapshot not found" error (idempotent deletion)
-		if strings.Contains(err.Error(), "failed to get snapshot") || strings.Contains(err.Error(), "exit status 1") {
+		// Only a typed repository not-found response is idempotent. A generic
+		// rustic exit status can also mean auth, network, or corruption failure.
+		if snapshotLookupIsMissing(err) {
 			logger.Info("Snapshot already deleted - treating as successful deletion for idempotent cleanup")
 
 			// Still need to calculate repository size even though snapshot was already deleted
@@ -526,12 +605,16 @@ func (j *BackupDeleteJob) deleteRusticS3Backup(ctx context.Context, reporter Pro
 				"successful":      true,
 				"already_deleted": true,
 			}
+			if err := durable.CommitOperation(result); err != nil {
+				return nil, errors.Wrap(err, "failed to persist idempotent S3 deletion result")
+			}
 
 			// Create repository directly to calculate size
 			config := backup.Config{
 				ServerUUID: s.ID(),
 				Password:   rusticS3Config.RepositoryPassword,
 				BackupType: "s3",
+				LocalPath:  rusticS3Config.RepositoryPath,
 				S3Config: &backup.S3Config{
 					Bucket:          rusticS3Config.S3Credentials.Bucket,
 					Region:          rusticS3Config.S3Credentials.Region,
@@ -540,26 +623,30 @@ func (j *BackupDeleteJob) deleteRusticS3Backup(ctx context.Context, reporter Pro
 					SecretAccessKey: rusticS3Config.S3Credentials.SecretAccessKey,
 					SessionToken:    rusticS3Config.S3Credentials.SessionToken,
 					ForcePathStyle:  rusticS3Config.S3Credentials.ForcePathStyle,
+					DisableSSL:      rusticS3Config.S3Credentials.DisableSSL,
+					CACertPath:      rusticS3Config.S3Credentials.CACertPath,
 				},
 			}
 
 			repository, repoErr := backup.NewS3Repository(config)
-			if repoErr == nil && repository != nil {
-				defer repository.Close()
+			if repoErr != nil {
+				return nil, errors.Wrap(repoErr, "failed to open rustic S3 repository after idempotent delete")
+			}
+			if repository == nil {
+				return nil, errors.New("failed to open rustic S3 repository after idempotent delete")
+			}
+			defer repository.Close()
 
-				sizeCalculationCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-				defer cancel()
+			sizeCalculationCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
 
-				repoSize, sizeErr := repository.GetRepositorySize(sizeCalculationCtx)
-				if sizeErr != nil {
-					logger.WithError(sizeErr).Warn("Failed to get repository size after already-deleted snapshot")
-					result["repository_size_error"] = sizeErr.Error()
-				} else {
-					result["repository_size"] = repoSize
-					logger.WithField("repository_size_bytes", repoSize).Info("Repository size retrieved after already-deleted snapshot")
-				}
-			} else if repoErr != nil {
-				logger.WithError(repoErr).Warn("Failed to create repository for size calculation")
+			repoSize, sizeErr := repository.GetRepositorySize(sizeCalculationCtx)
+			if sizeErr != nil {
+				logger.WithError(sizeErr).Warn("Failed to get repository size after already-deleted snapshot")
+				result["repository_size_error"] = sizeErr.Error()
+			} else {
+				result["repository_size"] = repoSize
+				logger.WithField("repository_size_bytes", repoSize).Info("Repository size retrieved after already-deleted snapshot")
 			}
 
 			reporter.ReportProgress(100, "Backup already deleted - cleanup successful")
@@ -577,7 +664,7 @@ func (j *BackupDeleteJob) deleteRusticS3Backup(ctx context.Context, reporter Pro
 
 	reporter.ReportProgress(70, "Deleting rustic S3 backup...")
 
-	if removeErr := rusticBackup.Remove(); removeErr != nil {
+	if removeErr := rusticBackup.RemoveContext(ctx); removeErr != nil {
 		logger.WithError(removeErr).Error("Failed to remove rustic S3 backup")
 		return nil, errors.Wrap(removeErr, "failed to delete rustic S3 backup")
 	}
@@ -588,6 +675,9 @@ func (j *BackupDeleteJob) deleteRusticS3Backup(ctx context.Context, reporter Pro
 		"deleted":    true,
 		"type":       "rustic_s3",
 		"successful": true,
+	}
+	if err := durable.CommitOperation(result); err != nil {
+		return nil, errors.Wrap(err, "failed to persist S3 deletion result")
 	}
 
 	if repository != nil {
@@ -608,6 +698,10 @@ func (j *BackupDeleteJob) deleteRusticS3Backup(ctx context.Context, reporter Pro
 
 	logger.Info("successfully deleted rustic S3 backup")
 	return result, nil
+}
+
+func snapshotLookupIsMissing(err error) bool {
+	return errors.Is(err, backup.ErrSnapshotNotFound)
 }
 
 // BackupRestoreJob implementation
@@ -635,8 +729,11 @@ func (j *BackupRestoreJob) Validate() error {
 	if j.backupUUID == "" {
 		return fmt.Errorf("backup_uuid is required")
 	}
-	if j.adapterType == "" {
-		return fmt.Errorf("adapter_type is required")
+	if !validRusticAdapter(j.adapterType) {
+		return fmt.Errorf("a valid rustic adapter_type is required")
+	}
+	if !validRecoverySnapshotID(j.snapshotID) {
+		return fmt.Errorf("a valid snapshot_id is required")
 	}
 	return nil
 }
@@ -657,53 +754,17 @@ func (j *BackupRestoreJob) Execute(ctx context.Context, reporter ProgressReporte
 		return nil, errors.New("server not found: " + j.serverID)
 	}
 
-	j.serverManager.AcquireBackupLock(j.serverID)
-	defer j.serverManager.ReleaseBackupLock(j.serverID)
+	lease, err := j.serverManager.AcquireBackupLeaseContext(ctx, j.serverID)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to acquire backup repository lease")
+	}
+	defer lease.Release()
 
 	logger.Debug("acquired backup operation lock for server")
 
-	s.SetRestoring(true)
-	defer s.SetRestoring(false)
-
 	logger.Info("starting backup restoration")
 
-	reporter.ReportProgress(20, "Preparing server for restore...")
-
-	if j.truncateDirectory {
-		reporter.ReportProgress(30, "Truncating server directory...")
-		logger.Info("truncating server directory")
-
-		// Create a timeout context for directory truncation (can take a while with many files)
-		truncateCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-		defer cancel()
-
-		// Use a channel to handle truncation with timeout
-		type truncateResult struct {
-			err error
-		}
-
-		resultChan := make(chan truncateResult, 1)
-
-		go func() {
-			err := s.Filesystem().TruncateRootDirectory()
-			resultChan <- truncateResult{err: err}
-		}()
-
-		// Wait for either completion or timeout
-		select {
-		case result := <-resultChan:
-			if result.err != nil {
-				return nil, errors.Wrap(result.err, "failed to truncate server directory")
-			}
-		case <-truncateCtx.Done():
-			logger.Error("Directory truncation timed out after 10 minutes")
-			return nil, errors.New("directory truncation timed out after 10 minutes")
-		}
-
-		logger.Info("server directory truncation completed")
-	}
-
-	reporter.ReportProgress(40, "Locating backup...")
+	reporter.ReportProgress(20, "Preflighting backup restore...")
 	logger.WithField("adapter_type", j.adapterType).Info("determining backup adapter type for restoration")
 
 	switch backup.AdapterType(j.adapterType) {
@@ -721,20 +782,26 @@ func (j *BackupRestoreJob) Execute(ctx context.Context, reporter ProgressReporte
 
 // restoreRusticBackup restores a rustic backup (local or S3)
 func (j *BackupRestoreJob) restoreRusticBackup(ctx context.Context, reporter ProgressReporter, s *server.Server, backupType string, logger *log.Entry) (map[string]interface{}, error) {
-	reporter.ReportProgress(50, "Getting rustic configuration...")
+	reporter.ReportProgress(30, "Getting rustic configuration...")
 
 	rusticConfig, err := j.client.GetServerRusticConfig(ctx, s.ID(), backupType)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to get server rustic config for restore")
 	}
+	if j.snapshotID == "" {
+		return nil, errors.New("snapshot_id is required for rustic restore")
+	}
+	if backupType == "s3" && rusticConfig.S3Credentials == nil {
+		return nil, errors.New("rustic S3 credentials not configured")
+	}
 
-	reporter.ReportProgress(60, "Locating rustic backup...")
+	reporter.ReportProgress(40, "Locating and validating rustic snapshot...")
 
 	var rusticBackup *backup.RusticBackup
 	if backupType == "local" {
-		rusticBackup, err = backup.LocateRusticBySnapshotID(j.client, s.ID(), j.snapshotID, "local", nil, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
+		rusticBackup, err = backup.LocateRusticBySnapshotIDContext(ctx, j.client, s.ID(), j.snapshotID, "local", nil, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
 	} else {
-		rusticBackup, err = backup.LocateRusticBySnapshotID(j.client, s.ID(), j.snapshotID, "s3", rusticConfig.S3Credentials, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
+		rusticBackup, err = backup.LocateRusticBySnapshotIDContext(ctx, j.client, s.ID(), j.snapshotID, "s3", rusticConfig.S3Credentials, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
 	}
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to locate rustic backup for restore")
@@ -747,11 +814,20 @@ func (j *BackupRestoreJob) restoreRusticBackup(ctx context.Context, reporter Pro
 	// only takes the rustic snapshot ID. Attach the UUID we already have on
 	// the job so RestoreBackup's Identifier()-based callback URL is correct.
 	rusticBackup.SetUuid(j.backupUUID)
+	if err := rusticBackup.ValidateSnapshotForRestore(s.ID(), j.backupUUID, j.snapshotID); err != nil {
+		return nil, errors.Wrap(err, "failed to validate rustic snapshot for restore")
+	}
 
-	reporter.ReportProgress(70, "Starting restoration process...")
+	reporter.ReportProgress(50, "Staging snapshot for atomic restoration...")
 
 	logger.Info("starting restoration process for rustic backup")
-	if err := s.RestoreBackup(rusticBackup, nil); err != nil {
+	durable, err := requireDurableOperationReporter(reporter)
+	if err != nil {
+		return nil, err
+	}
+	result := j.successfulRestoreResult()
+	recorder := &backupRestoreOperationRecorder{job: j, durable: durable, result: result}
+	if err := s.RestoreRusticBackup(ctx, rusticBackup, nil, j.truncateDirectory, recorder); err != nil {
 		logger.WithError(err).Error("failed to restore rustic backup")
 		return nil, errors.Wrap(err, "failed to restore rustic backup")
 	}
@@ -765,12 +841,42 @@ func (j *BackupRestoreJob) restoreRusticBackup(ctx context.Context, reporter Pro
 
 	logger.Info("completed server restoration from rustic backup")
 
+	return result, nil
+}
+
+type backupRestoreOperationRecorder struct {
+	job     *BackupRestoreJob
+	durable DurableOperationReporter
+	result  map[string]interface{}
+}
+
+func (r *backupRestoreOperationRecorder) PrepareRusticRestore(operation server.RusticRestoreOperation) error {
+	now := time.Now().UTC()
+	return r.durable.PrepareOperation(OperationCheckpoint{
+		Version: operationCheckpointVersion, Kind: OperationRusticRestore, Phase: OperationPrepared,
+		PreparedAt: now, UpdatedAt: now,
+		Restore: &RusticRestoreEvidence{
+			ServerID: r.job.serverID, BackupUUID: r.job.backupUUID, SnapshotID: r.job.snapshotID, Adapter: r.job.adapterType,
+			LivePath: operation.LivePath, StagePath: operation.StagePath,
+			LiveIdentity: operation.LiveIdentity, StageIdentity: operation.StageIdentity,
+			WasSuspended: operation.WasSuspended, TruncateDirectory: operation.TruncateDirectory,
+		},
+	})
+}
+
+func (r *backupRestoreOperationRecorder) CommitRusticRestore() error {
+	return r.durable.CommitOperation(r.result)
+}
+
+func (j *BackupRestoreJob) successfulRestoreResult() map[string]interface{} {
 	return map[string]interface{}{
 		"restored":   true,
-		"type":       "rustic_" + backupType,
+		"type":       j.adapterType,
 		"successful": true,
-	}, nil
+	}
 }
+
+var _ server.RusticRestoreOperationRecorder = (*backupRestoreOperationRecorder)(nil)
 
 // BackupDeleteAllJob handles deletion of all backups and repository destruction
 type BackupDeleteAllJob struct {
@@ -847,15 +953,59 @@ func (j *BackupDeleteAllJob) Execute(ctx context.Context, reporter ProgressRepor
 		return nil, errors.New("server not found: " + j.serverID)
 	}
 
+	lease, err := j.serverManager.AcquireBackupLeaseContext(ctx, j.serverID)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to acquire backup repository lease")
+	}
+	defer lease.Release()
+
+	// Capture and open every configured repository before the first deletion.
+	// The checkpoint fingerprints only non-secret location fields; credentials
+	// remain in these in-memory repository handles.
+	repositories, err := j.openDeleteAllRepositories(ctx, s.ID())
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		for _, repository := range repositories {
+			_ = repository.repo.Close()
+		}
+	}()
+
+	durable, err := requireDurableOperationReporter(reporter)
+	if err != nil {
+		return nil, err
+	}
+	repositoryEvidence := make([]RusticRepositoryEvidence, 0, len(repositories))
+	for _, repository := range repositories {
+		repositoryEvidence = append(repositoryEvidence, repository.evidence)
+	}
+	now := time.Now().UTC()
+	if err := durable.PrepareOperation(OperationCheckpoint{
+		Version: operationCheckpointVersion, Kind: OperationRusticDeleteAll, Phase: OperationPrepared,
+		PreparedAt: now, UpdatedAt: now,
+		DeleteAll: &RusticDeleteAllEvidence{ServerID: s.ID(), BackupCount: len(j.backups), Repositories: repositoryEvidence},
+	}); err != nil {
+		return nil, errors.Wrap(err, "failed to persist delete-all checkpoint")
+	}
+
 	deletedCount := 0
 	failedCount := 0
+	repositoriesByAdapter := make(map[string]backup.Repository, len(repositories))
+	for _, repository := range repositories {
+		repositoriesByAdapter[repository.evidence.Adapter] = repository.repo
+	}
 
-	// Delete individual backup files first
+	// Delete individual snapshot references first. Repository.DeleteSnapshot is
+	// idempotent and distinguishes a clean absence from repository access errors.
 	if len(j.backups) > 0 {
 		reporter.ReportProgress(10, fmt.Sprintf("Deleting %d backup files...", len(j.backups)))
 		logger.WithField("backup_count", len(j.backups)).Info("starting individual backup deletion")
 
 		for i, backupData := range j.backups {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			backupUUID, _ := backupData["uuid"].(string)
 			adapter, _ := backupData["adapter"].(string)
 			snapshotID, _ := backupData["snapshot_id"].(string)
@@ -868,47 +1018,16 @@ func (j *BackupDeleteAllJob) Execute(ctx context.Context, reporter ProgressRepor
 				"adapter":     adapter,
 			})
 
-			// Delete based on adapter type
-			var deleteErr error
-			adapterType := backup.AdapterType(adapter)
-
-			switch adapterType {
-			case backup.RusticLocalAdapter:
-				if snapshotID != "" {
-					rusticConfig, err := j.client.GetServerRusticConfig(ctx, s.ID(), "local")
-					if err != nil {
-						deleteErr = errors.Wrap(err, "failed to get rustic local config")
-					} else {
-						rusticBackup, err := backup.LocateRusticBySnapshotID(j.client, s.ID(), snapshotID, "local", nil, rusticConfig.RepositoryPassword, rusticConfig.RepositoryPath)
-						if err != nil {
-							deleteErr = errors.Wrap(err, "failed to locate rustic local backup")
-						} else {
-							deleteErr = rusticBackup.Remove()
-							rusticBackup.Close()
-						}
-					}
-				}
-
-			case backup.RusticS3Adapter:
-				if snapshotID != "" {
-					rusticS3Config, err := j.client.GetServerRusticConfig(ctx, s.ID(), "s3")
-					if err != nil {
-						deleteErr = errors.Wrap(err, "failed to get rustic S3 config")
-					} else if rusticS3Config.S3Credentials != nil {
-						rusticBackup, err := backup.LocateRusticBySnapshotID(j.client, s.ID(), snapshotID, "s3", rusticS3Config.S3Credentials, rusticS3Config.RepositoryPassword, "")
-						if err != nil {
-							deleteErr = errors.Wrap(err, "failed to locate rustic S3 backup")
-						} else {
-							deleteErr = rusticBackup.Remove()
-							rusticBackup.Close()
-						}
-					}
-				}
-
-			default:
+			if backup.AdapterType(adapter) != backup.RusticLocalAdapter && backup.AdapterType(adapter) != backup.RusticS3Adapter {
 				backupLogger.Warn("unsupported adapter type, skipping")
 				failedCount++
 				continue
+			}
+			var deleteErr error
+			if snapshotID != "" {
+				if repository := repositoriesByAdapter[adapter]; repository != nil {
+					deleteErr = repository.DeleteSnapshot(ctx, snapshotID)
+				}
 			}
 
 			if deleteErr != nil {
@@ -921,55 +1040,6 @@ func (j *BackupDeleteAllJob) Execute(ctx context.Context, reporter ProgressRepor
 		}
 	}
 
-	reporter.ReportProgress(50, "Checking for rustic repositories...")
-
-	// Try to get rustic config for both local and S3 to destroy any existing repositories
-	repositories := []struct {
-		backupType string
-		repo       backup.Repository
-	}{}
-
-	// Try local repository
-	if localConfig, err := j.client.GetServerRusticConfig(ctx, s.ID(), "local"); err == nil {
-		cfg := backup.Config{
-			ServerUUID: s.ID(),
-			Password:   localConfig.RepositoryPassword,
-			BackupType: "local",
-			LocalPath:  localConfig.RepositoryPath,
-		}
-		if localRepo, err := backup.NewLocalRepository(cfg); err == nil {
-			repositories = append(repositories, struct {
-				backupType string
-				repo       backup.Repository
-			}{"local", localRepo})
-		}
-	}
-
-	// Try S3 repository
-	if s3Config, err := j.client.GetServerRusticConfig(ctx, s.ID(), "s3"); err == nil {
-		s3ConfigStruct := &backup.S3Config{
-			Bucket:          s3Config.S3Credentials.Bucket,
-			Region:          s3Config.S3Credentials.Region,
-			Endpoint:        s3Config.S3Credentials.Endpoint,
-			AccessKeyID:     s3Config.S3Credentials.AccessKeyID,
-			SecretAccessKey: s3Config.S3Credentials.SecretAccessKey,
-			SessionToken:    s3Config.S3Credentials.SessionToken,
-			ForcePathStyle:  s3Config.S3Credentials.ForcePathStyle,
-		}
-		cfg := backup.Config{
-			ServerUUID: s.ID(),
-			Password:   s3Config.RepositoryPassword,
-			BackupType: "s3",
-			S3Config:   s3ConfigStruct,
-		}
-		if s3Repo, err := backup.NewS3Repository(cfg); err == nil {
-			repositories = append(repositories, struct {
-				backupType string
-				repo       backup.Repository
-			}{"s3", s3Repo})
-		}
-	}
-
 	reporter.ReportProgress(70, "Destroying repositories...")
 
 	// Destroy all found repositories - MUST succeed for job to be successful
@@ -977,6 +1047,9 @@ func (j *BackupDeleteAllJob) Execute(ctx context.Context, reporter ProgressRepor
 	var destroyErrors []error
 
 	for _, repoStruct := range repositories {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		logger.WithField("backup_type", repoStruct.backupType).Info("destroying repository")
 
 		if err := repoStruct.repo.Destroy(ctx); err != nil {
@@ -987,7 +1060,6 @@ func (j *BackupDeleteAllJob) Execute(ctx context.Context, reporter ProgressRepor
 			destroyedRepos++
 		}
 
-		repoStruct.repo.Close()
 	}
 
 	// If any repository destruction failed, fail the entire job
@@ -1011,18 +1083,13 @@ func (j *BackupDeleteAllJob) Execute(ctx context.Context, reporter ProgressRepor
 			errorMsg += err.Error()
 		}
 
-		return nil, errors.New(errorMsg)
+		return map[string]interface{}{
+			"deleted": false, "backup_count": len(j.backups), "deleted_count": deletedCount, "failed_count": failedCount,
+			"repository_count": len(repositories), "destroyed_repos": destroyedRepos, "successful": false,
+		}, errors.New(errorMsg)
 	}
 
-	reporter.ReportProgress(100, "All backups and repositories destroyed")
-
-	logger.WithFields(log.Fields{
-		"deleted_count":   deletedCount,
-		"failed_count":    failedCount,
-		"destroyed_repos": destroyedRepos,
-	}).Info("all backups and repositories destroyed successfully")
-
-	return map[string]interface{}{
+	result := map[string]interface{}{
 		"deleted":          true,
 		"backup_count":     len(j.backups),
 		"deleted_count":    deletedCount,
@@ -1030,7 +1097,16 @@ func (j *BackupDeleteAllJob) Execute(ctx context.Context, reporter ProgressRepor
 		"repository_count": len(repositories),
 		"destroyed_repos":  destroyedRepos,
 		"successful":       true,
-	}, nil
+	}
+	if err := durable.CommitOperation(result); err != nil {
+		return nil, errors.Wrap(err, "failed to persist delete-all result")
+	}
+
+	reporter.ReportProgress(100, "All backups and repositories destroyed")
+	logger.WithFields(log.Fields{
+		"deleted_count": deletedCount, "failed_count": failedCount, "destroyed_repos": destroyedRepos,
+	}).Info("all backups and repositories destroyed successfully")
+	return result, nil
 }
 
 // BackupPruneJob reclaims storage from rustic repositories. Per-delete
@@ -1112,8 +1188,11 @@ func (j *BackupPruneJob) Execute(ctx context.Context, reporter ProgressReporter)
 		return nil, errors.New("server not found: " + j.serverID)
 	}
 
-	j.serverManager.AcquireBackupLock(j.serverID)
-	defer j.serverManager.ReleaseBackupLock(j.serverID)
+	lease, err := j.serverManager.AcquireBackupLeaseContext(ctx, j.serverID)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to acquire backup repository lease")
+	}
+	defer lease.Release()
 
 	logger.Info("executing repository prune job")
 
@@ -1125,6 +1204,19 @@ func (j *BackupPruneJob) Execute(ctx context.Context, reporter ProgressReporter)
 		return nil, err
 	}
 	defer repository.Close()
+
+	durable, err := requireDurableOperationReporter(reporter)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	if err := durable.PrepareOperation(OperationCheckpoint{
+		Version: operationCheckpointVersion, Kind: OperationRusticPrune, Phase: OperationPrepared,
+		PreparedAt: now, UpdatedAt: now,
+		Prune: &RusticPruneEvidence{ServerID: s.ID(), Adapter: j.adapterType},
+	}); err != nil {
+		return nil, errors.Wrap(err, "failed to persist repository prune checkpoint")
+	}
 
 	reporter.ReportProgress(30, "Pruning repository (this can take a while)...")
 
@@ -1139,6 +1231,9 @@ func (j *BackupPruneJob) Execute(ctx context.Context, reporter ProgressReporter)
 		"pruned":     true,
 		"successful": true,
 		"adapter":    j.adapterType,
+	}
+	if err := durable.CommitOperation(result); err != nil {
+		return nil, errors.Wrap(err, "failed to persist repository prune result")
 	}
 
 	sizeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -1184,6 +1279,7 @@ func (j *BackupPruneJob) openRepository(ctx context.Context, serverID string, ad
 			ServerUUID: serverID,
 			Password:   cfg.RepositoryPassword,
 			BackupType: "s3",
+			LocalPath:  cfg.RepositoryPath,
 			S3Config: &backup.S3Config{
 				Bucket:          cfg.S3Credentials.Bucket,
 				Region:          cfg.S3Credentials.Region,
@@ -1192,6 +1288,8 @@ func (j *BackupPruneJob) openRepository(ctx context.Context, serverID string, ad
 				SecretAccessKey: cfg.S3Credentials.SecretAccessKey,
 				SessionToken:    cfg.S3Credentials.SessionToken,
 				ForcePathStyle:  cfg.S3Credentials.ForcePathStyle,
+				DisableSSL:      cfg.S3Credentials.DisableSSL,
+				CACertPath:      cfg.S3Credentials.CACertPath,
 			},
 		})
 	default:
@@ -1237,10 +1335,10 @@ func NewBackupBulkDeleteJob(data map[string]interface{}, serverManager *server.M
 	}
 
 	var groups []bulkDeleteGroup
-	for _, g := range groupsData {
+	for groupIndex, g := range groupsData {
 		groupMap, ok := g.(map[string]interface{})
 		if !ok {
-			continue
+			return nil, fmt.Errorf("group %d must be an object", groupIndex)
 		}
 
 		adapterType, _ := groupMap["adapter_type"].(string)
@@ -1248,17 +1346,23 @@ func NewBackupBulkDeleteJob(data map[string]interface{}, serverManager *server.M
 			return nil, fmt.Errorf("adapter_type is required for each group")
 		}
 
-		backupsData, _ := groupMap["backups"].([]interface{})
+		backupsData, ok := groupMap["backups"].([]interface{})
+		if !ok {
+			return nil, fmt.Errorf("backups is required for group %d", groupIndex)
+		}
 		var backups []bulkDeleteBackup
-		for _, b := range backupsData {
+		for backupIndex, b := range backupsData {
 			backupMap, ok := b.(map[string]interface{})
 			if !ok {
-				continue
+				return nil, fmt.Errorf("backup %d in group %d must be an object", backupIndex, groupIndex)
 			}
 			backupUUID, _ := backupMap["backup_uuid"].(string)
 			snapshotID, _ := backupMap["snapshot_id"].(string)
 			if backupUUID == "" {
-				continue
+				return nil, fmt.Errorf("backup_uuid is required for backup %d in group %d", backupIndex, groupIndex)
+			}
+			if snapshotID != "" && !validRecoverySnapshotID(snapshotID) {
+				return nil, fmt.Errorf("snapshot_id is invalid for backup %d in group %d", backupIndex, groupIndex)
 			}
 			backups = append(backups, bulkDeleteBackup{
 				backupUUID: backupUUID,
@@ -1334,11 +1438,27 @@ func (j *BackupBulkDeleteJob) Execute(ctx context.Context, reporter ProgressRepo
 	}
 
 	// Acquire the backup lock ONCE for the whole batch (serialize per server).
-	j.serverManager.AcquireBackupLock(j.serverID)
-	defer j.serverManager.ReleaseBackupLock(j.serverID)
+	lease, err := j.serverManager.AcquireBackupLeaseContext(ctx, j.serverID)
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to acquire backup repository lease")
+	}
+	defer lease.Release()
 
 	logger.Debug("acquired backup operation lock for server")
 	logger.Info("executing bulk backup delete job")
+	durable, err := requireDurableOperationReporter(reporter)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	checkpoint := OperationCheckpoint{
+		Version: operationCheckpointVersion, Kind: OperationRusticBulkDelete, Phase: OperationPrepared,
+		PreparedAt: now, UpdatedAt: now,
+		BulkDelete: &RusticBulkDeleteEvidence{ServerID: s.ID(), Groups: bulkDeleteRecoveryGroups(j.groups)},
+	}
+	if err := durable.PrepareOperation(checkpoint); err != nil {
+		return nil, errors.Wrap(err, "failed to persist bulk deletion checkpoint")
+	}
 
 	// Emit a per-uuid "running" backup.status event for every selected backup
 	// up front, BEFORE the blocking forget+prune begins. The single backup_delete
@@ -1357,6 +1477,16 @@ func (j *BackupBulkDeleteJob) Execute(ctx context.Context, reporter ProgressRepo
 	results := make([]map[string]interface{}, 0)
 	successfulCount := 0
 	failedCount := 0
+	type repositorySizeCheck struct {
+		repository backup.Repository
+		logger     *log.Entry
+	}
+	repositoriesForSize := make([]repositorySizeCheck, 0, len(j.groups))
+	defer func() {
+		for _, candidate := range repositoriesForSize {
+			_ = candidate.repository.Close()
+		}
+	}()
 
 	totalGroups := len(j.groups)
 	for i, group := range j.groups {
@@ -1417,17 +1547,38 @@ func (j *BackupBulkDeleteJob) Execute(ctx context.Context, reporter ProgressRepo
 			successfulCount++
 		}
 
-		// GetRepositorySize ONCE at the end of the group.
+		// Repository size is optional and deliberately deferred until the durable
+		// operation result has been persisted below.
+		repositoriesForSize = append(repositoriesForSize, repositorySizeCheck{repository: repository, logger: groupLogger})
+	}
+
+	// The job manager spreads this result map into both the panel completion
+	// notification and the job's WebSocket event, including on failure, so the
+	// Panel can reconcile each successful deletion without calling the partially
+	// failed batch globally successful.
+	result := map[string]interface{}{
+		"operation":        "bulk_delete",
+		"successful":       failedCount == 0,
+		"successful_count": successfulCount,
+		"failed_count":     failedCount,
+		"backups":          results,
+	}
+	if failedCount > 0 {
+		return result, fmt.Errorf("bulk delete failed for %d backup(s)", failedCount)
+	}
+	if err := durable.CommitOperation(result); err != nil {
+		return nil, errors.Wrap(err, "failed to persist bulk deletion result")
+	}
+
+	for _, candidate := range repositoriesForSize {
 		sizeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-		repoSize, sizeErr := repository.GetRepositorySize(sizeCtx)
+		repoSize, sizeErr := candidate.repository.GetRepositorySize(sizeCtx)
 		cancel()
 		if sizeErr != nil {
-			groupLogger.WithError(sizeErr).Warn("failed to get repository size after bulk delete")
+			candidate.logger.WithError(sizeErr).Warn("failed to get repository size after bulk delete")
 		} else {
-			groupLogger.WithField("repository_size_bytes", repoSize).Info("repository size retrieved after bulk delete")
+			candidate.logger.WithField("repository_size_bytes", repoSize).Info("repository size retrieved after bulk delete")
 		}
-
-		repository.Close()
 	}
 
 	reporter.ReportProgress(100, fmt.Sprintf("Bulk delete complete: %d succeeded, %d failed", successfulCount, failedCount))
@@ -1437,16 +1588,7 @@ func (j *BackupBulkDeleteJob) Execute(ctx context.Context, reporter ProgressRepo
 		"failed_count":     failedCount,
 	}).Info("bulk backup delete job complete")
 
-	// The job manager spreads this result map into both the panel completion
-	// notification and the job's WebSocket event, so the contract's "backups"
-	// list rides the standard completion envelope.
-	return map[string]interface{}{
-		"operation":        "bulk_delete",
-		"successful":       failedCount == 0,
-		"successful_count": successfulCount,
-		"failed_count":     failedCount,
-		"backups":          results,
-	}, nil
+	return result, nil
 }
 
 // emitBackupDeleteStart publishes a per-uuid NON-terminal backup.status event
@@ -1525,20 +1667,69 @@ func (j *BackupBulkDeleteJob) emitBackupResult(s *server.Server, backupUUID, ada
 // openRepository builds the right rustic repository for the given adapter
 // using the server's stored rustic config (password, path, S3 creds).
 func (j *BackupBulkDeleteJob) openRepository(ctx context.Context, serverID string, adapterType backup.AdapterType) (backup.Repository, error) {
-	switch adapterType {
+	return openRusticJobRepository(ctx, j.client, serverID, string(adapterType))
+}
+
+func requireDurableOperationReporter(reporter ProgressReporter) (DurableOperationReporter, error) {
+	durable, ok := reporter.(DurableOperationReporter)
+	if !ok {
+		return nil, errors.New("job manager does not support durable operation checkpoints")
+	}
+	return durable, nil
+}
+
+func addRepositorySizeToResult(ctx context.Context, repository backup.Repository, result map[string]interface{}, operation string) map[string]interface{} {
+	repoSize, sizeErr := repository.GetRepositorySize(ctx)
+	if sizeErr != nil {
+		log.WithError(sizeErr).Warn("Failed to get repository size after " + operation)
+		result["repository_size_error"] = sizeErr.Error()
+	} else {
+		result["repository_size"] = repoSize
+		log.WithField("repository_size_bytes", repoSize).Info("Repository size retrieved after " + operation)
+	}
+	return result
+}
+
+func observeRusticCreate(ctx context.Context, repository backup.Repository, evidence RusticCreateEvidence) ([]RusticSnapshotObservation, error) {
+	snapshots, err := repository.ListSnapshots(ctx, map[string]string{
+		"server_uuid": evidence.ServerID,
+		"backup_uuid": evidence.BackupUUID,
+		"type":        "server_backup",
+	})
+	if err != nil {
+		return nil, err
+	}
+	observations := make([]RusticSnapshotObservation, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		if snapshot == nil {
+			continue
+		}
+		observation := RusticSnapshotObservation{
+			ID: snapshot.ID, ServerID: snapshot.Tags["server_uuid"], BackupUUID: snapshot.BackupUUID,
+			Type: snapshot.Tags["type"], Paths: append([]string(nil), snapshot.Paths...), Size: snapshot.Size,
+		}
+		// Treat repository-side filters as an optimization, not an identity
+		// boundary. This also protects reconciliation if a backend broadens or
+		// ignores tag filters in a future release.
+		if rusticCreateSnapshotMatches(evidence, observation) {
+			observations = append(observations, observation)
+		}
+	}
+	return observations, nil
+}
+
+func openRusticJobRepository(ctx context.Context, client remote.Client, serverID, adapter string) (backup.Repository, error) {
+	switch backup.AdapterType(adapter) {
 	case backup.RusticLocalAdapter:
-		cfg, err := j.client.GetServerRusticConfig(ctx, serverID, "local")
+		cfg, err := client.GetServerRusticConfig(ctx, serverID, "local")
 		if err != nil {
 			return nil, errors.Wrap(err, "failed to get server rustic config")
 		}
 		return backup.NewLocalRepository(backup.Config{
-			ServerUUID: serverID,
-			Password:   cfg.RepositoryPassword,
-			BackupType: "local",
-			LocalPath:  cfg.RepositoryPath,
+			ServerUUID: serverID, Password: cfg.RepositoryPassword, BackupType: "local", LocalPath: cfg.RepositoryPath,
 		})
 	case backup.RusticS3Adapter:
-		cfg, err := j.client.GetServerRusticConfig(ctx, serverID, "s3")
+		cfg, err := client.GetServerRusticConfig(ctx, serverID, "s3")
 		if err != nil {
 			return nil, errors.Wrap(err, "failed to get server rustic S3 config")
 		}
@@ -1546,20 +1737,388 @@ func (j *BackupBulkDeleteJob) openRepository(ctx context.Context, serverID strin
 			return nil, errors.New("rustic S3 credentials not configured")
 		}
 		return backup.NewS3Repository(backup.Config{
-			ServerUUID: serverID,
-			Password:   cfg.RepositoryPassword,
-			BackupType: "s3",
+			ServerUUID: serverID, Password: cfg.RepositoryPassword, BackupType: "s3", LocalPath: cfg.RepositoryPath,
 			S3Config: &backup.S3Config{
-				Bucket:          cfg.S3Credentials.Bucket,
-				Region:          cfg.S3Credentials.Region,
-				Endpoint:        cfg.S3Credentials.Endpoint,
-				AccessKeyID:     cfg.S3Credentials.AccessKeyID,
-				SecretAccessKey: cfg.S3Credentials.SecretAccessKey,
-				SessionToken:    cfg.S3Credentials.SessionToken,
-				ForcePathStyle:  cfg.S3Credentials.ForcePathStyle,
+				Bucket: cfg.S3Credentials.Bucket, Region: cfg.S3Credentials.Region, Endpoint: cfg.S3Credentials.Endpoint,
+				AccessKeyID: cfg.S3Credentials.AccessKeyID, SecretAccessKey: cfg.S3Credentials.SecretAccessKey,
+				SessionToken: cfg.S3Credentials.SessionToken, ForcePathStyle: cfg.S3Credentials.ForcePathStyle,
+				DisableSSL: cfg.S3Credentials.DisableSSL, CACertPath: cfg.S3Credentials.CACertPath,
 			},
 		})
 	default:
-		return nil, errors.New("unsupported adapter for bulk delete: " + string(adapterType))
+		return nil, errors.New("unsupported rustic adapter: " + adapter)
 	}
 }
+
+func bulkDeleteRecoveryGroups(groups []bulkDeleteGroup) []RusticDeleteGroupEvidence {
+	evidence := make([]RusticDeleteGroupEvidence, 0, len(groups))
+	for _, group := range groups {
+		backups := make([]RusticDeleteBackupEvidence, 0, len(group.backups))
+		for _, item := range group.backups {
+			backups = append(backups, RusticDeleteBackupEvidence{BackupUUID: item.backupUUID, SnapshotID: item.snapshotID})
+		}
+		evidence = append(evidence, RusticDeleteGroupEvidence{Adapter: group.adapterType, Backups: backups})
+	}
+	return evidence
+}
+
+type deleteAllRepository struct {
+	backupType string
+	repo       backup.Repository
+	evidence   RusticRepositoryEvidence
+}
+
+func (j *BackupDeleteAllJob) openDeleteAllRepositories(ctx context.Context, serverID string) ([]deleteAllRepository, error) {
+	repositories := make([]deleteAllRepository, 0, 2)
+	closeOnError := func(err error) ([]deleteAllRepository, error) {
+		for _, repository := range repositories {
+			_ = repository.repo.Close()
+		}
+		return nil, err
+	}
+
+	localConfig, err := j.client.GetServerRusticConfig(ctx, serverID, "local")
+	if err != nil {
+		return nil, errors.Wrap(err, "failed to get rustic local configuration for repository destruction")
+	}
+	if localConfig.RepositoryPath != "" {
+		localRepo, err := backup.NewLocalRepository(backup.Config{
+			ServerUUID: serverID, Password: localConfig.RepositoryPassword, BackupType: "local", LocalPath: localConfig.RepositoryPath,
+		})
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to open rustic local repository for destruction")
+		}
+		repositories = append(repositories, deleteAllRepository{
+			backupType: "local", repo: localRepo,
+			evidence: RusticRepositoryEvidence{Adapter: string(backup.RusticLocalAdapter), ConfigFingerprint: repositoryRecoveryFingerprint(serverID, "local", localConfig)},
+		})
+	}
+
+	s3Config, err := j.client.GetServerRusticConfig(ctx, serverID, "s3")
+	if err != nil {
+		return closeOnError(errors.Wrap(err, "failed to get rustic S3 configuration for repository destruction"))
+	}
+	// S3 repository identity is the bucket/endpoint rather than RepositoryPath.
+	// Older Panel records may therefore contain a fully configured repository
+	// with an empty local path.
+	if s3Config.RepositoryPath != "" || s3Config.S3Credentials != nil {
+		if s3Config.S3Credentials == nil {
+			return closeOnError(errors.New("rustic S3 repository is configured but credentials are missing"))
+		}
+		if s3Config.S3Credentials.Bucket == "" {
+			return closeOnError(errors.New("rustic S3 repository is configured but its bucket is missing"))
+		}
+		s3Repo, err := backup.NewS3Repository(backup.Config{
+			ServerUUID: serverID, Password: s3Config.RepositoryPassword, BackupType: "s3", LocalPath: s3Config.RepositoryPath,
+			S3Config: &backup.S3Config{
+				Bucket: s3Config.S3Credentials.Bucket, Region: s3Config.S3Credentials.Region, Endpoint: s3Config.S3Credentials.Endpoint,
+				AccessKeyID: s3Config.S3Credentials.AccessKeyID, SecretAccessKey: s3Config.S3Credentials.SecretAccessKey,
+				SessionToken: s3Config.S3Credentials.SessionToken, ForcePathStyle: s3Config.S3Credentials.ForcePathStyle,
+				DisableSSL: s3Config.S3Credentials.DisableSSL, CACertPath: s3Config.S3Credentials.CACertPath,
+			},
+		})
+		if err != nil {
+			return closeOnError(errors.Wrap(err, "failed to open rustic S3 repository for destruction"))
+		}
+		repositories = append(repositories, deleteAllRepository{
+			backupType: "s3", repo: s3Repo,
+			evidence: RusticRepositoryEvidence{Adapter: string(backup.RusticS3Adapter), ConfigFingerprint: repositoryRecoveryFingerprint(serverID, "s3", s3Config)},
+		})
+	}
+	return repositories, nil
+}
+
+func repositoryRecoveryFingerprint(serverID, backupType string, cfg remote.RusticBackupRequest) string {
+	nonSecret := struct {
+		ServerID       string `json:"server_id"`
+		BackupType     string `json:"backup_type"`
+		RepositoryPath string `json:"repository_path"`
+		Endpoint       string `json:"endpoint,omitempty"`
+		Bucket         string `json:"bucket,omitempty"`
+		Region         string `json:"region,omitempty"`
+		ForcePathStyle bool   `json:"force_path_style,omitempty"`
+		DisableSSL     bool   `json:"disable_ssl,omitempty"`
+		CACertPath     string `json:"ca_cert_path,omitempty"`
+	}{ServerID: serverID, BackupType: backupType, RepositoryPath: cfg.RepositoryPath}
+	if cfg.S3Credentials != nil {
+		nonSecret.Endpoint = cfg.S3Credentials.Endpoint
+		nonSecret.Bucket = cfg.S3Credentials.Bucket
+		nonSecret.Region = cfg.S3Credentials.Region
+		nonSecret.ForcePathStyle = cfg.S3Credentials.ForcePathStyle
+		nonSecret.DisableSSL = cfg.S3Credentials.DisableSSL
+		nonSecret.CACertPath = cfg.S3Credentials.CACertPath
+	}
+	encoded, _ := json.Marshal(nonSecret)
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:])
+}
+
+func (j *BackupCreateJob) RecoverOperation(ctx context.Context, checkpoint *OperationCheckpoint) (RecoveryDecision, error) {
+	if checkpoint == nil {
+		// Execute persists PrepareOperation before repository initialization or
+		// Generate. Requeueing is safe, and Execute's exact-tag preflight still
+		// prevents a duplicate if an older visible snapshot already exists.
+		return RecoveryDecision{Disposition: RecoveryRetrySafe, Reason: "backup creation stopped before its durable mutation checkpoint"}, nil
+	}
+	if checkpoint != nil {
+		if err := checkpoint.Validate(); err != nil {
+			return RecoveryDecision{}, err
+		}
+		if checkpoint.Kind != OperationRusticCreate || checkpoint.Create.ServerID != j.serverID ||
+			checkpoint.Create.BackupUUID != j.backupUUID || checkpoint.Create.Adapter != j.adapterType {
+			return RecoveryDecision{}, errors.New("backup create checkpoint does not match job identity")
+		}
+		if decision, handled, err := ReconcileCommittedOperation(*checkpoint); handled || err != nil {
+			return decision, err
+		}
+	}
+
+	s, exists := j.serverManager.Get(j.serverID)
+	if !exists {
+		return RecoveryDecision{}, errors.New("server not found: " + j.serverID)
+	}
+	lease, err := j.serverManager.AcquireBackupLeaseContext(ctx, j.serverID)
+	if err != nil {
+		return RecoveryDecision{}, errors.Wrap(err, "failed to acquire backup repository lease for create recovery")
+	}
+	defer lease.Release()
+
+	evidence := RusticCreateEvidence{ServerID: j.serverID, BackupUUID: j.backupUUID, Adapter: j.adapterType, SourcePath: s.Filesystem().Path()}
+	if checkpoint != nil && !sameRecoveryEvidence(checkpoint.Create, &evidence) {
+		return RecoveryDecision{}, errors.New("backup create checkpoint source identity changed")
+	}
+	repository, err := openRusticJobRepository(ctx, j.client, j.serverID, j.adapterType)
+	if err != nil {
+		return RecoveryDecision{}, err
+	}
+	defer repository.Close()
+	exists, err = repository.Exists(ctx)
+	if err != nil {
+		return RecoveryDecision{}, errors.Wrap(err, "failed to query repository during create recovery")
+	}
+	var snapshots []RusticSnapshotObservation
+	if exists {
+		snapshots, err = observeRusticCreate(ctx, repository, evidence)
+		if err != nil {
+			return RecoveryDecision{}, errors.Wrap(err, "failed to list snapshots during create recovery")
+		}
+	}
+	return ReconcileRusticCreate(evidence, snapshots)
+}
+
+func (j *BackupRestoreJob) RecoverOperation(ctx context.Context, checkpoint *OperationCheckpoint) (RecoveryDecision, error) {
+	if checkpoint == nil {
+		// Restore persists its inode evidence immediately before the atomic
+		// exchange. Without a checkpoint the live tree was never mutated.
+		return RecoveryDecision{Disposition: RecoveryRetrySafe, Reason: "backup restoration stopped before its durable mutation checkpoint"}, nil
+	}
+	if err := checkpoint.Validate(); err != nil {
+		return RecoveryDecision{}, err
+	}
+	evidence := checkpoint.Restore
+	if checkpoint.Kind != OperationRusticRestore || evidence.ServerID != j.serverID || evidence.BackupUUID != j.backupUUID ||
+		evidence.SnapshotID != j.snapshotID || evidence.Adapter != j.adapterType || evidence.TruncateDirectory != j.truncateDirectory {
+		return RecoveryDecision{}, errors.New("backup restore checkpoint does not match job identity")
+	}
+	if decision, handled, err := ReconcileCommittedOperation(*checkpoint); handled || err != nil {
+		return decision, err
+	}
+
+	s, exists := j.serverManager.Get(j.serverID)
+	if !exists {
+		return RecoveryDecision{}, errors.New("server not found: " + j.serverID)
+	}
+	outcome, err := s.RecoverRusticRestore(ctx, server.RusticRestoreOperation{
+		LivePath: evidence.LivePath, StagePath: evidence.StagePath,
+		LiveIdentity: evidence.LiveIdentity, StageIdentity: evidence.StageIdentity,
+		WasSuspended: evidence.WasSuspended, TruncateDirectory: evidence.TruncateDirectory,
+	})
+	if err != nil {
+		return RecoveryDecision{}, err
+	}
+
+	switch outcome.Disposition {
+	case server.RusticRestoreRecoveryCompleted:
+		s.Events().Publish(server.DaemonMessageEvent, "Completed server restoration from rustic backup after daemon recovery.")
+		s.Events().Publish(server.BackupRestoreCompletedEvent, "")
+		return RecoveryDecision{Disposition: RecoveryCompleted, Result: j.successfulRestoreResult()}, nil
+	case server.RusticRestoreRecoveryRetrySafe:
+		return RecoveryDecision{Disposition: RecoveryRetrySafe, Reason: outcome.Reason}, nil
+	case server.RusticRestoreRecoveryUnresolved:
+		return RecoveryDecision{Disposition: RecoveryUnresolved, Reason: outcome.Reason}, nil
+	default:
+		return RecoveryDecision{}, errors.New("server returned an invalid restore recovery outcome")
+	}
+}
+
+func (j *BackupDeleteJob) RecoverOperation(ctx context.Context, checkpoint *OperationCheckpoint) (RecoveryDecision, error) {
+	evidence := RusticDeleteEvidence{ServerID: j.serverID, BackupUUID: j.backupUUID, SnapshotID: j.snapshotID, Adapter: j.adapterType}
+	if checkpoint != nil {
+		if err := checkpoint.Validate(); err != nil {
+			return RecoveryDecision{}, err
+		}
+		if checkpoint.Kind != OperationRusticDelete || !sameRecoveryEvidence(checkpoint.Delete, &evidence) {
+			return RecoveryDecision{}, errors.New("backup delete checkpoint does not match job identity")
+		}
+		if decision, handled, err := ReconcileCommittedOperation(*checkpoint); handled || err != nil {
+			return decision, err
+		}
+	}
+
+	if _, exists := j.serverManager.Get(j.serverID); !exists {
+		return RecoveryDecision{}, errors.New("server not found: " + j.serverID)
+	}
+	lease, err := j.serverManager.AcquireBackupLeaseContext(ctx, j.serverID)
+	if err != nil {
+		return RecoveryDecision{}, errors.Wrap(err, "failed to acquire backup repository lease for delete recovery")
+	}
+	defer lease.Release()
+	repository, err := openRusticJobRepository(ctx, j.client, j.serverID, j.adapterType)
+	if err != nil {
+		return RecoveryDecision{}, err
+	}
+	defer repository.Close()
+	_, err = repository.GetSnapshot(ctx, j.snapshotID)
+	if errors.Is(err, backup.ErrSnapshotNotFound) {
+		return ReconcileRusticDelete(evidence, false)
+	}
+	if err != nil {
+		return RecoveryDecision{}, errors.Wrap(err, "failed to query snapshot during delete recovery")
+	}
+	return ReconcileRusticDelete(evidence, true)
+}
+
+func (j *BackupBulkDeleteJob) RecoverOperation(ctx context.Context, checkpoint *OperationCheckpoint) (RecoveryDecision, error) {
+	evidence := RusticBulkDeleteEvidence{ServerID: j.serverID, Groups: bulkDeleteRecoveryGroups(j.groups)}
+	if checkpoint != nil {
+		if err := checkpoint.Validate(); err != nil {
+			return RecoveryDecision{}, err
+		}
+		if checkpoint.Kind != OperationRusticBulkDelete || !sameRecoveryEvidence(checkpoint.BulkDelete, &evidence) {
+			return RecoveryDecision{}, errors.New("bulk delete checkpoint does not match job identity")
+		}
+		if decision, handled, err := ReconcileCommittedOperation(*checkpoint); handled || err != nil {
+			return decision, err
+		}
+	}
+	if _, exists := j.serverManager.Get(j.serverID); !exists {
+		return RecoveryDecision{}, errors.New("server not found: " + j.serverID)
+	}
+	lease, err := j.serverManager.AcquireBackupLeaseContext(ctx, j.serverID)
+	if err != nil {
+		return RecoveryDecision{}, errors.Wrap(err, "failed to acquire backup repository lease for bulk recovery")
+	}
+	defer lease.Release()
+
+	present := make(map[string]map[string]bool)
+	for _, group := range evidence.Groups {
+		if _, alreadyQueried := present[group.Adapter]; alreadyQueried {
+			continue
+		}
+		repository, err := openRusticJobRepository(ctx, j.client, j.serverID, group.Adapter)
+		if err != nil {
+			return RecoveryDecision{}, err
+		}
+		exists, queryErr := repository.Exists(ctx)
+		if queryErr != nil {
+			_ = repository.Close()
+			return RecoveryDecision{}, errors.Wrap(queryErr, "failed to query repository during bulk recovery")
+		}
+		observed := make(map[string]bool)
+		if exists {
+			snapshots, listErr := repository.ListSnapshots(ctx, nil)
+			if listErr != nil {
+				_ = repository.Close()
+				return RecoveryDecision{}, errors.Wrap(listErr, "failed to list snapshots during bulk recovery")
+			}
+			for _, candidateGroup := range evidence.Groups {
+				if candidateGroup.Adapter != group.Adapter {
+					continue
+				}
+				for _, item := range candidateGroup.Backups {
+					if item.SnapshotID == "" {
+						continue
+					}
+					_, resolveErr := backup.ResolveSnapshotIdentifier(item.SnapshotID, snapshots)
+					switch {
+					case resolveErr == nil:
+						observed[item.SnapshotID] = true
+					case errors.Is(resolveErr, backup.ErrSnapshotNotFound):
+						observed[item.SnapshotID] = false
+					default:
+						_ = repository.Close()
+						return RecoveryDecision{}, errors.Wrap(resolveErr, "failed to resolve snapshot during bulk recovery")
+					}
+				}
+			}
+		}
+		_ = repository.Close()
+		present[group.Adapter] = observed
+	}
+	return ReconcileRusticBulkDelete(evidence, present)
+}
+
+func (j *BackupDeleteAllJob) RecoverOperation(ctx context.Context, checkpoint *OperationCheckpoint) (RecoveryDecision, error) {
+	if checkpoint == nil {
+		// Execute persists its checkpoint before the first DeleteSnapshot call.
+		return RecoveryDecision{Disposition: RecoveryRetrySafe, Reason: "delete-all stopped before its first durable mutation"}, nil
+	}
+	if err := checkpoint.Validate(); err != nil {
+		return RecoveryDecision{}, err
+	}
+	if checkpoint.Kind != OperationRusticDeleteAll || checkpoint.DeleteAll.ServerID != j.serverID || checkpoint.DeleteAll.BackupCount != len(j.backups) {
+		return RecoveryDecision{}, errors.New("delete-all checkpoint does not match job identity")
+	}
+	if decision, handled, err := ReconcileCommittedOperation(*checkpoint); handled || err != nil {
+		return decision, err
+	}
+
+	repositories, err := j.openDeleteAllRepositories(ctx, j.serverID)
+	if err != nil {
+		return RecoveryDecision{}, err
+	}
+	defer func() {
+		for _, repository := range repositories {
+			_ = repository.repo.Close()
+		}
+	}()
+	current := make([]RusticRepositoryEvidence, 0, len(repositories))
+	for _, repository := range repositories {
+		current = append(current, repository.evidence)
+	}
+	if !sameRecoveryEvidence(checkpoint.DeleteAll.Repositories, current) {
+		return RecoveryDecision{Disposition: RecoveryUnresolved, Reason: "delete-all repository identity changed after restart"}, nil
+	}
+	return RecoveryDecision{Disposition: RecoveryRetrySafe, Reason: "delete-all repository destruction is idempotent"}, nil
+}
+
+func (j *BackupPruneJob) RecoverOperation(_ context.Context, checkpoint *OperationCheckpoint) (RecoveryDecision, error) {
+	evidence := RusticPruneEvidence{ServerID: j.serverID, Adapter: j.adapterType}
+	if checkpoint != nil {
+		if err := checkpoint.Validate(); err != nil {
+			return RecoveryDecision{}, err
+		}
+		if checkpoint.Kind != OperationRusticPrune || !sameRecoveryEvidence(checkpoint.Prune, &evidence) {
+			return RecoveryDecision{}, errors.New("prune checkpoint does not match job identity")
+		}
+		if decision, handled, err := ReconcileCommittedOperation(*checkpoint); handled || err != nil {
+			return decision, err
+		}
+	}
+	return ReconcileRusticPrune(evidence)
+}
+
+func sameRecoveryEvidence(first, second interface{}) bool {
+	left, leftErr := json.Marshal(first)
+	right, rightErr := json.Marshal(second)
+	return leftErr == nil && rightErr == nil && string(left) == string(right)
+}
+
+var (
+	_ RecoverableJob = (*BackupCreateJob)(nil)
+	_ RecoverableJob = (*BackupRestoreJob)(nil)
+	_ RecoverableJob = (*BackupDeleteJob)(nil)
+	_ RecoverableJob = (*BackupBulkDeleteJob)(nil)
+	_ RecoverableJob = (*BackupDeleteAllJob)(nil)
+	_ RecoverableJob = (*BackupPruneJob)(nil)
+)

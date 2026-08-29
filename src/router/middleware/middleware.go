@@ -14,6 +14,7 @@ import (
 	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/remote"
 	"github.com/pyrohost/elytra/src/server"
+	"github.com/pyrohost/elytra/src/server/filesystem"
 )
 
 // AttachRequestID attaches a unique ID to the incoming HTTP request so that any
@@ -159,6 +160,23 @@ func ServerExists() gin.HandlerFunc {
 	}
 }
 
+// FilesystemLease pins the server's current filesystem generation for the
+// entire HTTP request. A restore drains these leases before committing its
+// directory exchange, then waiting requests resolve the replacement
+// generation.
+func FilesystemLease() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		lease, err := ExtractServer(c).AcquireFilesystemLeaseContext(c.Request.Context())
+		if err != nil {
+			CaptureAndAbort(c, err)
+			return
+		}
+		defer lease.Release()
+		c.Set("filesystem", lease.Filesystem())
+		c.Next()
+	}
+}
+
 // RequireAuthorization authenticates the request token against the given
 // permission string, ensuring that if it is a server permission, the token has
 // control over that server. If it is a global token, this will ensure that the
@@ -218,6 +236,16 @@ func ExtractServer(c *gin.Context) *server.Server {
 		panic("middleware/middleware: cannot extract server: not present in request context")
 	}
 	return v.(*server.Server)
+}
+
+// ExtractFilesystem returns the filesystem generation pinned by
+// FilesystemLease for this request.
+func ExtractFilesystem(c *gin.Context) *filesystem.Filesystem {
+	v, ok := c.Get("filesystem")
+	if !ok {
+		panic("middleware/middleware: cannot extract filesystem: no lease present")
+	}
+	return v.(*filesystem.Filesystem)
 }
 
 // ExtractApiClient returns the API client defined for the routes.

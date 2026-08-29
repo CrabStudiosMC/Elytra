@@ -19,10 +19,11 @@ func postServerBackup(c *gin.Context) {
 	manager := middleware.ExtractJobManager(c)
 
 	var data struct {
-		Adapter backup.AdapterType `json:"adapter"`
-		Uuid    string             `json:"uuid"`
-		Ignore  string             `json:"ignore"`
-		Name    string             `json:"name"`
+		Adapter   backup.AdapterType `json:"adapter"`
+		Uuid      string             `json:"uuid"`
+		Ignore    string             `json:"ignore"`
+		Name      string             `json:"name"`
+		RequestID string             `json:"request_id"`
 	}
 	if err := c.BindJSON(&data); err != nil {
 		return
@@ -38,6 +39,9 @@ func postServerBackup(c *gin.Context) {
 		})
 		return
 	}
+	if !legacyMutationRequestIDAllowed(c, data.RequestID) {
+		return
+	}
 
 	// Create job data for our new system
 	jobData := map[string]interface{}{
@@ -49,19 +53,23 @@ func postServerBackup(c *gin.Context) {
 	}
 
 	// Submit job to manager
-	jobID, err := manager.CreateJob("backup_create", jobData)
+	jobID, err := manager.CreateJobWithRequestID("backup_create", jobData, data.RequestID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
+		c.JSON(jobCreationErrorStatus(err), gin.H{
 			"error": "Failed to submit backup job: " + err.Error(),
 		})
 		return
 	}
 
-	c.JSON(http.StatusAccepted, gin.H{
+	response := gin.H{
 		"job_id":  jobID,
 		"status":  "accepted",
 		"message": "Backup job has been queued for processing",
-	})
+	}
+	if data.RequestID != "" {
+		response["request_id"] = data.RequestID
+	}
+	c.JSON(http.StatusAccepted, response)
 }
 
 // postServerRestoreBackup initiates a backup restoration operation asynchronously and returns a job ID
@@ -72,10 +80,15 @@ func postServerRestoreBackup(c *gin.Context) {
 
 	var data struct {
 		Adapter           backup.AdapterType `binding:"required,oneof=rustic_local rustic_s3" json:"adapter"`
+		SnapshotId        string             `json:"snapshot_id"`
 		TruncateDirectory bool               `json:"truncate_directory"`
 		DownloadUrl       string             `json:"download_url"`
+		RequestID         string             `json:"request_id"`
 	}
 	if err := c.BindJSON(&data); err != nil {
+		return
+	}
+	if !legacyMutationRequestIDAllowed(c, data.RequestID) {
 		return
 	}
 
@@ -83,25 +96,30 @@ func postServerRestoreBackup(c *gin.Context) {
 	jobData := map[string]interface{}{
 		"server_id":          s.ID(),
 		"backup_uuid":        backupUuid,
+		"snapshot_id":        data.SnapshotId,
 		"adapter_type":       string(data.Adapter),
 		"truncate_directory": data.TruncateDirectory,
 		"download_url":       data.DownloadUrl,
 	}
 
 	// Submit job to manager
-	jobID, err := manager.CreateJob("backup_restore", jobData)
+	jobID, err := manager.CreateJobWithRequestID("backup_restore", jobData, data.RequestID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
+		c.JSON(jobCreationErrorStatus(err), gin.H{
 			"error": "Failed to submit restore job: " + err.Error(),
 		})
 		return
 	}
 
-	c.JSON(http.StatusAccepted, gin.H{
+	response := gin.H{
 		"job_id":  jobID,
 		"status":  "accepted",
 		"message": "Backup restoration job has been queued for processing",
-	})
+	}
+	if data.RequestID != "" {
+		response["request_id"] = data.RequestID
+	}
+	c.JSON(http.StatusAccepted, response)
 }
 
 // deleteServerBackup initiates a backup deletion operation asynchronously and returns a job ID
@@ -113,6 +131,7 @@ func deleteServerBackup(c *gin.Context) {
 	var data struct {
 		AdapterType string `json:"adapter_type" binding:"required"`
 		SnapshotId  string `json:"snapshot_id,omitempty"`
+		RequestID   string `json:"request_id"`
 	}
 	if err := c.BindJSON(&data); err != nil {
 		return
@@ -126,6 +145,9 @@ func deleteServerBackup(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": "Invalid backup adapter type: " + data.AdapterType,
 		})
+		return
+	}
+	if !legacyMutationRequestIDAllowed(c, data.RequestID) {
 		return
 	}
 
@@ -150,19 +172,23 @@ func deleteServerBackup(c *gin.Context) {
 	}).Info("DEBUG: Router received deletion request")
 
 	// Submit job to manager
-	jobID, err := manager.CreateJob("backup_delete", jobData)
+	jobID, err := manager.CreateJobWithRequestID("backup_delete", jobData, data.RequestID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
+		c.JSON(jobCreationErrorStatus(err), gin.H{
 			"error": "Failed to submit delete job: " + err.Error(),
 		})
 		return
 	}
 
-	c.JSON(http.StatusAccepted, gin.H{
+	response := gin.H{
 		"job_id":  jobID,
 		"status":  "accepted",
 		"message": "Backup deletion job has been queued for processing",
-	})
+	}
+	if data.RequestID != "" {
+		response["request_id"] = data.RequestID
+	}
+	c.JSON(http.StatusAccepted, response)
 }
 
 // postServerBackupIntegrityCheck runs a rustic integrity check against the
@@ -195,6 +221,12 @@ func postServerBackupIntegrityCheck(c *gin.Context) {
 
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Minute)
 	defer cancel()
+	lease, err := mgr.AcquireBackupLeaseContext(ctx, s.ID())
+	if err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+	defer lease.Release()
 
 	repos := openRusticRepositoriesForCheck(ctx, client, s.ID(), l)
 	if len(repos) == 0 {
@@ -257,11 +289,12 @@ func openRusticRepositoriesForCheck(ctx context.Context, client remote.Client, s
 			l.WithError(err).Debug("could not build local rustic repository for on-demand check")
 		}
 	}
-	if cfg, err := client.GetServerRusticConfig(ctx, serverUUID, "s3"); err == nil && cfg.S3Credentials.Bucket != "" {
+	if cfg, err := client.GetServerRusticConfig(ctx, serverUUID, "s3"); err == nil && cfg.S3Credentials != nil && cfg.S3Credentials.Bucket != "" {
 		if repo, err := backup.NewS3Repository(backup.Config{
 			ServerUUID: serverUUID,
 			Password:   cfg.RepositoryPassword,
 			BackupType: "s3",
+			LocalPath:  cfg.RepositoryPath,
 			S3Config: &backup.S3Config{
 				Bucket:          cfg.S3Credentials.Bucket,
 				Region:          cfg.S3Credentials.Region,
@@ -270,6 +303,8 @@ func openRusticRepositoriesForCheck(ctx context.Context, client remote.Client, s
 				SecretAccessKey: cfg.S3Credentials.SecretAccessKey,
 				SessionToken:    cfg.S3Credentials.SessionToken,
 				ForcePathStyle:  cfg.S3Credentials.ForcePathStyle,
+				DisableSSL:      cfg.S3Credentials.DisableSSL,
+				CACertPath:      cfg.S3Credentials.CACertPath,
 			},
 		}); err == nil {
 			out = append(out, repo)

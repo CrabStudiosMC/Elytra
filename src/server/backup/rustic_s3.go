@@ -8,9 +8,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -22,12 +25,20 @@ import (
 
 // S3Repository implements Repository for S3 storage
 type S3Repository struct {
-	config     Config
-	s3Config   *S3Config
-	tempDir    string
-	configFile string
-	logger     *log.Entry
-	mu         sync.RWMutex
+	config            Config
+	s3Config          *S3Config
+	tempDir           string
+	configFile        string
+	configuredRoot    string
+	legacyRoot        string
+	configuredProfile string
+	legacyProfile     string
+	selectedRoot      string
+	selectedProfile   string
+	rootResolved      bool
+	logger            *log.Entry
+	mu                sync.RWMutex
+	resolutionMu      sync.Mutex
 }
 
 // NewS3Repository creates a new S3 repository instance
@@ -40,10 +51,22 @@ func NewS3Repository(cfg Config) (*S3Repository, error) {
 		return nil, errors.New("server UUID is required for S3 repositories")
 	}
 
+	configuredRoot, err := s3RepositoryRoot(cfg.S3Config.Bucket, cfg.LocalPath, cfg.ServerUUID)
+	if err != nil {
+		return nil, errors.Wrap(err, "invalid S3 repository path")
+	}
+	legacyRoot := path.Join("rustic-repos", cfg.ServerUUID)
+
 	repo := &S3Repository{
-		config:   cfg,
-		s3Config: cfg.S3Config,
-		logger:   log.WithField("component", "rustic_s3"),
+		config:         cfg,
+		s3Config:       cfg.S3Config,
+		configuredRoot: configuredRoot,
+		legacyRoot:     legacyRoot,
+		logger:         log.WithField("component", "rustic_s3"),
+	}
+	if configuredRoot == legacyRoot {
+		repo.selectedRoot = configuredRoot
+		repo.rootResolved = true
 	}
 
 	// Create config file immediately
@@ -54,6 +77,37 @@ func NewS3Repository(cfg Config) (*S3Repository, error) {
 	return repo, nil
 }
 
+// s3RepositoryRoot converts the Panel's bucket/prefix/server path into the
+// OpenDAL root within the independently configured bucket. The final component
+// must be the same server UUID so a compromised or stale Panel response cannot
+// redirect one server's backup job into another server's repository.
+func s3RepositoryRoot(bucket, repositoryPath, serverUUID string) (string, error) {
+	legacy := path.Join("rustic-repos", serverUUID)
+	if repositoryPath == "" {
+		return legacy, nil
+	}
+	if strings.ContainsAny(repositoryPath, "\\\x00") || strings.Contains(repositoryPath, "://") {
+		return "", errors.New("repository path must be a bucket-relative object path")
+	}
+	for _, segment := range strings.Split(repositoryPath, "/") {
+		if segment == ".." {
+			return "", errors.New("repository path must not contain parent traversal")
+		}
+	}
+
+	cleaned := path.Clean(strings.TrimSpace(repositoryPath))
+	cleaned = strings.TrimPrefix(cleaned, "/")
+	parts := strings.Split(cleaned, "/")
+	if len(parts) < 2 || parts[0] != bucket {
+		return "", errors.New("repository path bucket does not match S3 credentials")
+	}
+	root := path.Join(parts[1:]...)
+	if root == "." || root == "" || path.Base(root) != serverUUID {
+		return "", errors.New("repository path is not scoped to this server")
+	}
+	return root, nil
+}
+
 // Initialize creates the S3 repository if it doesn't exist.
 // MAC/decryption errors are surfaced rather than treated as corruption,
 // because the dominant cause is a wrong password and the previous
@@ -62,7 +116,7 @@ func (r *S3Repository) Initialize(ctx context.Context) error {
 	exists, err := r.Exists(ctx)
 	if err != nil {
 		if isDecryptionError(err.Error()) {
-			return wrapDecryptionError(err, "repository check", r.config.ServerUUID)
+			return wrapDecryptionError(err, "repository check", r.repositoryRoot())
 		}
 		return errors.Wrap(err, "failed to check repository existence")
 	}
@@ -100,7 +154,7 @@ func (r *S3Repository) initializeFreshRepository(ctx context.Context) error {
 
 	r.logger.WithFields(log.Fields{
 		"bucket": r.s3Config.Bucket,
-		"root":   fmt.Sprintf("rustic-repos/%s", r.config.ServerUUID),
+		"root":   r.repositoryRoot(),
 	}).Info("S3 repository initialized successfully")
 
 	return nil
@@ -129,18 +183,28 @@ func (r *S3Repository) Exists(ctx context.Context) (bool, error) {
 			return false, errors.New("repository exists but is incompatible with current rustic version - MAC check failed")
 		}
 
-		// Wrong password means repository exists
+		// Wrong password proves that something exists at this root, but the
+		// caller still cannot safely operate on it.
 		if strings.Contains(errorOutput, "password") ||
 			strings.Contains(errorOutput, "No suitable key found") {
-			return true, errors.Wrapf(err, "repository exists but password incorrect: %s", errorOutput)
+			return false, errors.Wrapf(err, "repository exists but password incorrect: %s", errorOutput)
 		}
 
-		// Other errors - assume repository exists but has access issues
-		return true, errors.Wrapf(err, "repository exists but access failed: %s", errorOutput)
+		// Other errors are not evidence of either existence or absence.
+		return false, errors.Wrapf(err, "repository access failed: %s", errorOutput)
 	}
 
 	// Command succeeded - repository exists and is accessible
 	return true, nil
+}
+
+func (r *S3Repository) repositoryRoot() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if r.selectedRoot != "" {
+		return r.selectedRoot
+	}
+	return r.configuredRoot
 }
 
 // Info returns S3 repository information
@@ -208,7 +272,7 @@ func (r *S3Repository) CreateSnapshot(ctx context.Context, path string, tags map
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		if isDecryptionError(string(output)) {
-			return nil, wrapDecryptionError(err, "backup", r.config.ServerUUID)
+			return nil, wrapDecryptionError(err, "backup", r.repositoryRoot())
 		}
 		return nil, errors.New("S3 backup failed")
 	}
@@ -225,61 +289,20 @@ func (r *S3Repository) CreateSnapshot(ctx context.Context, path string, tags map
 
 // GetSnapshot retrieves a snapshot by ID
 func (r *S3Repository) GetSnapshot(ctx context.Context, id string) (*Snapshot, error) {
-	if !isValidSnapshotID(id) {
-		return nil, errors.New("invalid snapshot ID format")
-	}
-
-	cmd, err := r.buildCommand(ctx, "snapshots", "--json", id)
+	// A targeted Rustic S3 lookup maps absence to the same generic non-zero exit
+	// used by endpoint and authentication failures. The shared resolver lists
+	// through an authenticated repository read, then distinguishes exact hashes,
+	// unique prefixes, historical backup UUID tags, absence, and ambiguity.
+	snapshot, err := resolveRepositorySnapshot(ctx, r, id)
 	if err != nil {
-		return nil, err
+		return nil, errors.Wrap(err, "failed to resolve repository snapshot")
 	}
-
-	output, err := cmd.Output()
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to get snapshot")
-	}
-
-	var snapshots []SnapshotInfo
-	if err := json.Unmarshal(output, &snapshots); err != nil {
-		return nil, errors.Wrap(err, "failed to parse snapshot info")
-	}
-
-	if len(snapshots) == 0 {
-		return nil, errors.New("snapshot not found")
-	}
-
-	info := snapshots[0]
-	size := int64(1024) // Default minimum size
-	if info.Summary != nil && info.Summary.DataAdded > 0 {
-		size = info.Summary.DataAdded
-	}
-
-	// Parse backup UUID from tags (for admin purposes)
-	tags := parseTags(info.Tags)
-	backupUUID := tags["backup_uuid"]
-
-	return &Snapshot{
-		ID:         info.ID,
-		BackupUUID: backupUUID,
-		Size:       size,
-		CreatedAt:  info.Time,
-		Tags:       tags,
-		Paths:      info.Paths,
-	}, nil
+	return snapshot, nil
 }
 
 // ListSnapshots lists all snapshots matching the filter
 func (r *S3Repository) ListSnapshots(ctx context.Context, filter map[string]string) ([]*Snapshot, error) {
-	args := []string{"snapshots", "--json"}
-
-	// Add tag filters
-	for k, v := range filter {
-		if v == "" {
-			args = append(args, "--filter-tags", k)
-		} else {
-			args = append(args, "--filter-tags", fmt.Sprintf("%s:%s", k, v))
-		}
-	}
+	args := appendSnapshotTagFilter([]string{"snapshots", "--json"}, filter)
 
 	cmd, err := r.buildCommand(ctx, args...)
 	if err != nil {
@@ -349,18 +372,15 @@ func (r *S3Repository) snapshotExists(ctx context.Context, id string) (bool, err
 // DeleteSnapshot deletes a snapshot by ID with retry mechanism for pruning.
 // Idempotent: if the snapshot is already absent, returns nil without invoking forget.
 func (r *S3Repository) DeleteSnapshot(ctx context.Context, id string) error {
-	if !isValidSnapshotID(id) {
-		return errors.New("invalid snapshot ID format")
-	}
-
-	exists, err := r.snapshotExists(ctx, id)
-	if err != nil {
-		return errors.Wrap(err, "failed to verify snapshot before delete")
-	}
-	if !exists {
+	snapshot, err := resolveRepositorySnapshot(ctx, r, id)
+	if stderrors.Is(err, ErrSnapshotNotFound) {
 		r.logger.WithField("snapshot_id", id).Info("snapshot does not exist, nothing to delete")
 		return nil
 	}
+	if err != nil {
+		return errors.Wrap(err, "failed to verify snapshot before delete")
+	}
+	canonicalID := snapshot.ID
 
 	// Try deletion with pruning up to 3 times with 3-minute timeouts
 	// Pruning requires scanning repository and deleting unreferenced S3 blobs which can take time
@@ -369,22 +389,22 @@ func (r *S3Repository) DeleteSnapshot(ctx context.Context, id string) error {
 
 	for attempt := 1; attempt <= maxRetries; attempt++ {
 		r.logger.WithFields(log.Fields{
-			"snapshot_id": id,
+			"snapshot_id": canonicalID,
 			"attempt":     attempt,
 			"max_retries": maxRetries,
 			"timeout":     timeout,
 		}).Info("attempting S3 snapshot deletion with pruning")
 
-		err := r.deleteSnapshotWithTimeout(ctx, id, timeout)
+		err := r.deleteSnapshotWithTimeout(ctx, canonicalID, timeout)
 		if err == nil {
-			r.logger.WithField("snapshot_id", id).Info("S3 snapshot deleted successfully")
+			r.logger.WithField("snapshot_id", canonicalID).Info("S3 snapshot deleted successfully")
 			return nil
 		}
 
 		// Check if it's a timeout error
 		if strings.Contains(err.Error(), "timed out") && attempt < maxRetries {
 			r.logger.WithFields(log.Fields{
-				"snapshot_id": id,
+				"snapshot_id": canonicalID,
 				"attempt":     attempt,
 				"error":       err.Error(),
 			}).Warn("deletion attempt timed out, retrying")
@@ -393,7 +413,7 @@ func (r *S3Repository) DeleteSnapshot(ctx context.Context, id string) error {
 
 		// For non-timeout errors or final attempt, return the error
 		r.logger.WithFields(log.Fields{
-			"snapshot_id": id,
+			"snapshot_id": canonicalID,
 			"attempt":     attempt,
 			"error":       err.Error(),
 		}).Error("deletion attempt failed")
@@ -458,10 +478,11 @@ func (r *S3Repository) deleteSnapshotWithTimeout(ctx context.Context, id string,
 	}
 }
 
-// DeleteSnapshots forgets many snapshots with a SINGLE `forget … --prune`
-// invocation. Requested IDs that no longer exist are skipped (resolved via one
-// `snapshots --json` query) so a missing snapshot does not fail the batch. The
-// forget itself reuses the same retry/timeout treatment as DeleteSnapshot.
+// DeleteSnapshots forgets many snapshots with a SINGLE `forget` invocation.
+// Every identifier must resolve before deletion begins; a missing or ambiguous
+// historical reference fails the entire batch rather than reporting a partial
+// delete as successful. The forget itself reuses DeleteSnapshot's retry and
+// timeout treatment.
 func (r *S3Repository) DeleteSnapshots(ctx context.Context, ids []string) error {
 	// Resolve which requested IDs still exist via a single snapshots query.
 	existing, err := r.filterExistingSnapshots(ctx, ids)
@@ -515,34 +536,11 @@ func (r *S3Repository) DeleteSnapshots(ctx context.Context, ids []string) error 
 	return errors.New("batched deletion failed after all retry attempts")
 }
 
-// filterExistingSnapshots returns the subset of ids that are still present in
-// the repository, using a SINGLE `snapshots --json` listing. Invalid IDs are
-// dropped. Any rustic/transport failure is surfaced as an error.
+// filterExistingSnapshots resolves every identifier using a SINGLE
+// `snapshots --json` listing. The historical name is retained for nearby
+// callers, but resolution is strict and all-or-nothing.
 func (r *S3Repository) filterExistingSnapshots(ctx context.Context, ids []string) ([]string, error) {
-	snapshots, err := r.ListSnapshots(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	present := make(map[string]struct{}, len(snapshots))
-	for _, s := range snapshots {
-		present[s.ID] = struct{}{}
-	}
-
-	var existing []string
-	for _, id := range ids {
-		if !isValidSnapshotID(id) {
-			r.logger.WithField("snapshot_id", id).Warn("skipping invalid snapshot ID in bulk delete")
-			continue
-		}
-		if _, ok := present[id]; ok {
-			existing = append(existing, id)
-		} else {
-			r.logger.WithField("snapshot_id", id).Info("snapshot does not exist, skipping in bulk delete")
-		}
-	}
-
-	return existing, nil
+	return resolveRepositorySnapshotIDs(ctx, r, ids)
 }
 
 // deleteSnapshotsWithTimeout performs a single batched deletion attempt with
@@ -755,12 +753,13 @@ func (r *S3Repository) GetSnapshotSizes(ctx context.Context) (map[string]int64, 
 
 // RestoreSnapshot restores a snapshot to the target path
 func (r *S3Repository) RestoreSnapshot(ctx context.Context, snapshotID string, targetPath string, sourcePath string) error {
-	if !isValidSnapshotID(snapshotID) {
-		return errors.New("invalid snapshot ID format")
+	snapshot, err := resolveRepositorySnapshot(ctx, r, snapshotID)
+	if err != nil {
+		return errors.Wrap(err, "failed to resolve snapshot before restore")
 	}
 
 	// Build restore target (snapshot:path format)
-	restoreTarget := fmt.Sprintf("%s:%s", snapshotID, sourcePath)
+	restoreTarget := fmt.Sprintf("%s:%s", snapshot.ID, sourcePath)
 
 	cmd, err := r.buildCommand(ctx, "restore", restoreTarget, targetPath)
 	if err != nil {
@@ -771,7 +770,7 @@ func (r *S3Repository) RestoreSnapshot(ctx context.Context, snapshotID string, t
 	if err != nil {
 		outputStr := string(output)
 		r.logger.WithFields(log.Fields{
-			"snapshot_id": snapshotID,
+			"snapshot_id": snapshot.ID,
 			"output":      outputStr,
 		}).Error("rustic restore command failed")
 		return errors.Wrapf(err, "S3 restore failed: %s", outputStr)
@@ -780,12 +779,25 @@ func (r *S3Repository) RestoreSnapshot(ctx context.Context, snapshotID string, t
 	return nil
 }
 
-// Destroy completely removes all repository data from S3
+// streamSnapshotTarGz asks rustic to reconstruct the selected S3 snapshot
+// directly as a gzip-compressed tar stream. No full restore is written to the
+// daemon's temporary filesystem before the response begins.
+func (r *S3Repository) streamSnapshotTarGz(ctx context.Context, target string, writer io.Writer) error {
+	cmd, err := r.buildCommand(ctx, rusticDumpArgs(target)...)
+	if err != nil {
+		return errors.Wrap(err, "failed to build rustic archive command")
+	}
+	return streamRusticCommand(ctx, cmd, writer)
+}
+
+// Destroy removes every snapshot with Rustic and then permanently purges all
+// current objects, historical versions, delete markers, and incomplete uploads
+// from both supported server-scoped roots using the native S3 API.
 func (r *S3Repository) Destroy(ctx context.Context) error {
 	r.logger.Info("destroying S3 repository")
 
 	// Create a timeout context for the destroy operation
-	destroyCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	destroyCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
 	defer cancel()
 
 	// Use rustic to remove all snapshots first, then delete the repository config
@@ -800,31 +812,52 @@ func (r *S3Repository) Destroy(ctx context.Context) error {
 	outputStr := string(output)
 
 	if err != nil {
-		// If repository doesn't exist, that's fine
-		if strings.Contains(outputStr, "no repository") ||
-			strings.Contains(outputStr, "not found") ||
-			strings.Contains(outputStr, "No repository config file found") {
-			r.logger.Info("S3 repository does not exist, nothing to destroy")
-			return nil
+		// Absence is idempotent, but generic "not found" text is not proof of
+		// absence: DNS, endpoint, credentials, and proxy failures can all contain
+		// those words and must leave deletion pending for retry. Even an absent
+		// Rustic config still falls through to the native purge because orphaned
+		// data objects, versions, or multipart uploads can remain under the prefix.
+		if rusticS3RepositoryIsAbsent(outputStr) {
+			r.logger.Info("Rustic repository config is absent; purging any remaining S3 prefix objects")
+		} else {
+			// Check if it timed out
+			if destroyCtx.Err() == context.DeadlineExceeded {
+				r.logger.WithField("timeout", "30 minutes").Error("repository destruction timed out")
+				return errors.New("repository destruction timed out after 30 minutes - repository may be very large or S3 is slow")
+			}
+
+			// Log the actual error for debugging (but don't expose credentials in return value)
+			r.logger.WithFields(log.Fields{
+				"error":  err.Error(),
+				"output": outputStr,
+			}).Error("rustic destroy command failed")
+
+			return errors.Errorf("failed to destroy S3 repository: %s", err.Error())
 		}
-
-		// Check if it timed out
-		if destroyCtx.Err() == context.DeadlineExceeded {
-			r.logger.WithField("timeout", "10 minutes").Error("repository destruction timed out")
-			return errors.New("repository destruction timed out after 10 minutes - repository may be very large or S3 is slow")
+	} else {
+		// Do not trust process exit alone for a destructive completion. A
+		// successful authenticated listing proves no snapshot remains before the
+		// native prefix purge removes the repository metadata itself.
+		remaining, verifyErr := r.ListSnapshots(destroyCtx, nil)
+		if verifyErr != nil {
+			return errors.Wrap(verifyErr, "failed to verify S3 repository destruction")
 		}
-
-		// Log the actual error for debugging (but don't expose credentials in return value)
-		r.logger.WithFields(log.Fields{
-			"error":  err.Error(),
-			"output": outputStr,
-		}).Error("rustic destroy command failed")
-
-		return errors.Errorf("failed to destroy S3 repository: %s", err.Error())
+		if len(remaining) != 0 {
+			return errors.Errorf("S3 repository destruction left %d snapshot(s)", len(remaining))
+		}
 	}
 
-	r.logger.WithField("output", outputStr).Info("S3 repository destroyed successfully")
+	if err := r.purgeRepositoryObjects(destroyCtx); err != nil {
+		return errors.Wrap(err, "failed to permanently purge S3 repository objects")
+	}
+	r.logger.WithField("output", outputStr).Info("S3 repository and all object versions destroyed successfully")
 	return nil
+}
+
+func rusticS3RepositoryIsAbsent(output string) bool {
+	lower := strings.ToLower(output)
+	return strings.Contains(lower, "no repository config file found") ||
+		strings.Contains(lower, "repository does not exist")
 }
 
 // Check runs `rustic check` against the repository to detect corruption.
@@ -875,16 +908,31 @@ func (r *S3Repository) createConfigFile() error {
 		return errors.Wrap(err, "failed to set temp directory permissions")
 	}
 
-	// Create config file using shared helper
-	configFile := filepath.Join(tempDir, "elytra.toml")
-	repoRoot := fmt.Sprintf("rustic-repos/%s", r.config.ServerUUID)
-	if err := r.createConfigFileAtPath(configFile, repoRoot); err != nil {
+	// Keep immutable profiles for both roots. Commands can safely run in
+	// parallel because compatibility selection never rewrites a live profile.
+	configuredProfile := "elytra-configured"
+	configuredFile := filepath.Join(tempDir, configuredProfile+".toml")
+	if err := r.createConfigFileAtPath(configuredFile, r.configuredRoot); err != nil {
 		os.RemoveAll(tempDir)
-		return errors.Wrap(err, "failed to create config file")
+		return errors.Wrap(err, "failed to create configured-root profile")
+	}
+	legacyProfile := configuredProfile
+	if r.legacyRoot != r.configuredRoot {
+		legacyProfile = "elytra-legacy"
+		legacyFile := filepath.Join(tempDir, legacyProfile+".toml")
+		if err := r.createConfigFileAtPath(legacyFile, r.legacyRoot); err != nil {
+			os.RemoveAll(tempDir)
+			return errors.Wrap(err, "failed to create legacy-root profile")
+		}
 	}
 
 	r.tempDir = tempDir
-	r.configFile = configFile
+	r.configFile = configuredFile
+	r.configuredProfile = configuredProfile
+	r.legacyProfile = legacyProfile
+	if r.rootResolved {
+		r.selectedProfile = configuredProfile
+	}
 	return nil
 }
 
@@ -899,6 +947,10 @@ func (r *S3Repository) createConfigFileAtPath(configPath, repoRoot string) error
 	}
 	if r.s3Config == nil {
 		return errors.New("S3 configuration is missing")
+	}
+	endpoint, err := rusticS3Endpoint(r.s3Config.Endpoint, r.s3Config.DisableSSL)
+	if err != nil {
+		return errors.Wrap(err, "invalid S3 endpoint")
 	}
 
 	file, err := os.OpenFile(configPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, SecureFileMode)
@@ -932,9 +984,9 @@ region = "%s"
 `, escapeTomlString(r.s3Config.SessionToken))
 	}
 
-	if r.s3Config.Endpoint != "" {
+	if endpoint != "" {
 		configContent += fmt.Sprintf(`endpoint = "%s"
-`, escapeTomlString(r.s3Config.Endpoint))
+`, escapeTomlString(endpoint))
 	}
 
 	if r.s3Config.ForcePathStyle {
@@ -950,6 +1002,21 @@ region = "%s"
 	return nil
 }
 
+func rusticS3Endpoint(raw string, disableSSL bool) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	endpoint, secure, err := normalizeS3PurgeEndpoint(raw, disableSSL)
+	if err != nil {
+		return "", err
+	}
+	scheme := "http"
+	if secure {
+		scheme = "https"
+	}
+	return scheme + "://" + endpoint, nil
+}
+
 // escapeTomlString escapes special characters in TOML strings
 func escapeTomlString(s string) string {
 	// Replace backslashes and quotes to prevent TOML injection
@@ -963,6 +1030,99 @@ func escapeTomlString(s string) string {
 
 // buildCommand builds a rustic command for S3 repository
 func (r *S3Repository) buildCommand(ctx context.Context, args ...string) (*exec.Cmd, error) {
+	if err := r.ensureRepositoryRoot(ctx); err != nil {
+		return nil, err
+	}
+	r.mu.RLock()
+	profile := r.selectedProfile
+	r.mu.RUnlock()
+	return r.buildCommandForProfile(ctx, profile, args...)
+}
+
+// ensureRepositoryRoot selects one repository without copying or moving data.
+// A custom configured root wins only when it is the sole existing repository;
+// the historical hard-coded root is used only when the configured root is
+// cleanly absent. Split repositories and ambiguous access failures fail closed.
+func (r *S3Repository) ensureRepositoryRoot(ctx context.Context) error {
+	r.resolutionMu.Lock()
+	defer r.resolutionMu.Unlock()
+
+	r.mu.RLock()
+	resolved := r.rootResolved
+	configuredRoot := r.configuredRoot
+	legacyRoot := r.legacyRoot
+	configuredProfile := r.configuredProfile
+	legacyProfile := r.legacyProfile
+	r.mu.RUnlock()
+	if resolved {
+		return nil
+	}
+
+	configuredExists, err := r.probeRepositoryProfile(ctx, configuredProfile)
+	if err != nil {
+		return errors.Wrap(err, "configured S3 repository could not be inspected")
+	}
+	legacyExists, err := r.probeRepositoryProfile(ctx, legacyProfile)
+	if err != nil {
+		return errors.Wrap(err, "legacy S3 repository could not be inspected")
+	}
+
+	selectedRoot, selectionErr := selectS3RepositoryRoot(configuredRoot, legacyRoot, configuredExists, legacyExists)
+	if selectionErr != nil {
+		return selectionErr
+	}
+	selectedProfile := configuredProfile
+	if selectedRoot == legacyRoot {
+		selectedProfile = legacyProfile
+	}
+
+	r.mu.Lock()
+	r.selectedRoot = selectedRoot
+	r.selectedProfile = selectedProfile
+	r.rootResolved = true
+	r.mu.Unlock()
+
+	if selectedRoot == legacyRoot && configuredRoot != legacyRoot {
+		r.logger.WithFields(log.Fields{
+			"configured_root": configuredRoot,
+			"legacy_root":     legacyRoot,
+		}).Warn("using legacy S3 repository root; no objects were migrated")
+	}
+	return nil
+}
+
+func selectS3RepositoryRoot(configuredRoot, legacyRoot string, configuredExists, legacyExists bool) (string, error) {
+	if configuredRoot == legacyRoot {
+		return configuredRoot, nil
+	}
+	if configuredExists && legacyExists {
+		return "", errors.New("both configured and legacy S3 repositories exist; refusing to choose between split backup histories")
+	}
+	if legacyExists {
+		return legacyRoot, nil
+	}
+	return configuredRoot, nil
+}
+
+// probeRepositoryProfile returns false only for rustic's explicit
+// repository-config absence. Authentication, endpoint, transport, password,
+// and repository-corruption failures remain errors and cannot trigger fallback.
+func (r *S3Repository) probeRepositoryProfile(ctx context.Context, profile string) (bool, error) {
+	cmd, err := r.buildCommandForProfile(ctx, profile, "snapshots", "--json")
+	if err != nil {
+		return false, err
+	}
+	output, runErr := cmd.CombinedOutput()
+	if runErr == nil {
+		return true, nil
+	}
+	if rusticS3RepositoryIsAbsent(string(output)) {
+		return false, nil
+	}
+	return false, errors.Wrap(runErr, "rustic repository probe failed")
+}
+
+func (r *S3Repository) buildCommandForProfile(ctx context.Context, profile string, args ...string) (*exec.Cmd, error) {
 	binaryPath, err := getRusticBinary()
 	if err != nil {
 		return nil, err
@@ -971,15 +1131,14 @@ func (r *S3Repository) buildCommand(ctx context.Context, args ...string) (*exec.
 	// Get the temp directory containing the config file
 	r.mu.RLock()
 	tempDir := r.tempDir
-	configFile := r.configFile
 	r.mu.RUnlock()
 
-	if tempDir == "" || configFile == "" {
+	if tempDir == "" || profile == "" {
 		return nil, errors.New("config file not initialized")
 	}
 
-	// Create command with profile (looks for elytra.toml in current directory)
-	profileArgs := append([]string{"--use-profile", "elytra"}, args...)
+	// Create command with the immutable profile in the repository temp dir.
+	profileArgs := append([]string{"--use-profile", profile}, args...)
 	cmd := exec.CommandContext(ctx, binaryPath, profileArgs...)
 
 	// Set environment
@@ -990,6 +1149,15 @@ func (r *S3Repository) buildCommand(ctx context.Context, args ...string) (*exec.
 	// Set cache directory
 	if cacheDir := getCacheDir(); cacheDir != "" {
 		cmd.Env = append(cmd.Env, fmt.Sprintf("RUSTIC_CACHE_DIR=%s", cacheDir))
+	}
+	if r.s3Config.CACertPath != "" {
+		// Rustic/OpenDAL ultimately uses the process TLS trust store. Propagate the
+		// Panel-provided CA path to both common consumers so custom S3 endpoints
+		// behave the same during ordinary backup work and native deletion cleanup.
+		cmd.Env = append(cmd.Env,
+			fmt.Sprintf("SSL_CERT_FILE=%s", r.s3Config.CACertPath),
+			fmt.Sprintf("AWS_CA_BUNDLE=%s", r.s3Config.CACertPath),
+		)
 	}
 
 	// IMPORTANT: Set working directory to temp directory containing config file
@@ -1012,13 +1180,13 @@ func isDecryptionError(output string) bool {
 // actionable context. It states explicitly that the S3 repository has not
 // been modified, so an operator triaging the failure knows nothing was
 // destroyed in response to the error.
-func wrapDecryptionError(err error, op, serverUUID string) error {
+func wrapDecryptionError(err error, op, repositoryRoot string) error {
 	return errors.Wrapf(err,
-		"rustic %s failed for rustic-repos/%s: if this is a 'MAC check failed' or "+
+		"rustic %s failed for %s: if this is a 'MAC check failed' or "+
 			"'Data decryption failed' error, the repository password is likely incorrect "+
 			"or the rustic binary version has changed since the repo was created. "+
 			"The repository has NOT been modified. Verify the panel's stored repository "+
 			"password and rustic binary version, then retry. To intentionally start fresh, "+
-			"manually delete the rustic-repos/%s prefix from the bucket and retry",
-		op, serverUUID, serverUUID)
+			"manually delete the %s prefix from the bucket and retry",
+		op, repositoryRoot, repositoryRoot)
 }

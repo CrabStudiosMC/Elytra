@@ -57,6 +57,13 @@ func (c *integrityCheckCron) Run(ctx context.Context) error {
 // needs attention.
 func (c *integrityCheckCron) checkServer(ctx context.Context, l *log.Entry, client remote.Client, s *server.Server) {
 	sl := l.WithField("server", s.ID())
+	lease, err := c.manager.AcquireBackupLeaseContext(ctx, s.ID())
+	if err != nil {
+		sl.WithError(err).Debug("skipping integrity check because repository access is unavailable")
+		return
+	}
+	defer lease.Release()
+
 	repos := openRusticRepositories(ctx, client, s.ID(), sl)
 	if len(repos) == 0 {
 		return
@@ -121,11 +128,15 @@ func openRusticRepositories(ctx context.Context, client remote.Client, serverUUI
 		}
 	}
 
-	if s3Config, err := client.GetServerRusticConfig(ctx, serverUUID, "s3"); err == nil && s3Config.S3Credentials.Bucket != "" {
+	// An empty repository path is the supported legacy S3 layout
+	// (rustic-repos/<server UUID>), not evidence that S3 is unconfigured. The
+	// bucket is the authoritative configuredness signal for this adapter.
+	if s3Config, err := client.GetServerRusticConfig(ctx, serverUUID, "s3"); err == nil && s3Config.S3Credentials != nil && s3Config.S3Credentials.Bucket != "" {
 		cfg := backup.Config{
 			ServerUUID: serverUUID,
 			Password:   s3Config.RepositoryPassword,
 			BackupType: "s3",
+			LocalPath:  s3Config.RepositoryPath,
 			S3Config: &backup.S3Config{
 				Bucket:          s3Config.S3Credentials.Bucket,
 				Region:          s3Config.S3Credentials.Region,
@@ -134,6 +145,8 @@ func openRusticRepositories(ctx context.Context, client remote.Client, serverUUI
 				SecretAccessKey: s3Config.S3Credentials.SecretAccessKey,
 				SessionToken:    s3Config.S3Credentials.SessionToken,
 				ForcePathStyle:  s3Config.S3Credentials.ForcePathStyle,
+				DisableSSL:      s3Config.S3Credentials.DisableSSL,
+				CACertPath:      s3Config.S3Credentials.CACertPath,
 			},
 		}
 		if repo, err := backup.NewS3Repository(cfg); err == nil {

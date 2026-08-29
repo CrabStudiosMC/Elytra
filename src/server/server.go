@@ -35,6 +35,15 @@ type Server struct {
 	emitterLock sync.Mutex
 	powerLock   *system.Locker
 
+	// powerActionGate protects the lifetime of power operations from destructive
+	// server lifecycle changes. Normal power actions hold the read side for their
+	// entire execution; deletion holds and retires the write side before removing
+	// the environment. This is separate from powerLock because terminate actions
+	// intentionally bypass that serialization lock, but must still drain before a
+	// server can be destroyed.
+	powerActionGate    contextRWGate
+	powerActionRetired bool
+
 	// Maintains the configuration for the server. This is the data that gets returned by the Panel
 	// such as build settings and container images.
 	cfg    Configuration
@@ -46,7 +55,11 @@ type Server struct {
 	resources   ResourceUsage
 	Environment environment.ProcessEnvironment `json:"-"`
 
-	fs *filesystem.Filesystem
+	fs                    *filesystem.Filesystem
+	filesystemGate        contextRWGate
+	filesystemGeneration  uint64
+	filesystemRetired     bool
+	filesystemQuarantined bool
 
 	// Events emitted by the server instance.
 	emitter *events.Bus
@@ -197,8 +210,17 @@ func (s *Server) Sync() error {
 	}
 
 	// Update the disk space limits for the server whenever the configuration for
-	// it changes.
-	s.fs.SetDiskLimit(s.DiskSpace())
+	// it changes. Pin the filesystem generation so a concurrent restore cannot
+	// swap after configuration changed but before the new quota reaches the
+	// replacement Filesystem.
+	filesystemLease, err := s.AcquireFilesystemLeaseContext(s.Context())
+	if err != nil {
+		return errors.Wrap(err, "server: failed to acquire filesystem while syncing configuration")
+	}
+	if fsys := filesystemLease.Filesystem(); fsys != nil {
+		fsys.SetDiskLimit(s.DiskSpace())
+	}
+	filesystemLease.Release()
 
 	s.SyncWithEnvironment()
 
@@ -232,14 +254,22 @@ func (s *Server) SyncWithConfiguration(cfg remote.ServerConfigurationResponse) e
 	s.cfg.mu.Lock()
 	defer s.cfg.mu.Unlock()
 
-	// Lock the new configuration. Since we have the deferred Unlock above we need
-	// to make sure that the NEW configuration object is already locked since that
-	// defer is running on the memory address for "s.cfg.mu" which we're explicitly
-	// changing on the next line.
-	c.mu.Lock()
-
-	//goland:noinspection GoVetCopyLock
-	s.cfg = c
+	// Copy configuration data field-by-field while retaining the one mutex whose
+	// address all concurrent readers already use. Replacing the whole struct
+	// copied an active sync.RWMutex, which is undefined once the lock has been used.
+	s.cfg.Uuid = c.Uuid
+	s.cfg.Meta = c.Meta
+	s.cfg.Suspended = c.Suspended
+	s.cfg.Invocation = c.Invocation
+	s.cfg.SkipEggScripts = c.SkipEggScripts
+	s.cfg.EnvVars = c.EnvVars
+	s.cfg.Labels = c.Labels
+	s.cfg.Allocations = c.Allocations
+	s.cfg.Build = c.Build
+	s.cfg.CrashDetectionEnabled = c.CrashDetectionEnabled
+	s.cfg.Mounts = c.Mounts
+	s.cfg.Egg = c.Egg
+	s.cfg.Container = c.Container
 
 	s.Lock()
 	s.procConfig = cfg.ProcessConfiguration
@@ -261,19 +291,36 @@ func (s *Server) CreateEnvironment() error {
 		return err
 	}
 
-	cfg := config.Get()
-	if cfg.System.MachineID.Enable {
-		// Hytale wants a machine-id in order to encrypt tokens for the server. So
-		// write a machine-id file for the server that contains the server's UUID
-		// without any dashes.
-		p := filepath.Join(cfg.System.MachineID.Directory, s.ID())
-		machineID := append(bytes.ReplaceAll([]byte(s.ID()), []byte{'-'}, []byte{}), '\n')
-		if err := os.WriteFile(p, machineID, 0o644); err != nil {
-			return fmt.Errorf("failed to write machine-id (at '%s') for server '%s': %w", p, s.ID(), err)
-		}
+	if err := s.ensureMachineIDExists(); err != nil {
+		return err
 	}
 
 	return s.Environment.Create()
+}
+
+// ensureMachineIDExists recreates the per-server machine-id bind source. The
+// configured directory commonly lives under /run, so an existing server must
+// not assume the file written during its original creation survived a host or
+// daemon restart.
+func (s *Server) ensureMachineIDExists() error {
+	cfg := config.Get()
+	if !cfg.System.MachineID.Enable {
+		return nil
+	}
+
+	if err := os.MkdirAll(cfg.System.MachineID.Directory, 0o755); err != nil {
+		return fmt.Errorf("failed to create machine-id directory for server '%s': %w", s.ID(), err)
+	}
+
+	// Hytale wants a machine-id in order to encrypt tokens for the server. Write
+	// a stable value based on the UUID without dashes for every supported image.
+	p := filepath.Join(cfg.System.MachineID.Directory, s.ID())
+	machineID := append(bytes.ReplaceAll([]byte(s.ID()), []byte{'-'}, []byte{}), '\n')
+	if err := os.WriteFile(p, machineID, 0o644); err != nil {
+		return fmt.Errorf("failed to write machine-id (at '%s') for server '%s': %w", p, s.ID(), err)
+	}
+
+	return nil
 }
 
 // Checks if the server is marked as being suspended or not on the system.
@@ -290,6 +337,8 @@ func (s *Server) ProcessConfiguration() *remote.ProcessConfiguration {
 
 // Filesystem returns an instance of the filesystem for this server.
 func (s *Server) Filesystem() *filesystem.Filesystem {
+	s.RLock()
+	defer s.RUnlock()
 	return s.fs
 }
 

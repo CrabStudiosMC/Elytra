@@ -330,8 +330,15 @@ func postServerPullRemoteFile(c *gin.Context) {
 		return
 	}
 
-	if err := s.Filesystem().HasSpaceErr(true); err != nil {
+	preflightFilesystemLease, err := s.AcquireFilesystemLeaseContext(c.Request.Context())
+	if err != nil {
 		middleware.CaptureAndAbort(c, err)
+		return
+	}
+	spaceErr := preflightFilesystemLease.Filesystem().HasSpaceErr(true)
+	preflightFilesystemLease.Release()
+	if spaceErr != nil {
+		middleware.CaptureAndAbort(c, spaceErr)
 		return
 	}
 	// Do not allow more than three simultaneous remote file downloads at one time.
@@ -374,7 +381,13 @@ func postServerPullRemoteFile(c *gin.Context) {
 		return
 	}
 
-	st, err := s.Filesystem().Stat(dl.Path())
+	resultFilesystemLease, err := s.AcquireFilesystemLeaseContext(c.Request.Context())
+	if err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+	st, err := resultFilesystemLease.Filesystem().Stat(dl.Path())
+	resultFilesystemLease.Release()
 	if err != nil {
 		middleware.CaptureAndAbort(c, err)
 		return
@@ -597,7 +610,6 @@ func postServerUploadFiles(c *gin.Context) {
 		})
 		return
 	}
-
 	form, err := c.MultipartForm()
 	if err != nil {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
@@ -638,6 +650,17 @@ func postServerUploadFiles(c *gin.Context) {
 		})
 		return
 	}
+
+	// Multipart parsing only spools the request to the HTTP server's temporary
+	// directory. Do not block restore/deletion on a slow or abandoned body; join
+	// the server filesystem gate only after parsing and validation have finished,
+	// immediately before the first operation against the live root.
+	filesystemLease, err := s.AcquireFilesystemLeaseContext(c.Request.Context())
+	if err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+	defer filesystemLease.Release()
 
 	for _, header := range headers {
 		// We run this in a different method so I can use defer without any of

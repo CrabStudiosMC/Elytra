@@ -34,8 +34,13 @@ func (s *Server) Proc() ResourceUsage {
 	defer s.resources.mu.Unlock()
 	// Store the updated disk usage when requesting process usage.
 	atomic.StoreInt64(&s.resources.Disk, s.Filesystem().CachedUsage())
-	//goland:noinspection GoVetCopyLock
-	return s.resources
+	// Construct a lock-free snapshot rather than copying the live mutex. Copies
+	// of a used sync.RWMutex have independent state and can race with updates.
+	return ResourceUsage{
+		Stats: s.resources.Stats,
+		State: s.resources.State,
+		Disk:  atomic.LoadInt64(&s.resources.Disk),
+	}
 }
 
 // UpdateStats updates the current stats for the server's resource usage.

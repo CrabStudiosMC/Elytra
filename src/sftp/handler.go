@@ -1,6 +1,7 @@
 package sftp
 
 import (
+	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/pyrohost/elytra/src/config"
+	"github.com/pyrohost/elytra/src/internal/models"
+	"github.com/pyrohost/elytra/src/internal/ufs"
 	"github.com/pyrohost/elytra/src/server"
 	"github.com/pyrohost/elytra/src/server/filesystem"
 )
@@ -26,13 +29,37 @@ const (
 )
 
 type Handler struct {
-	mu          sync.Mutex
-	server      *server.Server
-	fs          *filesystem.Filesystem
-	events      *eventHandler
-	permissions []string
-	logger      *log.Entry
-	ro          bool
+	mu                sync.Mutex
+	server            *server.Server
+	acquireFilesystem func(context.Context) (filesystemAccess, error)
+	events            *eventHandler
+	logEvent          func(models.Event, FileAction)
+	permissions       []string
+	logger            *log.Entry
+	ro                bool
+}
+
+type filesystemAccess interface {
+	Filesystem() *filesystem.Filesystem
+	Release()
+}
+
+// leasedFileHandle pins the filesystem generation for the complete lifetime
+// of an SFTP handle. pkg/sftp calls Close on returned ReaderAt/WriterAt values,
+// which drains the handle before restore can exchange the server root.
+type leasedFileHandle struct {
+	ufs.File
+	access   filesystemAccess
+	once     sync.Once
+	closeErr error
+}
+
+func (h *leasedFileHandle) Close() error {
+	h.once.Do(func() {
+		h.closeErr = h.File.Close()
+		h.access.Release()
+	})
+	return h.closeErr
 }
 
 // NewHandler returns a new connection handler for the SFTP server. This allows a given user
@@ -52,11 +79,18 @@ func NewHandler(sc *ssh.ServerConn, srv *server.Server) (*Handler, error) {
 	return &Handler{
 		permissions: strings.Split(sc.Permissions.Extensions["permissions"], ","),
 		server:      srv,
-		fs:          srv.Filesystem(),
-		events:      &events,
-		ro:          config.Get().System.Sftp.ReadOnly,
-		logger:      log.WithFields(log.Fields{"subsystem": "sftp", "user": uuid, "ip": sc.RemoteAddr()}),
+		acquireFilesystem: func(ctx context.Context) (filesystemAccess, error) {
+			return srv.AcquireFilesystemLeaseContext(ctx)
+		},
+		events:   &events,
+		logEvent: events.MustLog,
+		ro:       config.Get().System.Sftp.ReadOnly,
+		logger:   log.WithFields(log.Fields{"subsystem": "sftp", "user": uuid, "ip": sc.RemoteAddr()}),
 	}, nil
+}
+
+func (h *Handler) filesystem(ctx context.Context) (filesystemAccess, error) {
+	return h.acquireFilesystem(ctx)
 }
 
 // Handlers returns the sftp.Handlers for this struct.
@@ -77,17 +111,32 @@ func (h *Handler) Fileread(request *sftp.Request) (io.ReaderAt, error) {
 	if !h.can(PermissionFileReadContent) {
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
+	access, acquireErr := h.filesystem(request.Context())
+	if acquireErr != nil {
+		return nil, sftp.ErrSSHFxFailure
+	}
+	if access == nil || access.Filesystem() == nil {
+		if access != nil {
+			access.Release()
+		}
+		return nil, sftp.ErrSSHFxFailure
+	}
+	if request.Context().Err() != nil {
+		access.Release()
+		return nil, sftp.ErrSSHFxFailure
+	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	f, _, err := h.fs.File(request.Filepath)
+	f, _, err := access.Filesystem().File(request.Filepath)
 	if err != nil {
+		access.Release()
 		if !errors.Is(err, os.ErrNotExist) {
 			h.logger.WithField("error", err).Error("error processing readfile request")
 			return nil, sftp.ErrSSHFxFailure
 		}
 		return nil, sftp.ErrSSHFxNoSuchFile
 	}
-	return f, nil
+	return &leasedFileHandle{File: f, access: access}, nil
 }
 
 // Filewrite handles the write actions for a file on the system.
@@ -96,9 +145,25 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 		return nil, sftp.ErrSSHFxOpUnsupported
 	}
 	l := h.logger.WithField("source", request.Filepath)
+	access, acquireErr := h.filesystem(request.Context())
+	if acquireErr != nil {
+		return nil, sftp.ErrSSHFxFailure
+	}
+	if access == nil || access.Filesystem() == nil {
+		if access != nil {
+			access.Release()
+		}
+		return nil, sftp.ErrSSHFxFailure
+	}
+	if request.Context().Err() != nil {
+		access.Release()
+		return nil, sftp.ErrSSHFxFailure
+	}
+	fsys := access.Filesystem()
 	// If the user doesn't have enough space left on the server it should respond with an
 	// error since we won't be letting them write this file to the disk.
-	if !h.fs.HasSpaceAvailable(true) {
+	if !fsys.HasSpaceAvailable(true) {
+		access.Release()
 		return nil, ErrSSHQuotaExceeded
 	}
 
@@ -107,9 +172,10 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 	// The specific permission required to perform this action. If the file exists on the
 	// system already it only needs to be an update, otherwise we'll check for a create.
 	permission := PermissionFileUpdate
-	_, sterr := h.fs.Stat(request.Filepath)
+	_, sterr := fsys.Stat(request.Filepath)
 	if sterr != nil {
 		if !errors.Is(sterr, os.ErrNotExist) {
+			access.Release()
 			l.WithField("error", sterr).Error("error while getting file reader")
 			return nil, sftp.ErrSSHFxFailure
 		}
@@ -119,22 +185,24 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 	// you'll potentially create a file on the system and then fail out because of user
 	// permission checking after the fact.
 	if !h.can(permission) {
+		access.Release()
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
-	f, err := h.fs.Touch(request.Filepath, os.O_RDWR|os.O_TRUNC)
+	f, err := fsys.Touch(request.Filepath, os.O_RDWR|os.O_TRUNC)
 	if err != nil {
+		access.Release()
 		l.WithField("flags", request.Flags).WithField("error", err).Error("failed to open existing file on system")
 		return nil, sftp.ErrSSHFxFailure
 	}
 	// Chown may or may not have been called in the touch function, so always do
 	// it at this point to avoid the file being improperly owned.
-	_ = h.fs.Chown(request.Filepath)
+	_ = fsys.Chown(request.Filepath)
 	event := server.ActivitySftpWrite
 	if permission == PermissionFileCreate {
 		event = server.ActivitySftpCreate
 	}
-	h.events.MustLog(event, FileAction{Entity: request.Filepath})
-	return f, nil
+	h.logEvent(event, FileAction{Entity: request.Filepath})
+	return &leasedFileHandle{File: f, access: access}, nil
 }
 
 // Filecmd hander for basic SFTP system calls related to files, but not anything to do with reading
@@ -147,6 +215,21 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 	if request.Target != "" {
 		l = l.WithField("target", request.Target)
 	}
+	access, acquireErr := h.filesystem(request.Context())
+	if acquireErr != nil {
+		return sftp.ErrSSHFxFailure
+	}
+	if access == nil || access.Filesystem() == nil {
+		if access != nil {
+			access.Release()
+		}
+		return sftp.ErrSSHFxFailure
+	}
+	defer access.Release()
+	if request.Context().Err() != nil {
+		return sftp.ErrSSHFxFailure
+	}
+	fsys := access.Filesystem()
 
 	switch request.Method {
 	// Allows a user to make changes to the permissions of a given file or directory
@@ -164,7 +247,7 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 		if request.Attributes().FileMode().IsDir() {
 			mode = 0o755
 		}
-		if err := h.fs.Chmod(request.Filepath, mode); err != nil {
+		if err := fsys.Chmod(request.Filepath, mode); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return sftp.ErrSSHFxNoSuchFile
 			}
@@ -177,14 +260,14 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 		if !h.can(PermissionFileUpdate) {
 			return sftp.ErrSSHFxPermissionDenied
 		}
-		if err := h.fs.Rename(request.Filepath, request.Target); err != nil {
+		if err := fsys.Rename(request.Filepath, request.Target); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return sftp.ErrSSHFxNoSuchFile
 			}
 			l.WithField("error", err).Error("failed to rename file")
 			return sftp.ErrSSHFxFailure
 		}
-		h.events.MustLog(server.ActivitySftpRename, FileAction{Entity: request.Filepath, Target: request.Target})
+		h.logEvent(server.ActivitySftpRename, FileAction{Entity: request.Filepath, Target: request.Target})
 		break
 	// Handle deletion of a directory. This will properly delete all of the files and
 	// folders within that directory if it is not already empty (unlike a lot of SFTP
@@ -194,11 +277,11 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 			return sftp.ErrSSHFxPermissionDenied
 		}
 		p := filepath.Clean(request.Filepath)
-		if err := h.fs.Delete(p); err != nil {
+		if err := fsys.Delete(p); err != nil {
 			l.WithField("error", err).Error("failed to remove directory")
 			return sftp.ErrSSHFxFailure
 		}
-		h.events.MustLog(server.ActivitySftpDelete, FileAction{Entity: request.Filepath})
+		h.logEvent(server.ActivitySftpDelete, FileAction{Entity: request.Filepath})
 		return sftp.ErrSSHFxOk
 	// Handle requests to create a new Directory.
 	case "Mkdir":
@@ -207,11 +290,11 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 		}
 		name := strings.Split(filepath.Clean(request.Filepath), "/")
 		p := strings.Join(name[0:len(name)-1], "/")
-		if err := h.fs.CreateDirectory(name[len(name)-1], p); err != nil {
+		if err := fsys.CreateDirectory(name[len(name)-1], p); err != nil {
 			l.WithField("error", err).Error("failed to create directory")
 			return sftp.ErrSSHFxFailure
 		}
-		h.events.MustLog(server.ActivitySftpCreateDirectory, FileAction{Entity: request.Filepath})
+		h.logEvent(server.ActivitySftpCreateDirectory, FileAction{Entity: request.Filepath})
 		break
 	// Support creating symlinks between files. The source and target must resolve within
 	// the server home directory.
@@ -219,7 +302,7 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 		if !h.can(PermissionFileCreate) {
 			return sftp.ErrSSHFxPermissionDenied
 		}
-		if err := h.fs.Symlink(request.Filepath, request.Target); err != nil {
+		if err := fsys.Symlink(request.Filepath, request.Target); err != nil {
 			l.WithField("target", request.Target).WithField("error", err).Error("failed to create symlink")
 			return sftp.ErrSSHFxFailure
 		}
@@ -229,14 +312,14 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 		if !h.can(PermissionFileDelete) {
 			return sftp.ErrSSHFxPermissionDenied
 		}
-		if err := h.fs.Delete(request.Filepath); err != nil {
+		if err := fsys.Delete(request.Filepath); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return sftp.ErrSSHFxNoSuchFile
 			}
 			l.WithField("error", err).Error("failed to remove a file")
 			return sftp.ErrSSHFxFailure
 		}
-		h.events.MustLog(server.ActivitySftpDelete, FileAction{Entity: request.Filepath})
+		h.logEvent(server.ActivitySftpDelete, FileAction{Entity: request.Filepath})
 		return sftp.ErrSSHFxOk
 	default:
 		return sftp.ErrSSHFxOpUnsupported
@@ -249,7 +332,7 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 	// Not failing here is intentional. We still made the file, it is just owned incorrectly
 	// and will likely cause some issues. There is no logical check for if the file was removed
 	// because both of those cases (Rmdir, Remove) have an explicit return rather than break.
-	if err := h.fs.Chown(target); err != nil {
+	if err := fsys.Chown(target); err != nil {
 		l.WithField("error", err).Warn("error chowning file")
 	}
 
@@ -262,17 +345,32 @@ func (h *Handler) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
 	if !h.can(PermissionFileRead) {
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
+	access, acquireErr := h.filesystem(request.Context())
+	if acquireErr != nil {
+		return nil, sftp.ErrSSHFxFailure
+	}
+	if access == nil || access.Filesystem() == nil {
+		if access != nil {
+			access.Release()
+		}
+		return nil, sftp.ErrSSHFxFailure
+	}
+	defer access.Release()
+	if request.Context().Err() != nil {
+		return nil, sftp.ErrSSHFxFailure
+	}
+	fsys := access.Filesystem()
 
 	switch request.Method {
 	case "List":
-		entries, err := h.fs.ReadDirStat(request.Filepath)
+		entries, err := fsys.ReadDirStat(request.Filepath)
 		if err != nil {
 			h.logger.WithField("source", request.Filepath).WithField("error", err).Error("error while listing directory")
 			return nil, sftp.ErrSSHFxFailure
 		}
 		return ListerAt(entries), nil
 	case "Stat":
-		st, err := h.fs.Stat(request.Filepath)
+		st, err := fsys.Stat(request.Filepath)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, sftp.ErrSSHFxNoSuchFile

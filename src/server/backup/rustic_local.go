@@ -3,7 +3,9 @@ package backup
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +13,8 @@ import (
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
+
+	serverfs "github.com/pyrohost/elytra/src/server/filesystem"
 )
 
 // LocalRepository implements Repository for local filesystem storage
@@ -75,8 +79,12 @@ func (r *LocalRepository) Initialize(ctx context.Context) error {
 // Exists checks if the repository exists and is accessible
 func (r *LocalRepository) Exists(ctx context.Context) (bool, error) {
 	// Quick filesystem check first
-	if _, err := os.Stat(filepath.Join(r.repoPath, "config")); os.IsNotExist(err) {
-		return false, nil
+	configPath := filepath.Join(r.repoPath, "config")
+	if _, err := os.Stat(configPath); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, errors.Wrap(err, "failed to inspect repository config")
 	}
 
 	// Verify with rustic
@@ -85,8 +93,15 @@ func (r *LocalRepository) Exists(ctx context.Context) (bool, error) {
 		return false, err
 	}
 
-	_, err = cmd.Output()
-	return err == nil, nil
+	if _, err = cmd.Output(); err != nil {
+		// A repository that exists but cannot be opened is not equivalent to a
+		// missing repository. In particular, callers use a false result as
+		// evidence that a create/delete operation did not commit. Fail closed on
+		// authentication, corruption, permission, timeout, and process failures.
+		return false, errors.Wrap(err, "failed to access repository")
+	}
+
+	return true, nil
 }
 
 // Info returns repository information
@@ -168,61 +183,12 @@ func (r *LocalRepository) CreateSnapshot(ctx context.Context, path string, tags 
 
 // GetSnapshot retrieves a snapshot by ID
 func (r *LocalRepository) GetSnapshot(ctx context.Context, id string) (*Snapshot, error) {
-	if !isValidSnapshotID(id) {
-		return nil, errors.New("invalid snapshot ID format")
-	}
-
-	cmd, err := r.buildCommand(ctx, "snapshots", "--json", id)
-	if err != nil {
-		return nil, err
-	}
-
-	output, err := cmd.Output()
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to get snapshot")
-	}
-
-	var snapshots []SnapshotInfo
-	if err := json.Unmarshal(output, &snapshots); err != nil {
-		return nil, errors.Wrap(err, "failed to parse snapshot info")
-	}
-
-	if len(snapshots) == 0 {
-		return nil, errors.New("snapshot not found")
-	}
-
-	info := snapshots[0]
-	size := int64(1024) // Default minimum size
-	if info.Summary != nil && info.Summary.DataAdded > 0 {
-		size = info.Summary.DataAdded
-	}
-
-	// Parse backup UUID from tags (for admin purposes)
-	tags := parseTags(info.Tags)
-	backupUUID := tags["backup_uuid"]
-
-	return &Snapshot{
-		ID:         info.ID,
-		BackupUUID: backupUUID,
-		Size:       size,
-		CreatedAt:  info.Time,
-		Tags:       tags,
-		Paths:      info.Paths,
-	}, nil
+	return resolveRepositorySnapshot(ctx, r, id)
 }
 
 // ListSnapshots lists all snapshots matching the filter
 func (r *LocalRepository) ListSnapshots(ctx context.Context, filter map[string]string) ([]*Snapshot, error) {
-	args := []string{"snapshots", "--json"}
-
-	// Add tag filters
-	for k, v := range filter {
-		if v == "" {
-			args = append(args, "--filter-tags", k)
-		} else {
-			args = append(args, "--filter-tags", fmt.Sprintf("%s:%s", k, v))
-		}
-	}
+	args := appendSnapshotTagFilter([]string{"snapshots", "--json"}, filter)
 
 	cmd, err := r.buildCommand(ctx, args...)
 	if err != nil {
@@ -292,18 +258,15 @@ func (r *LocalRepository) snapshotExists(ctx context.Context, id string) (bool, 
 // DeleteSnapshot deletes a snapshot by ID. Idempotent: if the snapshot is
 // already absent, returns nil without invoking forget.
 func (r *LocalRepository) DeleteSnapshot(ctx context.Context, id string) error {
-	if !isValidSnapshotID(id) {
-		return errors.New("invalid snapshot ID format")
-	}
-
-	exists, err := r.snapshotExists(ctx, id)
-	if err != nil {
-		return errors.Wrap(err, "failed to verify snapshot before delete")
-	}
-	if !exists {
+	snapshot, err := resolveRepositorySnapshot(ctx, r, id)
+	if stderrors.Is(err, ErrSnapshotNotFound) {
 		r.logger.WithField("snapshot_id", id).Info("snapshot does not exist, nothing to delete")
 		return nil
 	}
+	if err != nil {
+		return errors.Wrap(err, "failed to verify snapshot before delete")
+	}
+	canonicalID := snapshot.ID
 
 	// Create a timeout context for the deletion operation
 	deleteCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
@@ -311,7 +274,7 @@ func (r *LocalRepository) DeleteSnapshot(ctx context.Context, id string) error {
 
 	// Forget the snapshot only — NO --prune. Repack/space reclamation is decoupled
 	// into the scheduled `rustic prune` maintenance job so deletes stay fast.
-	cmd, err := r.buildCommand(deleteCtx, "forget", id)
+	cmd, err := r.buildCommand(deleteCtx, "forget", canonicalID)
 	if err != nil {
 		return errors.Wrap(err, "failed to build delete command")
 	}
@@ -322,18 +285,18 @@ func (r *LocalRepository) DeleteSnapshot(ctx context.Context, id string) error {
 			return errors.New("snapshot deletion timed out after 60 seconds")
 		}
 		// Never expose raw rustic errors - they may contain credentials
-		r.logger.WithField("snapshot_id", id).WithError(err).Error("snapshot deletion failed")
+		r.logger.WithField("snapshot_id", canonicalID).WithError(err).Error("snapshot deletion failed")
 		return errors.New("failed to delete snapshot")
 	}
 
-	r.logger.WithField("snapshot_id", id).Info("snapshot deleted")
+	r.logger.WithField("snapshot_id", canonicalID).Info("snapshot deleted")
 	return nil
 }
 
-// DeleteSnapshots forgets many snapshots with a SINGLE `forget … --prune`
-// invocation. Requested IDs that no longer exist are skipped (resolved via one
-// `snapshots --json` query) so a missing snapshot does not fail the batch.
-// Reuses the same 60s timeout treatment as DeleteSnapshot.
+// DeleteSnapshots forgets many snapshots with a SINGLE `forget` invocation.
+// Every identifier must resolve before deletion begins; a missing or ambiguous
+// historical reference fails the entire batch rather than reporting a partial
+// delete as successful. Reuses DeleteSnapshot's 60s timeout treatment.
 func (r *LocalRepository) DeleteSnapshots(ctx context.Context, ids []string) error {
 	// Resolve which requested IDs still exist via a single snapshots query.
 	existing, err := r.filterExistingSnapshots(ctx, ids)
@@ -373,34 +336,11 @@ func (r *LocalRepository) DeleteSnapshots(ctx context.Context, ids []string) err
 	return nil
 }
 
-// filterExistingSnapshots returns the subset of ids that are still present in
-// the repository, using a SINGLE `snapshots --json` listing. Invalid IDs are
-// dropped. Any rustic/transport failure is surfaced as an error.
+// filterExistingSnapshots resolves every identifier using a SINGLE
+// `snapshots --json` listing. The historical name is retained for nearby
+// callers, but resolution is strict and all-or-nothing.
 func (r *LocalRepository) filterExistingSnapshots(ctx context.Context, ids []string) ([]string, error) {
-	snapshots, err := r.ListSnapshots(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	present := make(map[string]struct{}, len(snapshots))
-	for _, s := range snapshots {
-		present[s.ID] = struct{}{}
-	}
-
-	var existing []string
-	for _, id := range ids {
-		if !isValidSnapshotID(id) {
-			r.logger.WithField("snapshot_id", id).Warn("skipping invalid snapshot ID in bulk delete")
-			continue
-		}
-		if _, ok := present[id]; ok {
-			existing = append(existing, id)
-		} else {
-			r.logger.WithField("snapshot_id", id).Info("snapshot does not exist, skipping in bulk delete")
-		}
-	}
-
-	return existing, nil
+	return resolveRepositorySnapshotIDs(ctx, r, ids)
 }
 
 // Prune reclaims disk space from snapshots that have been forgotten.
@@ -518,12 +458,13 @@ func (r *LocalRepository) GetSnapshotSizes(ctx context.Context) (map[string]int6
 
 // RestoreSnapshot restores a snapshot to the target path
 func (r *LocalRepository) RestoreSnapshot(ctx context.Context, snapshotID string, targetPath string, sourcePath string) error {
-	if !isValidSnapshotID(snapshotID) {
-		return errors.New("invalid snapshot ID format")
+	snapshot, err := resolveRepositorySnapshot(ctx, r, snapshotID)
+	if err != nil {
+		return errors.Wrap(err, "failed to resolve snapshot before restore")
 	}
 
 	// Build restore target (snapshot:path format)
-	restoreTarget := fmt.Sprintf("%s:%s", snapshotID, sourcePath)
+	restoreTarget := fmt.Sprintf("%s:%s", snapshot.ID, sourcePath)
 
 	cmd, err := r.buildCommand(ctx, "restore", restoreTarget, targetPath)
 	if err != nil {
@@ -537,19 +478,53 @@ func (r *LocalRepository) RestoreSnapshot(ctx context.Context, snapshotID string
 	return nil
 }
 
+// streamSnapshotTarGz asks rustic to reconstruct the selected snapshot directly
+// as a gzip-compressed tar stream. Stdout is consumed as rustic produces it, so
+// Elytra never creates a full temporary restore tree for downloads.
+func (r *LocalRepository) streamSnapshotTarGz(ctx context.Context, target string, writer io.Writer) error {
+	cmd, err := r.buildCommand(ctx, rusticDumpArgs(target)...)
+	if err != nil {
+		return errors.Wrap(err, "failed to build rustic archive command")
+	}
+	return streamRusticCommand(ctx, cmd, writer)
+}
+
 // Destroy completely removes the repository and all its data
 func (r *LocalRepository) Destroy(ctx context.Context) error {
 	r.logger.WithField("path", r.repoPath).Info("destroying local repository")
 
-	// Check if repository exists
-	if _, err := os.Stat(r.repoPath); os.IsNotExist(err) {
+	// Inspect the final path component without following it. RemoveAll removes a
+	// symlink itself rather than the directory it points at, which previously
+	// allowed cleanup to report success while the real repository (and every
+	// backup in it) remained on disk. Following an arbitrary link for recursive
+	// deletion would be unsafe, so fail closed and require the operator to repair
+	// the legacy layout explicitly.
+	info, err := os.Lstat(r.repoPath)
+	if os.IsNotExist(err) {
 		r.logger.Info("repository does not exist, nothing to destroy")
 		return nil
+	}
+	if err != nil {
+		return errors.Wrap(err, "failed to inspect repository directory")
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("refusing to recursively destroy a symlinked local repository")
+	}
+	if !info.IsDir() {
+		return errors.New("local repository path is not a directory")
 	}
 
 	// Remove the entire repository directory
 	if err := os.RemoveAll(r.repoPath); err != nil {
 		return errors.Wrap(err, "failed to remove repository directory")
+	}
+	if err := serverfs.FsyncDirectory(filepath.Dir(r.repoPath)); err != nil {
+		return errors.Wrap(err, "failed to persist repository removal")
+	}
+	if _, err := os.Lstat(r.repoPath); err == nil {
+		return errors.New("local repository still exists after removal")
+	} else if !os.IsNotExist(err) {
+		return errors.Wrap(err, "failed to verify repository removal")
 	}
 
 	r.logger.Info("local repository destroyed successfully")

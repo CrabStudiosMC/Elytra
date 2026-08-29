@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/pyrohost/elytra/src/server"
+	"github.com/pyrohost/elytra/src/server/filesystem"
 )
 
 var client *http.Client
@@ -121,22 +122,35 @@ type DownloadRequest struct {
 }
 
 type Download struct {
-	Identifier string
-	path       string
-	mu         sync.RWMutex
-	req        DownloadRequest
-	server     *server.Server
-	progress   float64
-	cancelFunc *context.CancelFunc
+	Identifier        string
+	path              string
+	mu                sync.RWMutex
+	req               DownloadRequest
+	server            *server.Server
+	progress          float64
+	ctx               context.Context
+	cancelFunc        context.CancelFunc
+	canceled          bool
+	acquireFilesystem func(context.Context) (*filesystem.Filesystem, func(), error)
 }
 
 // New starts a new tracked download which allows for cancellation later on by calling
 // the Downloader.Cancel function.
 func New(s *server.Server, r DownloadRequest) *Download {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Hour*12)
 	dl := Download{
 		Identifier: uuid.Must(uuid.NewRandom()).String(),
 		req:        r,
 		server:     s,
+		ctx:        ctx,
+		cancelFunc: cancel,
+		acquireFilesystem: func(ctx context.Context) (*filesystem.Filesystem, func(), error) {
+			lease, err := s.AcquireFilesystemLeaseContext(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			return lease.Filesystem(), lease.Release, nil
+		},
 	}
 	instance.track(&dl)
 	return &dl
@@ -163,8 +177,7 @@ func ByID(dlid string) *Download {
 	return instance.find(dlid)
 }
 
-//goland:noinspection GoVetCopyLock
-func (dl Download) MarshalJSON() ([]byte, error) {
+func (dl *Download) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Identifier string
 		Progress   float64
@@ -177,9 +190,19 @@ func (dl Download) MarshalJSON() ([]byte, error) {
 // Execute executes a given download for the server and begins writing the file to the disk. Once
 // completed the download will be removed from the cache.
 func (dl *Download) Execute() error {
-	ctx, cancel := context.WithTimeout(context.Background(), time.Hour*12)
-	dl.cancelFunc = &cancel
+	dl.mu.Lock()
+	if dl.ctx == nil {
+		dl.ctx, dl.cancelFunc = context.WithTimeout(context.Background(), time.Hour*12)
+		if dl.canceled {
+			dl.cancelFunc()
+		}
+	}
+	ctx := dl.ctx
+	dl.mu.Unlock()
 	defer dl.Cancel()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// At this point we have verified the destination is not within the local network, so we can
 	// now make a request to that URL and pull down the file, saving it to the server's data
@@ -227,10 +250,30 @@ func (dl *Download) Execute() error {
 	p := dl.Path()
 	dl.server.Log().WithField("path", p).Debug("writing remote file to disk")
 
+	// Background downloads outlive the HTTP request which created them, so they
+	// must pin their own filesystem generation while the response body is being
+	// streamed to disk. Network setup happens first so a slow remote endpoint
+	// cannot block a restore before any filesystem mutation has begun.
+	acquireFilesystem := dl.acquireFilesystem
+	if acquireFilesystem == nil {
+		acquireFilesystem = func(ctx context.Context) (*filesystem.Filesystem, func(), error) {
+			lease, err := dl.server.AcquireFilesystemLeaseContext(ctx)
+			if err != nil {
+				return nil, nil, err
+			}
+			return lease.Filesystem(), lease.Release, nil
+		}
+	}
+	fsys, releaseFilesystem, err := acquireFilesystem(ctx)
+	if err != nil {
+		return errors.WrapIf(err, "downloader: failed to acquire server filesystem")
+	}
+	defer releaseFilesystem()
+
 	// Write the file while tracking the progress, Write will check that the
 	// size of the file won't exceed the disk limit.
 	r := io.TeeReader(res.Body, dl.counter(res.ContentLength))
-	if err := dl.server.Filesystem().Write(p, r, res.ContentLength, 0o644); err != nil {
+	if err := fsys.Write(p, r, res.ContentLength, 0o644); err != nil {
 		return errors.WrapIf(err, "downloader: failed to write file to server directory")
 	}
 	return nil
@@ -239,8 +282,12 @@ func (dl *Download) Execute() error {
 // Cancel cancels a running download and frees up the associated resources. If a file is being
 // written a partial file will remain present on the disk.
 func (dl *Download) Cancel() {
-	if dl.cancelFunc != nil {
-		(*dl.cancelFunc)()
+	dl.mu.Lock()
+	dl.canceled = true
+	cancel := dl.cancelFunc
+	dl.mu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 	instance.remove(dl.Identifier)
 }

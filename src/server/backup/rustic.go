@@ -1,8 +1,6 @@
 package backup
 
 import (
-	"archive/tar"
-	"compress/gzip"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -14,11 +12,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
+	"github.com/google/uuid"
 
 	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/internal/rustic"
@@ -28,13 +28,29 @@ import (
 
 // Constants for rustic operations
 const (
-	DefaultTimeout       = 30 * time.Minute
-	SnapshotIDPattern    = `^[a-f0-9]{8}([a-f0-9]{56})?$`
-	SnapshotSavedPattern = `snapshot\s+([a-f0-9]{8,64})\s+successfully\s+saved`
-	TempPrefix           = "elytra-rustic-"
-	SecureFileMode       = 0600
-	SecureDirMode        = 0700
+	DefaultTimeout        = 30 * time.Minute
+	SnapshotIDPattern     = `^[a-f0-9]{8}([a-f0-9]{56})?$`
+	SnapshotSavedPattern  = `snapshot\s+([a-f0-9]{8,64})\s+successfully\s+saved`
+	TempPrefix            = "elytra-rustic-"
+	SecureFileMode        = 0600
+	SecureDirMode         = 0700
+	rusticDumpStderrLimit = 16 * 1024
 )
+
+// ErrSnapshotNotFound is returned only when the repository was reached
+// successfully and the requested snapshot does not exist. Callers must not
+// infer this state from a rustic process exit code: authentication, network,
+// and repository-corruption failures use the same generic non-zero statuses.
+var ErrSnapshotNotFound = errors.New("snapshot not found")
+
+// ErrSnapshotIdentifierAmbiguous means a short hash or historical backup UUID
+// identifies more than one snapshot. Destructive and restore operations must
+// fail closed rather than choosing one repository object arbitrarily.
+var ErrSnapshotIdentifierAmbiguous = errors.New("snapshot identifier is ambiguous")
+
+// ErrInvalidSnapshotIdentifier means the caller supplied neither a full
+// Rustic hash, an eight-character hash prefix, nor a canonical backup UUID.
+var ErrInvalidSnapshotIdentifier = errors.New("invalid snapshot identifier")
 
 var (
 	snapshotIDRegex    = regexp.MustCompile(SnapshotIDPattern)
@@ -62,6 +78,8 @@ type S3Config struct {
 	SecretAccessKey string `json:"secret_access_key"`
 	SessionToken    string `json:"session_token,omitempty"`
 	ForcePathStyle  bool   `json:"force_path_style"`
+	DisableSSL      bool   `json:"disable_ssl,omitempty"`
+	CACertPath      string `json:"ca_cert_path,omitempty"`
 }
 
 // Snapshot represents a backup snapshot
@@ -86,10 +104,9 @@ type Repository interface {
 	GetSnapshot(ctx context.Context, id string) (*Snapshot, error)
 	ListSnapshots(ctx context.Context, filter map[string]string) ([]*Snapshot, error)
 	DeleteSnapshot(ctx context.Context, id string) error
-	// DeleteSnapshots forgets multiple snapshots in a single rustic invocation
-	// (one `forget … --prune` per repository) instead of one call per ID.
-	// IDs that no longer exist are skipped gracefully rather than failing the
-	// whole batch.
+	// DeleteSnapshots forgets multiple snapshots in a single Rustic invocation
+	// (one `forget` per repository) instead of one call per ID.
+	// Every supplied identifier must resolve uniquely before deletion begins.
 	DeleteSnapshots(ctx context.Context, ids []string) error
 
 	// Data operations
@@ -133,6 +150,14 @@ type RusticBackup struct {
 	config     Config
 	repository Repository
 	snapshot   *Snapshot
+}
+
+// rusticArchiveStreamer is implemented by rustic repositories that can dump a
+// snapshot directly to a tar.gz stream. It deliberately remains separate from
+// Repository: maintenance-only repository users do not need to implement a
+// download operation, while RusticBackup can still require it at runtime.
+type rusticArchiveStreamer interface {
+	streamSnapshotTarGz(context.Context, string, io.Writer) error
 }
 
 // SnapshotInfo represents detailed snapshot metadata from rustic JSON output
@@ -198,6 +223,28 @@ func NewRusticBackup(client remote.Client, cfg Config) (*RusticBackup, error) {
 // GetRepository returns the underlying repository for this backup
 func (b *RusticBackup) GetRepository() Repository {
 	return b.repository
+}
+
+// ValidateSnapshotForRestore verifies that the repository lookup resolved the
+// requested snapshot and, when present, that its identity tags belong to this
+// server and Panel backup record.
+func (b *RusticBackup) ValidateSnapshotForRestore(serverUUID, backupUUID, requestedSnapshotID string) error {
+	if b.snapshot == nil {
+		return errors.New("no snapshot to restore")
+	}
+	if !snapshotMatchesIdentifier(b.snapshot, requestedSnapshotID) {
+		return errors.New("repository returned a different snapshot than requested")
+	}
+	if taggedServer := b.snapshot.Tags["server_uuid"]; taggedServer != "" && taggedServer != serverUUID {
+		return errors.New("snapshot belongs to a different server")
+	}
+	if b.snapshot.BackupUUID != "" && backupUUID != "" && b.snapshot.BackupUUID != backupUUID {
+		return errors.New("snapshot belongs to a different backup")
+	}
+	if len(b.snapshot.Paths) != 1 || !filepath.IsAbs(b.snapshot.Paths[0]) {
+		return errors.New("snapshot does not contain exactly one absolute source path")
+	}
+	return nil
 }
 
 // LocateRusticBackup finds an existing backup by snapshot ID
@@ -275,14 +322,28 @@ func (r *RusticBackup) Generate(ctx context.Context, fsys *filesystem.Filesystem
 
 // Remove deletes a backup
 func (r *RusticBackup) Remove() error {
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultTimeout)
+	defer cancel()
+	return r.RemoveContext(ctx)
+}
+
+// RemoveContext deletes the selected snapshot using the caller's cancellation
+// and deadline. Jobs use this instead of the legacy background-context method.
+func (r *RusticBackup) RemoveContext(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if r.snapshot == nil {
 		// Failed backup with no snapshot - nothing to delete in rustic
 		r.log().Info("no snapshot to remove (failed backup)")
 		return nil
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), DefaultTimeout)
-	defer cancel()
+	if r.repository == nil {
+		return errors.New("backup repository is closed")
+	}
 
 	err := r.repository.DeleteSnapshot(ctx, r.snapshot.ID)
 	if err != nil {
@@ -409,38 +470,124 @@ func (r *RusticBackup) Restore(ctx context.Context, reader io.Reader, callback R
 	})
 }
 
+// RestoreToDirectory restores the selected snapshot directly into a caller-
+// provided clean staging directory. Unlike Restore, this method does not walk
+// the output and open entries for callback-based writes into the live tree.
+func (r *RusticBackup) RestoreToDirectory(ctx context.Context, target string, budget *filesystem.RestoreBudget) error {
+	if ctx == nil {
+		return errors.New("restore context is required")
+	}
+	if r.snapshot == nil {
+		return errors.New("no snapshot to restore")
+	}
+	if r.repository == nil {
+		return errors.New("backup repository is closed")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	target = filepath.Clean(target)
+	if !filepath.IsAbs(target) {
+		return errors.New("restore target must be absolute")
+	}
+	st, err := os.Lstat(target)
+	if err != nil {
+		return errors.Wrap(err, "failed to inspect restore target")
+	}
+	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+		return errors.New("restore target must be a real directory")
+	}
+	entries, err := os.ReadDir(target)
+	if err != nil {
+		return errors.Wrap(err, "failed to inspect restore target")
+	}
+	if len(entries) != 0 {
+		return errors.New("restore target must be empty")
+	}
+	if len(r.snapshot.Paths) != 1 || !filepath.IsAbs(r.snapshot.Paths[0]) {
+		return errors.New("snapshot does not contain exactly one absolute source path")
+	}
+	if budget == nil {
+		return errors.New("restore budget is required")
+	}
+
+	dumpTarget, err := rusticDumpTarget(r.snapshot.ID, r.snapshot.Paths[0])
+	if err != nil {
+		return err
+	}
+	streamer, ok := r.repository.(rusticArchiveStreamer)
+	if !ok {
+		return errors.New("backup repository does not support safe restore streaming")
+	}
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	reader, writer := io.Pipe()
+	producerDone := make(chan error, 1)
+	go func() {
+		streamErr := streamer.streamSnapshotTarGz(streamCtx, dumpTarget, writer)
+		_ = writer.CloseWithError(streamErr)
+		producerDone <- streamErr
+	}()
+
+	extractErr := filesystem.ExtractRestoreTarGz(streamCtx, target, reader, budget)
+	if extractErr != nil {
+		// Closing the pipe makes streamRusticCommand's io.Copy fail, which kills
+		// and then reaps rustic. Canceling also covers producers blocked outside
+		// a pipe write. Always wait before returning so no subprocess/goroutine is
+		// left reconstructing the rejected snapshot in the background.
+		_ = reader.CloseWithError(extractErr)
+		cancel()
+		<-producerDone
+		return errors.Wrap(extractErr, "failed to safely extract snapshot")
+	}
+	_ = reader.Close()
+	if streamErr := <-producerDone; streamErr != nil {
+		return errors.Wrap(streamErr, "failed to stream snapshot")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := filesystem.ValidateRestoreTree(target); err != nil {
+		return errors.Wrap(err, "restored snapshot contains unsafe entries")
+	}
+	return nil
+}
+
 // CanDownload returns true if this backup can be downloaded as a tar.gz
 func (r *RusticBackup) CanDownload() bool {
 	return r.snapshot != nil && r.snapshot.ID != ""
 }
 
-// DownloadTarGz generates a tar.gz archive from the backup and writes it to the provided writer
+// DownloadTarGz streams rustic's native tar.gz dump directly to writer. Rustic
+// reconstructs repository objects as stdout is consumed; no complete restore
+// tree or archive is materialized in Elytra's temporary directory first.
 func (r *RusticBackup) DownloadTarGz(ctx context.Context, writer io.Writer) error {
 	if !r.CanDownload() {
 		return errors.New("backup cannot be downloaded")
 	}
+	if ctx == nil {
+		return errors.New("download context is required")
+	}
+	if writer == nil {
+		return errors.New("download writer is required")
+	}
+	if r.repository == nil {
+		return errors.New("backup repository is closed")
+	}
+	if len(r.snapshot.Paths) != 1 {
+		return errors.New("snapshot does not contain exactly one source path")
+	}
 
-	// Create temp directory for extraction
-	tempDir, err := os.MkdirTemp("", TempPrefix+"download-")
+	target, err := rusticDumpTarget(r.snapshot.ID, r.snapshot.Paths[0])
 	if err != nil {
-		return errors.Wrap(err, "failed to create temp directory for download")
+		return err
 	}
-	defer os.RemoveAll(tempDir)
-
-	// Get original backup path (first path in snapshot)
-	if len(r.snapshot.Paths) == 0 {
-		return errors.New("no paths found in snapshot")
+	streamer, ok := r.repository.(rusticArchiveStreamer)
+	if !ok {
+		return errors.New("backup repository does not support streaming downloads")
 	}
-	originalPath := r.snapshot.Paths[0]
-
-	// Restore snapshot to temp directory
-	err = r.repository.RestoreSnapshot(ctx, r.snapshot.ID, tempDir, originalPath)
-	if err != nil {
-		return errors.Wrap(err, "failed to restore snapshot for download")
-	}
-
-	// Create tar.gz archive from the restored files
-	return createTarGzArchive(tempDir, writer)
+	return streamer.streamSnapshotTarGz(ctx, target, writer)
 }
 
 // Close cleans up resources
@@ -594,11 +741,15 @@ func createIgnoreFile(ignore string) (string, error) {
 
 // isValidSnapshotID validates snapshot ID format
 func isValidSnapshotID(id string) bool {
-	// Allow backup UUIDs (with dashes) for deletion scenarios
-	if len(id) == 36 && strings.Count(id, "-") == 4 {
-		return true
+	// Historical Panel rows can hold the backup UUID in snapshot_id. Only its
+	// lowercase hyphenated canonical form is accepted so alternate UUID parser
+	// representations cannot cross the repository lookup boundary.
+	if len(id) == 36 {
+		parsed, err := uuid.Parse(id)
+		return err == nil && parsed.String() == id
 	}
-	// Standard rustic snapshot ID format (8-64 char hex)
+	// Standard Rustic snapshot identifiers are either a full hash or its
+	// conventional eight-character prefix.
 	return snapshotIDRegex.MatchString(id)
 }
 
@@ -626,7 +777,7 @@ func parseTags(tags []string) map[string]string {
 
 // formatTags converts tag map to rustic tag slice
 func formatTags(tags map[string]string) []string {
-	var result []string
+	result := make([]string, 0, len(tags))
 	for k, v := range tags {
 		if v == "" {
 			result = append(result, k)
@@ -634,7 +785,21 @@ func formatTags(tags map[string]string) []string {
 			result = append(result, fmt.Sprintf("%s:%s", k, v))
 		}
 	}
+	sort.Strings(result)
 	return result
+}
+
+// appendSnapshotTagFilter adds one comma-separated tag group. rustic treats
+// repeated --filter-tags flags as alternatives (OR), while tags within one
+// comma-separated group must all match (AND). Backup reconciliation relies on
+// the latter: a matching server_uuid or type must never make a snapshot with a
+// different backup_uuid look like the requested Panel backup.
+func appendSnapshotTagFilter(args []string, filter map[string]string) []string {
+	tags := formatTags(filter)
+	if len(tags) == 0 {
+		return args
+	}
+	return append(args, "--filter-tags", strings.Join(tags, ","))
 }
 
 // getRusticBinary returns the path to the rustic binary
@@ -664,80 +829,115 @@ func getCacheDir() string {
 	return "/var/lib/elytra/rustic-cache"
 }
 
-// createTarGzArchive creates a tar.gz archive from a directory and writes it to the provided writer
-func createTarGzArchive(sourceDir string, writer io.Writer) error {
-	// Create gzip writer
-	gzWriter := gzip.NewWriter(writer)
-	defer gzWriter.Close()
-
-	// Create tar writer
-	tarWriter := tar.NewWriter(gzWriter)
-	defer tarWriter.Close()
-
-	fileCount := 0
-	dirCount := 0
-
-	// Walk the source directory and add files to the archive
-	err := filepath.Walk(sourceDir, func(path string, info fs.FileInfo, err error) error {
-		if err != nil {
-			return err
+// rusticDumpTarget validates repository metadata before it is included in a
+// rustic snapshot:path argument. exec.Cmd does not invoke a shell, but strict
+// validation prevents malformed or cross-snapshot metadata from changing what
+// the user downloads.
+func rusticDumpTarget(snapshotID, sourcePath string) (string, error) {
+	if !snapshotIDRegex.MatchString(snapshotID) {
+		return "", errors.New("a valid rustic snapshot ID is required for download")
+	}
+	if sourcePath == "" || strings.IndexByte(sourcePath, 0) >= 0 {
+		return "", errors.New("snapshot source path is invalid")
+	}
+	if !filepath.IsAbs(sourcePath) {
+		return "", errors.New("snapshot source path must be absolute")
+	}
+	for _, component := range strings.Split(filepath.ToSlash(sourcePath), "/") {
+		if component == ".." {
+			return "", errors.New("snapshot source path contains parent traversal")
 		}
+	}
 
-		// Skip directories
-		if info.IsDir() {
-			dirCount++
-			return nil
+	return fmt.Sprintf("%s:%s", snapshotID, filepath.Clean(sourcePath)), nil
+}
+
+func rusticDumpArgs(target string) []string {
+	return []string{"--no-progress", "dump", "--archive", "targz", target}
+}
+
+// boundedStderr captures enough rustic stderr for classification while making
+// it impossible for a noisy or malicious subprocess to consume unbounded RAM.
+// Its contents are never returned verbatim because rustic diagnostics may
+// include repository endpoints or credentials.
+type boundedStderr struct {
+	data      []byte
+	truncated bool
+}
+
+func (b *boundedStderr) Write(p []byte) (int, error) {
+	written := len(p)
+	remaining := rusticDumpStderrLimit - len(b.data)
+	if remaining > 0 {
+		if len(p) > remaining {
+			p = p[:remaining]
 		}
+		b.data = append(b.data, p...)
+	}
+	if written > remaining {
+		b.truncated = true
+	}
+	return written, nil
+}
 
-		fileCount++
+func summarizeRusticDumpFailure(stderr string) string {
+	lower := strings.ToLower(stderr)
+	switch {
+	case strings.Contains(lower, "mac check failed"), strings.Contains(lower, "data decryption failed"), strings.Contains(lower, "no suitable key found"):
+		return "rustic archive stream failed because repository decryption failed"
+	case strings.Contains(lower, "snapshot") && strings.Contains(lower, "not found"):
+		return "rustic archive stream failed because the snapshot was not found"
+	case strings.Contains(lower, "no repository config file found"):
+		return "rustic archive stream failed because the repository is unavailable"
+	default:
+		return "rustic archive stream failed"
+	}
+}
 
-		// Calculate relative path
-		relPath, err := filepath.Rel(sourceDir, path)
-		if err != nil {
-			return err
-		}
+// streamRusticCommand copies stdout to the HTTP writer while rustic is still
+// running. A writer failure terminates rustic immediately so it cannot keep
+// downloading S3 packs after the client has disconnected. CommandContext kills
+// rustic on request cancellation; waiting afterwards reaps the process.
+func streamRusticCommand(ctx context.Context, cmd *exec.Cmd, writer io.Writer) error {
+	if ctx == nil {
+		return errors.New("download context is required")
+	}
+	if cmd == nil {
+		return errors.New("rustic archive command is required")
+	}
+	if writer == nil {
+		return errors.New("download writer is required")
+	}
 
-		// Skip unsafe paths
-		if strings.Contains(relPath, "..") {
-			return nil
-		}
+	var stderr boundedStderr
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return errors.Wrap(err, "failed to open rustic archive stream")
+	}
+	if err := cmd.Start(); err != nil {
+		return errors.Wrap(err, "failed to start rustic archive stream")
+	}
 
-		// Create tar header
-		header, err := tar.FileInfoHeader(info, "")
-		if err != nil {
-			return err
-		}
-		header.Name = relPath
+	_, copyErr := io.Copy(writer, stdout)
+	if copyErr != nil && cmd.Process != nil {
+		// Best effort: the process may already have exited. Wait below always
+		// reaps it regardless of whether this kill succeeds.
+		_ = cmd.Process.Kill()
+	}
+	waitErr := cmd.Wait()
 
-		// Use FormatUnknown to let tar writer choose the best format for each entry
-		// This will automatically use PAX or GNU format for long filenames
-		header.Format = tar.FormatUnknown
-
-		// Write header
-		if err := tarWriter.WriteHeader(header); err != nil {
-			log.WithField("file", relPath).WithField("name_length", len(relPath)).WithError(err).Error("Failed to write tar header")
-			// Don't fail the entire backup for one file, just log and skip
-			log.WithField("file", relPath).Warn("Skipping file due to tar header error")
-			return nil
-		}
-
-		// Only copy content for regular files (not symlinks, devices, etc.)
-		// FileInfoHeader doesn't set Size for non-regular files, causing "write too long" errors
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-
-		// Open and copy file content
-		file, err := os.Open(path)
-		if err != nil {
-			return err
-		}
-		defer file.Close()
-
-		_, err = io.Copy(tarWriter, file)
+	if copyErr != nil && ctx.Err() == nil {
+		return errors.Wrap(copyErr, "failed to write rustic archive stream")
+	}
+	if err := ctx.Err(); err != nil {
 		return err
-	})
-
-	log.WithField("file_count", fileCount).WithField("dir_count", dirCount).Info("backup tar archive created successfully")
-	return err
+	}
+	if copyErr != nil {
+		return errors.Wrap(copyErr, "failed to copy rustic archive stream")
+	}
+	if waitErr != nil {
+		return errors.Wrap(waitErr, summarizeRusticDumpFailure(string(stderr.data)))
+	}
+	return nil
 }

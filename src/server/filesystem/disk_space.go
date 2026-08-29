@@ -158,6 +158,12 @@ func (fs *Filesystem) updateCachedDiskUsage() (int64, error) {
 	return size, err
 }
 
+// RecalculateDiskUsage forces a synchronous usage scan even when periodic disk
+// checks are disabled. Atomic restore uses this before accepting a staged root.
+func (fs *Filesystem) RecalculateDiskUsage() (int64, error) {
+	return fs.updateCachedDiskUsage()
+}
+
 // DirectorySize calculates the size of a directory and its descendants.
 func (fs *Filesystem) DirectorySize(root string) (int64, error) {
 	dirfd, name, closeFd, err := fs.unixFS.SafePath(root)

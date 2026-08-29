@@ -54,6 +54,15 @@ func (s *Server) ExecutingPowerAction() bool {
 // function rather than making direct calls to the start/stop/restart functions on the
 // environment struct.
 func (s *Server) HandlePowerAction(action PowerAction, waitSeconds ...int) error {
+	powerActionLease, err := s.acquirePowerActionLease()
+	if err != nil {
+		return err
+	}
+	defer powerActionLease.Release()
+	if action.IsStart() && s.IsFilesystemQuarantined() {
+		return ErrFilesystemQuarantined
+	}
+
 	if s.IsInstalling() || s.IsTransferring() || s.IsRestoring() {
 		if s.IsRestoring() {
 			return ErrServerIsRestoring
@@ -178,6 +187,9 @@ func (s *Server) onBeforeStart() error {
 	// action with the Panel to ensure that we have the most up-to-date information for that server.
 	if s.IsSuspended() {
 		return ErrSuspended
+	}
+	if err := s.ensureMachineIDExists(); err != nil {
+		return errors.WithMessage(err, "failed to prepare machine-id bind source")
 	}
 
 	// Ensure we sync the server information with the environment so that any new environment variables

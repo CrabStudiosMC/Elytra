@@ -69,6 +69,29 @@ var versionCommand = &cobra.Command{
 	},
 }
 
+var jobsReadyForDowngradeCommand = &cobra.Command{
+	Use:   "jobs-ready-for-downgrade",
+	Short: "Verify that durable jobs can be safely ignored by an older Elytra release.",
+	Long: "Stop Elytra, run this command, and only install a pre-persistence Elytra " +
+		"release when it exits successfully. The check holds the daemon job-state lock " +
+		"and refuses downgrade while jobs, recovery checkpoints, or callbacks remain unresolved.",
+	Args: cobra.NoArgs,
+	RunE: func(cmd *cobra.Command, _ []string) error {
+		initConfig()
+		statePath := config.Get().System.GetJobsPath()
+		stateLock, err := jobs.AcquireStateLock(statePath)
+		if err != nil {
+			return fmt.Errorf("cannot verify downgrade readiness: %w", err)
+		}
+		defer stateLock.Close()
+		if err := jobs.CheckDowngradeReadiness(statePath); err != nil {
+			return err
+		}
+		fmt.Fprintln(cmd.OutOrStdout(), "durable job state is drained; downgrade readiness verified")
+		return nil
+	},
+}
+
 func Execute() {
 	if err := rootCommand.Execute(); err != nil {
 		log2.Fatalf("failed to execute command: %s", err)
@@ -90,6 +113,7 @@ func init() {
 	rootCommand.AddCommand(versionCommand)
 	rootCommand.AddCommand(configureCmd)
 	rootCommand.AddCommand(newDiagnosticsCommand())
+	rootCommand.AddCommand(jobsReadyForDowngradeCommand)
 }
 
 func rootCmdRun(cmd *cobra.Command, _ []string) {
@@ -113,6 +137,12 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		log.WithField("error", err).Fatal("failed to configure system directories for elytra")
 		return
 	}
+	jobStateLock, err := jobs.AcquireStateLock(config.Get().System.GetJobsPath())
+	if err != nil {
+		log.WithError(err).Fatal("failed to acquire the durable job-state lock; another Elytra process may still be running")
+		return
+	}
+	defer jobStateLock.Close()
 	if err := config.EnsurePterodactylUser(); err != nil {
 		log.WithField("error", err).Fatal("failed to create pyrodactyl system user")
 		return
@@ -170,6 +200,28 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		return
 	}
 
+	sys := config.Get().System
+	deletionCleanups := server.NewDeletionCleanupManager(sys.GetDeletionCleanupPath(), sys.Data)
+	if err := deletionCleanups.Load(); err != nil {
+		log.WithField("error", err).Fatal("failed to load durable server deletion cleanup state")
+		return
+	}
+	if err := deletionCleanups.Reconcile(manager.Keys()); err != nil {
+		log.WithField("error", err).Fatal("failed to reconcile durable server deletion cleanup state")
+		return
+	}
+	for _, serverID := range deletionCleanups.TombstonedServerIDs() {
+		if stale, ok := manager.Get(serverID); ok {
+			// A committed deletion tombstone takes precedence over stale Panel
+			// state so the server cannot be bootstrapped while cleanup replays.
+			stale.CleanupForDestroy()
+			_ = stale.Filesystem().UnixFS().Close()
+			manager.Remove(func(match *server.Server) bool { return match.ID() == serverID })
+			log.WithField("server", serverID).Warn("skipping server bootstrap while committed deletion cleanup replays")
+		}
+	}
+	manager.SetDeletionCleanupManager(deletionCleanups)
+
 	if err := environment.ConfigureDocker(cmd.Context()); err != nil {
 		log.WithField("error", err).Fatal("failed to configure docker environment")
 		return
@@ -182,6 +234,30 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 			log.WithField("error", err).Debug("failed to write configuration to disk")
 		}
 	}
+
+	// Durable restore evidence must be loaded and applied before anything can
+	// bootstrap Paper or admit SFTP/HTTP/filesystem activity. Job workers remain
+	// stopped until normal Docker bootstrap has finished below.
+	jobManager := jobs.NewManager(4)     // 4 worker threads
+	jobManager.SetClient(pclient)        // Set client for Panel notifications
+	jobManager.SetServerManager(manager) // Set server manager for WebSocket events
+	jobs.SetupJobs(jobManager, manager, pclient)
+	if err := jobManager.SetStatePath(sys.GetJobsPath()); err != nil {
+		log.WithError(err).Fatal("failed to configure persistent job state")
+		return
+	}
+	for _, serverID := range deletionCleanups.TombstonedServerIDs() {
+		jobManager.SealServer(serverID)
+	}
+	if err := jobManager.LoadState(); err != nil {
+		log.WithError(err).Fatal("failed to safely reload persistent job state")
+		return
+	}
+	if err := jobManager.QuarantinePreparedRusticRestores(cmd.Context()); err != nil {
+		log.WithError(err).Fatal("failed to quarantine interrupted server restoration before startup admission")
+		return
+	}
+	skipPanelStateReset := jobManager.HasUnresolvedRestoreRecovery()
 
 	// Just for some nice log output.
 	for _, s := range manager.All() {
@@ -217,6 +293,10 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	pool := workerpool.New(4)
 	for _, serv := range manager.All() {
 		s := serv
+		if s.IsFilesystemQuarantined() {
+			s.Log().Warn("skipping server bootstrap while durable restore recovery is pending")
+			continue
+		}
 
 		// For each server ensure the minimal environment is confiugured for the server.
 		if err := s.EnsureDataDirectoryExists(); err != nil {
@@ -299,31 +379,6 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		}
 	}()
 
-	if s, err := cron.Scheduler(cmd.Context(), manager); err != nil {
-		log.WithField("error", err).Fatal("failed to initialize cron system")
-	} else {
-		log.WithField("subsystem", "cron").Info("starting cron processes")
-		s.StartAsync()
-	}
-
-	go func() {
-		// Run the SFTP server.
-		if err := sftp.New(manager).Run(); err != nil {
-			log.WithError(err).Fatal("failed to initialize the sftp server")
-			return
-		}
-	}()
-
-	go func() {
-		log.Info("updating server states on Panel: marking installing/restoring servers as normal")
-		// Update all the servers on the Panel to be in a valid state if they're
-		// currently marked as installing/restoring now that Elytra is restarted.
-		if err := pclient.ResetServersState(cmd.Context()); err != nil {
-			log.WithField("error", err).Error("failed to reset server states on Panel: some instances may be stuck in an installing/restoring state unexpectedly")
-		}
-	}()
-
-	sys := config.Get().System
 	// Ensure the archive directory exists.
 	if err := os.MkdirAll(sys.ArchiveDirectory, 0o755); err != nil {
 		log.WithField("error", err).Error("failed to create archive directory")
@@ -340,16 +395,41 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		autotls = false
 	}
 
-	// Initialize job manager for async operations
-	jobManager := jobs.NewManager(4)     // 4 worker threads
-	jobManager.SetClient(pclient)        // Set client for Panel notifications
-	jobManager.SetServerManager(manager) // Set server manager for WebSocket events
-
-	// Register all job types
-	jobs.SetupJobs(jobManager, manager, pclient)
+	deletionCleanups.Start(cmd.Context())
+	defer deletionCleanups.Stop()
 
 	// Start the job manager
 	jobManager.Start()
+	defer jobManager.Stop()
+
+	if s, err := cron.Scheduler(cmd.Context(), manager); err != nil {
+		log.WithField("error", err).Fatal("failed to initialize cron system")
+	} else {
+		log.WithField("subsystem", "cron").Info("starting cron processes")
+		s.StartAsync()
+	}
+
+	go func() {
+		// Run the SFTP server only after interrupted restore roots have been
+		// quarantined and recovery workers have started.
+		if err := sftp.New(manager).Run(); err != nil {
+			log.WithError(err).Fatal("failed to initialize the sftp server")
+			return
+		}
+	}()
+
+	go func() {
+		if skipPanelStateReset {
+			log.Warn("leaving Panel server states unchanged while durable restore recovery remains unresolved")
+			return
+		}
+		log.Info("updating server states on Panel: marking installing/restoring servers as normal")
+		// Update state only after durable restore checkpoints were loaded and
+		// quarantined, so the Panel cannot re-admit an unresolved server early.
+		if err := pclient.ResetServersState(cmd.Context()); err != nil {
+			log.WithField("error", err).Error("failed to reset server states on Panel: some instances may be stuck in an installing/restoring state unexpectedly")
+		}
+	}()
 
 	api := config.Get().Api
 	log.WithFields(log.Fields{
