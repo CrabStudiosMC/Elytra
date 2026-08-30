@@ -391,6 +391,9 @@ func TestS3RepositoryMinIODiskBackedDownload(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(source, "proof.txt"), []byte("streamed from minio"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(source, "excluded.tmp"), []byte("must not enter object storage"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(source, "nested", "data.bin"), []byte{0x00, 0x01, 0xfe, 0xff}, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -401,11 +404,16 @@ func TestS3RepositoryMinIODiskBackedDownload(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	ignoreFile, err := createIgnoreFile("excluded.tmp\n")
+	if err != nil {
+		t.Fatalf("failed to create S3 compatibility ignore file: %v", err)
+	}
+	defer os.Remove(ignoreFile)
 	snapshot, err := repository.CreateSnapshot(ctx, source, map[string]string{
 		"server_uuid": serverID,
 		"backup_uuid": backupUUID,
 		"type":        "server_backup",
-	}, "")
+	}, ignoreFile)
 	if err != nil {
 		t.Fatalf("failed to create streamed-download snapshot: %v", err)
 	}
@@ -461,6 +469,9 @@ func TestS3RepositoryMinIODiskBackedDownload(t *testing.T) {
 	if err != nil || string(proof) != "streamed from minio" {
 		t.Fatalf("restored proof file mismatch: content=%q err=%v", string(proof), err)
 	}
+	if _, err := os.Stat(filepath.Join(restoreTarget, "excluded.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("safely restored snapshot contains excluded.tmp: %v", err)
+	}
 	// Ensure hardlinked source data remains readable regardless of whether the
 	// selected Rustic release flattens it or emits a tar hardlink record. The
 	// safe extractor separately covers genuine tar TypeLink records.
@@ -478,6 +489,9 @@ func TestS3RepositoryMinIODiskBackedDownload(t *testing.T) {
 	nativeProof, err := os.ReadFile(filepath.Join(nativeRestoreTarget, "proof.txt"))
 	if err != nil || string(nativeProof) != "streamed from minio" {
 		t.Fatalf("native S3 restore proof mismatch: content=%q err=%v", string(nativeProof), err)
+	}
+	if _, err := os.Stat(filepath.Join(nativeRestoreTarget, "excluded.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("native S3 restore contains excluded.tmp: %v", err)
 	}
 }
 
@@ -506,6 +520,8 @@ func assertTarGzContents(t *testing.T, archive []byte) {
 		}
 		name := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(header.Name)), "./")
 		switch {
+		case strings.HasSuffix(name, "/excluded.tmp") || name == "excluded.tmp":
+			t.Fatal("downloaded archive contains excluded.tmp")
 		case strings.HasSuffix(name, "/proof.txt") || name == "proof.txt":
 			content, err := io.ReadAll(tarReader)
 			if err != nil {

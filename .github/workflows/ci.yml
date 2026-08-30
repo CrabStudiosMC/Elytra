@@ -10,8 +10,12 @@ permissions:
   contents: read
 
 env:
-  RUSTIC_VERSION: v0.11.3
+  RUSTIC_VERSION: v0.11.4
+  RUSTIC_DIGEST: sha256:bb8e60aef240ca54ea1091f42f07d48f552edf8474062e55b5c72e7cdf3a9949
+  RUSTIC_PREVIOUS_VERSION: v0.11.3
+  RUSTIC_PREVIOUS_DIGEST: sha256:3b2adbf50e4443e7b736339efdbb00f6eec5d9897ae0843f526cdab7fc40d45f
   RUSTIC_LEGACY_VERSION: v0.10.0
+  RUSTIC_LEGACY_DIGEST: sha256:037515936f9362b7dbabf4dcedeadd6320b5a1e4c3f389d0520713fe3fee58f3
 
 jobs:
   test:
@@ -34,15 +38,62 @@ jobs:
 
       - name: Test Rustic repository upgrade compatibility
         run: |
-          current_container=$(docker create "ghcr.io/rustic-rs/rustic:${RUSTIC_VERSION}")
-          legacy_container=$(docker create "ghcr.io/rustic-rs/rustic:${RUSTIC_LEGACY_VERSION}")
+          current_container=$(docker create "ghcr.io/rustic-rs/rustic:${RUSTIC_VERSION}@${RUSTIC_DIGEST}")
           mkdir -p "${RUNNER_TEMP}/rustic-upgrade"
           docker cp "${current_container}:/rustic" "${RUNNER_TEMP}/rustic-upgrade/rustic-current"
-          docker cp "${legacy_container}:/rustic" "${RUNNER_TEMP}/rustic-upgrade/rustic-legacy"
-          docker rm "${current_container}" "${legacy_container}"
+          docker rm "${current_container}"
           sudo install -m 0755 "${RUNNER_TEMP}/rustic-upgrade/rustic-current" /usr/local/bin/rustic
-          ELYTRA_TEST_RUSTIC_LEGACY_BINARY="${RUNNER_TEMP}/rustic-upgrade/rustic-legacy" \
-            go test ./src/server/backup -run TestLocalRepositoryRusticUpgradeCompatibility -count=1 -v
+
+          for legacy_version in "${RUSTIC_LEGACY_VERSION}" "${RUSTIC_PREVIOUS_VERSION}"; do
+            case "${legacy_version}" in
+              "${RUSTIC_LEGACY_VERSION}") legacy_digest="${RUSTIC_LEGACY_DIGEST}" ;;
+              "${RUSTIC_PREVIOUS_VERSION}") legacy_digest="${RUSTIC_PREVIOUS_DIGEST}" ;;
+              *) echo "missing pinned digest for ${legacy_version}"; exit 1 ;;
+            esac
+            legacy_container=$(docker create "ghcr.io/rustic-rs/rustic:${legacy_version}@${legacy_digest}")
+            legacy_binary="${RUNNER_TEMP}/rustic-upgrade/rustic-${legacy_version}"
+            docker cp "${legacy_container}:/rustic" "${legacy_binary}"
+            docker rm "${legacy_container}"
+            chmod 0755 "${legacy_binary}"
+            ELYTRA_TEST_RUSTIC_LEGACY_BINARY="${legacy_binary}" \
+              go test ./src/server/backup -run TestLocalRepositoryRusticUpgradeCompatibility -count=1 -v
+          done
+
+      - name: Start isolated MinIO for S3 lifecycle tests
+        run: |
+          docker run --detach --name elytra-ci-minio \
+            --publish 9000:9000 \
+            --env MINIO_ROOT_USER=elytra-ci-access \
+            --env MINIO_ROOT_PASSWORD=elytra-ci-secret-password \
+            minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e \
+            server /data
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:9000/minio/health/live >/dev/null; then
+              break
+            fi
+            if [ "${attempt}" -eq 30 ]; then
+              docker logs elytra-ci-minio
+              exit 1
+            fi
+            sleep 1
+          done
+          docker run --rm --network host \
+            --entrypoint /bin/sh \
+            minio/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727 \
+            -c 'mc alias set ci http://127.0.0.1:9000 elytra-ci-access elytra-ci-secret-password && mc mb --ignore-existing ci/elytra-ci-backups'
+
+      - name: Test real Rustic S3 lifecycle against MinIO
+        env:
+          ELYTRA_TEST_S3_ENDPOINT: http://127.0.0.1:9000
+          ELYTRA_TEST_S3_BUCKET: elytra-ci-backups
+          ELYTRA_TEST_S3_ACCESS_KEY: elytra-ci-access
+          ELYTRA_TEST_S3_SECRET_KEY: elytra-ci-secret-password
+        run: |
+          go test ./src/server/backup -run '^(TestS3RepositoryMinIO(Compatibility|ExactBackupUUIDFilter|DiskBackedDownload)|TestPurgeObsoleteS3VersionsWithMinIO|TestS3RepositoryDestroyUsesAuthoritativeNativePurge)$' -count=1 -v -timeout=20m
+          for legacy_version in "${RUSTIC_LEGACY_VERSION}" "${RUSTIC_PREVIOUS_VERSION}"; do
+            ELYTRA_TEST_RUSTIC_LEGACY_BINARY="${RUNNER_TEMP}/rustic-upgrade/rustic-${legacy_version}" \
+              go test ./src/server/backup -run '^TestS3RepositoryMinIORusticUpgradeCompatibility$' -count=1 -v -timeout=10m
+          done
 
   docker:
     name: Docker Build & Push
@@ -74,6 +125,7 @@ jobs:
           tags: |
             type=sha,format=short
             type=raw,value=dev,enable={{is_default_branch}}
+            type=raw,value=latest,enable={{is_default_branch}}
 
       - name: Build and push
         uses: docker/build-push-action@v6
@@ -86,6 +138,7 @@ jobs:
           build-args: |
             VERSION=dev-${{ github.sha }}
             RUSTIC_VERSION=${{ env.RUSTIC_VERSION }}
+            RUSTIC_DIGEST=${{ env.RUSTIC_DIGEST }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           provenance: true

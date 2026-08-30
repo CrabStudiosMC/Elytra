@@ -56,7 +56,7 @@ func getDownloadBackup(c *gin.Context, policy *backupDownloadPolicy) {
 	cancelAdmission()
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) && c.Request.Context().Err() == nil {
-			abortBackupDownloadAdmission(c, policy.admissionTimeout)
+			abortBackupRepositoryBusy(c, policy.admissionTimeout)
 			return
 		}
 		middleware.CaptureAndAbort(c, err)
@@ -143,6 +143,17 @@ func getDownloadBackup(c *gin.Context, policy *backupDownloadPolicy) {
 			return
 		}
 
+		// Reconstruct the complete snapshot while the repository is protected,
+		// then close the repository and release that lease before the browser can
+		// spend hours consuming the archive. The prepared download owns only its
+		// private staging tree and host-space reservation from this point onward.
+		preparedDownload, err := prepareRusticBackupDownload(downloadCtx, rusticBackup, lease.Release)
+		if err != nil {
+			middleware.CaptureAndAbort(c, err)
+			return
+		}
+		defer preparedDownload.Close()
+
 		// Set response headers for rustic backup download
 		filename := token.BackupUuid + ".tar.gz"
 		c.Header("Content-Disposition", "attachment; filename="+strconv.Quote(filename))
@@ -157,7 +168,7 @@ func getDownloadBackup(c *gin.Context, policy *backupDownloadPolicy) {
 		// blanket timeout on healthy, continuously progressing large downloads.
 		streamWriter := newBackupDownloadResponseWriter(c.Writer, c.Writer, policy.writeIdleTimeout)
 		defer streamWriter.clearDeadline()
-		if err := rusticBackup.DownloadTarGz(downloadCtx, streamWriter); err != nil {
+		if err := preparedDownload.WriteTarGz(downloadCtx, streamWriter); err != nil {
 			// Once archive bytes have been written it is too late to replace the
 			// response with JSON. Doing so would append an error object to the gzip
 			// stream and make a transport failure look like a successful download.
@@ -193,14 +204,48 @@ func getDownloadBackup(c *gin.Context, policy *backupDownloadPolicy) {
 	}
 }
 
+type rusticDownloadPreparer interface {
+	PrepareDownload(context.Context) (*backup.PreparedRusticDownload, error)
+	Close() error
+}
+
+// prepareRusticBackupDownload makes the repository-to-staging transition
+// explicit and testable. A successful preparation no longer needs repository
+// state, so close and release happen before this function returns to the HTTP
+// archive writer. Release is deliberately idempotent at the BackupLease layer;
+// the handler's defer remains the safety net for every failure path.
+func prepareRusticBackupDownload(ctx context.Context, source rusticDownloadPreparer, releaseRepositoryLease func()) (*backup.PreparedRusticDownload, error) {
+	prepared, err := source.PrepareDownload(ctx)
+	if err != nil {
+		return nil, err
+	}
+	closeErr := source.Close()
+	if releaseRepositoryLease != nil {
+		releaseRepositoryLease()
+	}
+	if closeErr != nil {
+		_ = prepared.Close()
+		return nil, closeErr
+	}
+	return prepared, nil
+}
+
 func abortBackupDownloadAdmission(c *gin.Context, retryAfter time.Duration) {
+	abortBackupDownloadUnavailable(c, retryAfter, "Backup download capacity is currently busy. Please request a new download link and try again.")
+}
+
+func abortBackupRepositoryBusy(c *gin.Context, retryAfter time.Duration) {
+	abortBackupDownloadUnavailable(c, retryAfter, "This backup repository is busy with another operation. Please wait for it to finish, then request a new download link.")
+}
+
+func abortBackupDownloadUnavailable(c *gin.Context, retryAfter time.Duration, message string) {
 	seconds := int(retryAfter / time.Second)
 	if seconds < 1 {
 		seconds = 1
 	}
 	c.Header("Retry-After", strconv.Itoa(seconds))
 	c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
-		"error": "Backup download capacity is currently busy. Please request a new download link and try again.",
+		"error": message,
 	})
 }
 

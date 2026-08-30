@@ -959,6 +959,256 @@ func TestPreparedOperationIsReconciledBeforeTerminalState(t *testing.T) {
 	}
 }
 
+func TestRetrySafeRecoveryReplayIsBounded(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "jobs.json")
+	manager := NewManager(1)
+	manager.SetCallbackRetryInterval(time.Millisecond)
+	var ids atomic.Int64
+	var executions atomic.Int64
+	var recoveries atomic.Int64
+	manager.RegisterJobType("recoverable", func(data map[string]interface{}) (Job, error) {
+		job := &recoverableLifecycleTestJob{}
+		job.id = fmt.Sprintf("recoverable-%d", ids.Add(1))
+		job.serverID = stringValue(data, "server_id")
+		job.execute = func(_ context.Context, reporter ProgressReporter) (interface{}, error) {
+			executions.Add(1)
+			now := time.Now().UTC()
+			if err := reporter.(DurableOperationReporter).PrepareOperation(OperationCheckpoint{
+				Version: operationCheckpointVersion, Kind: OperationRusticPrune, Phase: OperationPrepared,
+				PreparedAt: now, UpdatedAt: now,
+				Prune: &RusticPruneEvidence{ServerID: job.serverID, Adapter: "rustic_s3"},
+			}); err != nil {
+				return nil, err
+			}
+			return nil, errors.New("S3 lifecycle permissions remain unavailable")
+		}
+		job.recover = func(_ context.Context, checkpoint *OperationCheckpoint) (RecoveryDecision, error) {
+			recoveries.Add(1)
+			if checkpoint == nil || checkpoint.Prune == nil {
+				return RecoveryDecision{}, errors.New("prepared prune evidence was lost")
+			}
+			return RecoveryDecision{Disposition: RecoveryRetrySafe, Reason: "the prepared prune did not commit"}, nil
+		}
+		return job, nil
+	})
+	if err := manager.SetStatePath(statePath); err != nil {
+		t.Fatal(err)
+	}
+	manager.Start()
+	t.Cleanup(manager.Stop)
+
+	jobID, err := manager.CreateJob("recoverable", map[string]interface{}{"server_id": "server-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot := waitForStatus(t, manager, jobID, StatusFailed)
+	if executions.Load() != maxRecoveryReplayAttempts+1 || recoveries.Load() != maxRecoveryReplayAttempts+1 {
+		t.Fatalf("automatic replay was not bounded: execute=%d recover=%d", executions.Load(), recoveries.Load())
+	}
+	if !strings.Contains(snapshot.Error, "automatic recovery replay limit reached after 3 attempts") ||
+		!strings.Contains(snapshot.Error, "submit a new job") {
+		t.Fatalf("terminal replay error is not actionable: %q", snapshot.Error)
+	}
+
+	contents, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state persistedState
+	if err := json.Unmarshal(contents, &state); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Jobs) != 1 || state.Jobs[0].RecoveryReplayAttempts != maxRecoveryReplayAttempts {
+		t.Fatalf("replay attempt budget was not persisted: %#v", state.Jobs)
+	}
+	if state.Jobs[0].RecoveryRetryNotBefore != nil || state.Jobs[0].Operation != nil {
+		t.Fatalf("terminal replay retained a deadline or ambiguous operation: %#v", state.Jobs[0])
+	}
+}
+
+func TestRecoveryReplayBackoffAndBarrierSurviveRestart(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "jobs.json")
+	first := NewManager(1)
+	first.SetCallbackRetryInterval(750 * time.Millisecond)
+	var firstIDs atomic.Int64
+	first.RegisterJobType("recoverable", func(data map[string]interface{}) (Job, error) {
+		job := &recoverableLifecycleTestJob{}
+		job.id = fmt.Sprintf("first-%d", firstIDs.Add(1))
+		job.serverID = stringValue(data, "server_id")
+		job.execute = func(_ context.Context, reporter ProgressReporter) (interface{}, error) {
+			now := time.Now().UTC()
+			if err := reporter.(DurableOperationReporter).PrepareOperation(OperationCheckpoint{
+				Version: operationCheckpointVersion, Kind: OperationRusticDelete, Phase: OperationPrepared,
+				PreparedAt: now, UpdatedAt: now,
+				Delete: &RusticDeleteEvidence{
+					ServerID: job.serverID, BackupUUID: "backup-1", SnapshotID: strings.Repeat("f", 64), Adapter: "rustic_s3",
+				},
+			}); err != nil {
+				return nil, err
+			}
+			return nil, errors.New("transient request failure")
+		}
+		job.recover = func(context.Context, *OperationCheckpoint) (RecoveryDecision, error) {
+			return RecoveryDecision{Disposition: RecoveryRetrySafe, Reason: "the snapshot is still present"}, nil
+		}
+		return job, nil
+	})
+	if err := first.SetStatePath(statePath); err != nil {
+		t.Fatal(err)
+	}
+	first.Start()
+	jobID, err := first.CreateJob("recoverable", map[string]interface{}{"server_id": "server-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var retryNotBefore time.Time
+	waitForCondition(t, 2*time.Second, func() bool {
+		first.mu.Lock()
+		defer first.mu.Unlock()
+		record := first.jobs[jobID]
+		if record == nil || record.instance.Status != StatusPending || record.recoveryReplayAttempts != 1 ||
+			!record.recoveryReplayPending || record.recoveryRetryNotBefore.IsZero() {
+			return false
+		}
+		retryNotBefore = record.recoveryRetryNotBefore
+		return true
+	})
+	first.Stop()
+
+	contents, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var persisted persistedState
+	if err := json.Unmarshal(contents, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if len(persisted.Jobs) != 1 || persisted.Jobs[0].RecoveryReplayAttempts != 1 || persisted.Jobs[0].RecoveryRetryNotBefore == nil {
+		t.Fatalf("scheduled replay was not durably recorded: %#v", persisted.Jobs)
+	}
+
+	restarted := NewManager(2)
+	var restartedIDs atomic.Int64
+	replayStarted := make(chan struct{}, 1)
+	ordinaryStarted := make(chan struct{}, 1)
+	restarted.RegisterJobType("recoverable", func(data map[string]interface{}) (Job, error) {
+		job := &recoverableLifecycleTestJob{}
+		job.id = fmt.Sprintf("restarted-%d", restartedIDs.Add(1))
+		job.serverID = stringValue(data, "server_id")
+		job.execute = func(context.Context, ProgressReporter) (interface{}, error) {
+			replayStarted <- struct{}{}
+			return map[string]interface{}{"successful": true}, nil
+		}
+		return job, nil
+	})
+	restarted.RegisterJobType("ordinary", func(data map[string]interface{}) (Job, error) {
+		return &lifecycleTestJob{id: "ordinary", serverID: stringValue(data, "server_id"), execute: func(context.Context, ProgressReporter) (interface{}, error) {
+			ordinaryStarted <- struct{}{}
+			return nil, nil
+		}}, nil
+	})
+	if err := restarted.SetStatePath(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.LoadState(); err != nil {
+		t.Fatal(err)
+	}
+	ordinaryID, err := restarted.CreateJob("ordinary", map[string]interface{}{"server_id": "server-a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted.Start()
+	t.Cleanup(restarted.Stop)
+
+	minimumDelay := time.Until(retryNotBefore) / 2
+	if minimumDelay < 25*time.Millisecond {
+		t.Fatalf("test setup left too little persisted backoff: %s", minimumDelay)
+	}
+	select {
+	case <-replayStarted:
+		t.Fatal("replay ignored its persisted not-before deadline")
+	case <-ordinaryStarted:
+		t.Fatal("ordinary same-server work crossed the replay backoff barrier")
+	case <-time.After(minimumDelay):
+	}
+	select {
+	case <-replayStarted:
+	case <-time.After(time.Until(retryNotBefore) + time.Second):
+		t.Fatal("persisted recovery replay did not start after backoff")
+	}
+	waitForStatus(t, restarted, jobID, StatusCompleted)
+	select {
+	case <-ordinaryStarted:
+	case <-time.After(time.Second):
+		t.Fatal("ordinary same-server work did not resume after the replay completed")
+	}
+	waitForStatus(t, restarted, ordinaryID, StatusCompleted)
+}
+
+func TestUnresolvedRecoveryIsNotTerminalizedByReplayBudget(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "jobs.json")
+	now := time.Now().UTC()
+	state := persistedState{
+		Version: stateVersion,
+		Jobs: []persistedJob{{
+			ID: "ambiguous", Type: "recoverable", ServerID: "server-a", Data: map[string]interface{}{"server_id": "server-a"},
+			Status: StatusRunning, CreatedAt: now, UpdatedAt: now, RecoveryReplayAttempts: maxRecoveryReplayAttempts,
+			Operation: &OperationCheckpoint{
+				Version: operationCheckpointVersion, Kind: OperationRusticDelete, Phase: OperationPrepared,
+				PreparedAt: now, UpdatedAt: now,
+				Delete: &RusticDeleteEvidence{
+					ServerID: "server-a", BackupUUID: "backup-1", SnapshotID: strings.Repeat("e", 64), Adapter: "rustic_s3",
+				},
+			},
+		}},
+		Idempotency: map[string]idempotencyRecord{},
+		Outbox:      map[string]*outboxRecord{},
+	}
+	encoded, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWriteFile(statePath, encoded); err != nil {
+		t.Fatal(err)
+	}
+
+	manager := NewManager(1)
+	manager.SetCallbackRetryInterval(time.Millisecond)
+	var recoveries atomic.Int64
+	manager.RegisterJobType("recoverable", func(data map[string]interface{}) (Job, error) {
+		job := &recoverableLifecycleTestJob{}
+		job.id = "constructor"
+		job.serverID = stringValue(data, "server_id")
+		job.recover = func(context.Context, *OperationCheckpoint) (RecoveryDecision, error) {
+			recoveries.Add(1)
+			return RecoveryDecision{Disposition: RecoveryUnresolved, Reason: "the repository response is still ambiguous"}, nil
+		}
+		return job, nil
+	})
+	if err := manager.SetStatePath(statePath); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.LoadState(); err != nil {
+		t.Fatal(err)
+	}
+	manager.Start()
+	t.Cleanup(manager.Stop)
+
+	waitForCondition(t, time.Second, func() bool { return recoveries.Load() >= 3 })
+	snapshot, exists := manager.GetJob("ambiguous")
+	if !exists || snapshot.Status != StatusRunning || !strings.Contains(snapshot.Message, "Recovery pending") {
+		t.Fatalf("ambiguous operation was incorrectly terminalized: %#v", snapshot)
+	}
+	manager.mu.Lock()
+	record := manager.jobs["ambiguous"]
+	stillQuarantined := record != nil && record.recoveryRequired && record.operation != nil && record.operation.Phase == OperationPrepared
+	manager.mu.Unlock()
+	if !stillQuarantined {
+		t.Fatal("ambiguous operation lost its recovery barrier or prepared evidence")
+	}
+}
+
 func TestCancellationDuringDeferredRecoveryCannotHideCommittedOutcome(t *testing.T) {
 	manager := NewManager(1)
 	manager.SetCallbackRetryInterval(200 * time.Millisecond)

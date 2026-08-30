@@ -1,6 +1,7 @@
-ARG RUSTIC_VERSION=v0.11.3
+ARG RUSTIC_VERSION=v0.11.4
+ARG RUSTIC_DIGEST=sha256:bb8e60aef240ca54ea1091f42f07d48f552edf8474062e55b5c72e7cdf3a9949
 
-FROM ghcr.io/rustic-rs/rustic:${RUSTIC_VERSION} AS rustic
+FROM ghcr.io/rustic-rs/rustic:${RUSTIC_VERSION}@${RUSTIC_DIGEST} AS rustic
 
 # Stage 1 (Build)
 FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS builder

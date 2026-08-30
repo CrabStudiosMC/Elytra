@@ -88,11 +88,11 @@ func TestReconcileRusticCreateUsesExactStableIdentity(t *testing.T) {
 	require.Len(t, decision.Result["checksum"], 40)
 }
 
-func TestReconcileRusticCreateRefusesAmbiguousOrUnobservableS3Outcome(t *testing.T) {
+func TestReconcileRusticCreateRetriesCleanS3NoMatchButRefusesAmbiguity(t *testing.T) {
 	evidence := RusticCreateEvidence{ServerID: "server-1", BackupUUID: "backup-1", Adapter: "rustic_s3", SourcePath: "/srv/server-1"}
 	decision, err := ReconcileRusticCreate(evidence, nil)
 	require.NoError(t, err)
-	require.Equal(t, RecoveryUnresolved, decision.Disposition)
+	require.Equal(t, RecoveryRetrySafe, decision.Disposition)
 
 	one := RusticSnapshotObservation{ID: strings.Repeat("a", 64), ServerID: "server-1", BackupUUID: "backup-1", Type: "server_backup", Paths: []string{"/srv/server-1"}}
 	two := one
@@ -119,7 +119,7 @@ func TestReconcileRusticDeleteOnlyCompletesAfterCleanAbsence(t *testing.T) {
 	require.Equal(t, true, decision.Result["already_deleted"])
 }
 
-func TestReconcileRusticBulkDeleteReplaysWholeBatchWhenAnythingRemains(t *testing.T) {
+func TestReconcileRusticBulkDeleteConvergesAfterPartialCommit(t *testing.T) {
 	a := strings.Repeat("a", 64)
 	b := strings.Repeat("b", 64)
 	evidence := RusticBulkDeleteEvidence{ServerID: "server-1", Groups: []RusticDeleteGroupEvidence{{
@@ -129,7 +129,8 @@ func TestReconcileRusticBulkDeleteReplaysWholeBatchWhenAnythingRemains(t *testin
 
 	decision, err := ReconcileRusticBulkDelete(evidence, map[string]map[string]bool{"rustic_s3": {a: false, b: true}})
 	require.NoError(t, err)
-	require.Equal(t, RecoveryUnresolved, decision.Disposition)
+	require.Equal(t, RecoveryRetrySafe, decision.Disposition)
+	require.Contains(t, decision.Reason, "only present targets")
 
 	decision, err = ReconcileRusticBulkDelete(evidence, map[string]map[string]bool{"rustic_s3": {a: true, b: true}})
 	require.NoError(t, err)
@@ -144,6 +145,10 @@ func TestReconcileRusticBulkDeleteReplaysWholeBatchWhenAnythingRemains(t *testin
 	decision, err = ReconcileRusticBulkDelete(evidence, nil)
 	require.NoError(t, err)
 	require.Equal(t, RecoveryUnresolved, decision.Disposition)
+
+	decision, err = ReconcileRusticBulkDelete(evidence, map[string]map[string]bool{"rustic_s3": {a: false}})
+	require.NoError(t, err)
+	require.Equal(t, RecoveryUnresolved, decision.Disposition, "an incomplete observation must not imply absence")
 }
 
 func TestRecoveryAcceptsHistoricalUUIDReferencesButNotAsRusticSnapshotHashes(t *testing.T) {

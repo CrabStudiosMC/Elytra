@@ -2,6 +2,7 @@ package backup
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"strings"
 )
@@ -32,8 +33,10 @@ func resolveRepositorySnapshot(ctx context.Context, repository snapshotLister, r
 }
 
 // resolveRepositorySnapshotIDs resolves a destructive batch using one
-// repository listing. Resolution is all-or-nothing: an invalid, missing, or
-// ambiguous identifier fails before Rustic receives any forget targets.
+// authenticated repository listing. Invalid or ambiguous identifiers fail
+// before Rustic receives any forget targets. Cleanly missing identifiers are
+// skipped so an interrupted batch can be replayed idempotently; only canonical
+// snapshots that are still present are returned to Rustic.
 func resolveRepositorySnapshotIDs(ctx context.Context, repository snapshotLister, requested []string) ([]string, error) {
 	if repository == nil {
 		return nil, fmt.Errorf("snapshot repository is required")
@@ -54,16 +57,20 @@ func resolveRepositorySnapshotIDs(ctx context.Context, repository snapshotLister
 }
 
 // resolveExistingSnapshotIDs maps every accepted identifier to the canonical
-// Rustic snapshot ID that is currently present. It intentionally fails when
-// any target cannot be resolved; otherwise a bulk job could report success
-// after silently leaving a historical Panel backup untouched.
+// Rustic snapshot ID that is currently present. A no-match against the complete
+// listing is idempotent success. Ambiguity remains fatal because choosing one
+// of multiple historical snapshots could leave data behind while falsely
+// reporting the Panel backup deleted.
 func resolveExistingSnapshotIDs(requested []string, snapshots []*Snapshot) ([]string, error) {
 	resolved := make([]string, 0, len(requested))
 	seen := make(map[string]struct{}, len(requested))
 	for _, identifier := range requested {
 		snapshot, err := ResolveSnapshotIdentifier(identifier, snapshots)
-		if err != nil {
+		if err != nil && !stderrors.Is(err, ErrSnapshotNotFound) {
 			return nil, err
+		}
+		if stderrors.Is(err, ErrSnapshotNotFound) {
+			continue
 		}
 		if _, duplicate := seen[snapshot.ID]; duplicate {
 			continue

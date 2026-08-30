@@ -1,11 +1,19 @@
 package backup
 
 import (
+	"context"
+	stderrors "errors"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+type failingSnapshotLister struct{ err error }
+
+func (l failingSnapshotLister) ListSnapshots(context.Context, map[string]string) ([]*Snapshot, error) {
+	return nil, l.err
+}
 
 func TestResolveExistingSnapshotIDsSupportsLegacyBackupUUIDs(t *testing.T) {
 	firstID := strings.Repeat("a", 64)
@@ -79,11 +87,22 @@ func TestResolveSnapshotIdentifierRequiresCanonicalUUID(t *testing.T) {
 	require.ErrorIs(t, err, ErrInvalidSnapshotIdentifier)
 }
 
-func TestResolveExistingSnapshotIDsFailsWholeBatchOnUnmatchedIdentifier(t *testing.T) {
+func TestResolveExistingSnapshotIDsSkipsCleanlyMissingTargets(t *testing.T) {
 	first := strings.Repeat("a", 64)
 	resolved, err := resolveExistingSnapshotIDs([]string{first, strings.Repeat("b", 64)}, []*Snapshot{{ID: first}})
+	require.NoError(t, err)
+	require.Equal(t, []string{first}, resolved)
+}
+
+func TestResolveRepositorySnapshotIDsDoesNotHideListingFailureAsAbsence(t *testing.T) {
+	authErr := stderrors.New("authenticated repository listing failed")
+	resolved, err := resolveRepositorySnapshotIDs(
+		context.Background(),
+		failingSnapshotLister{err: authErr},
+		[]string{strings.Repeat("a", 64)},
+	)
 	require.Nil(t, resolved)
-	require.ErrorIs(t, err, ErrSnapshotNotFound)
+	require.ErrorIs(t, err, authErr)
 }
 
 func TestResolveExistingSnapshotIDsDeduplicatesCanonicalTargets(t *testing.T) {

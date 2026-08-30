@@ -36,6 +36,7 @@ import (
 	"github.com/pyrohost/elytra/src/remote"
 	"github.com/pyrohost/elytra/src/router"
 	"github.com/pyrohost/elytra/src/server"
+	serverbackup "github.com/pyrohost/elytra/src/server/backup"
 	"github.com/pyrohost/elytra/src/sftp"
 	"github.com/pyrohost/elytra/src/system"
 )
@@ -143,6 +144,34 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		return
 	}
 	defer jobStateLock.Close()
+	cleanup, cleanupErr := serverbackup.CleanupDownloadStaging()
+	if cleanupErr != nil {
+		// Backup staging cleanup must never prevent servers from starting. A
+		// later download will still fail closed if its private staging root is
+		// not safe to use.
+		log.WithError(cleanupErr).Warn("failed to completely clean stale backup download staging data")
+	}
+	if cleanup.Removed > 0 || cleanup.Preserved > 0 || cleanup.Skipped > 0 {
+		log.WithFields(log.Fields{
+			"removed":   cleanup.Removed,
+			"preserved": cleanup.Preserved,
+			"skipped":   cleanup.Skipped,
+		}).Info("checked backup download staging data")
+	}
+	profileCleanup, profileCleanupErr := serverbackup.CleanupRusticS3Profiles()
+	if profileCleanupErr != nil {
+		// A cleanup failure degrades only backup credential hygiene; it must not
+		// take running game servers or the node control plane offline. Newly
+		// created profiles still use private marked directories and fail closed.
+		log.WithError(profileCleanupErr).Warn("failed to completely clean stale Rustic S3 profile data")
+	}
+	if profileCleanup.Removed > 0 || profileCleanup.Preserved > 0 || profileCleanup.Skipped > 0 {
+		log.WithFields(log.Fields{
+			"removed":   profileCleanup.Removed,
+			"preserved": profileCleanup.Preserved,
+			"skipped":   profileCleanup.Skipped,
+		}).Info("checked Rustic S3 profile temporary data")
+	}
 	if err := config.EnsurePterodactylUser(); err != nil {
 		log.WithField("error", err).Fatal("failed to create pyrodactyl system user")
 		return
@@ -161,23 +190,25 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		return
 	}
 
-	if rustic.IsAvailable() {
-		log.Info("rustic backup functionality is available")
+	rusticConfig := config.Get().System.Backups.Rustic
+	rusticBinary, rusticBinaryErr := rustic.ResolveBinaryPath(rusticConfig.BinaryPath)
+	if rusticBinaryErr == nil {
+		log.WithField("binary_path", rusticBinary).Info("rustic backup functionality is available")
 	} else {
-		cfg := config.Get().System.Backups.Rustic
-		rusticEnabled := cfg.Local.Enabled || cfg.S3.Enabled
+		rusticEnabled := rusticConfig.Local.Enabled || rusticConfig.S3.Enabled
 
-		if cfg.BinaryPath != "" && cfg.BinaryPath != "rustic" {
-			log.WithField("binary_path", cfg.BinaryPath).Fatal("rustic binary not found at configured path, but Elytra is configured to use rustic backups")
-			return
+		if rusticConfig.BinaryPath != "" && rusticConfig.BinaryPath != "rustic" {
+			log.WithError(rusticBinaryErr).WithField("binary_path", rusticConfig.BinaryPath).Error("rustic binary is unavailable at the configured path; backup operations will fail until the node image or configuration is repaired")
+		} else if rusticEnabled {
+			// Backup tooling is deliberately not a prerequisite for server process,
+			// console, SFTP, or filesystem management. Individual backup jobs fail
+			// durably and alert through their normal callbacks; taking the whole node
+			// offline would turn an isolated backup packaging fault into a gameplay
+			// and control-plane outage.
+			log.Error("rustic backups are enabled but the binary is unavailable; continuing with backup functionality degraded")
+		} else {
+			log.Warn("rustic not found in PATH - rustic backup functionality will not be available")
 		}
-
-		if rusticEnabled {
-			log.Fatal("rustic backups are enabled in configuration but rustic binary is not available in PATH")
-			return
-		}
-
-		log.Warn("rustic not found in PATH - rustic backup functionality will not be available")
 	}
 
 	t := config.Get().Token

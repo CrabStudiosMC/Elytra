@@ -60,6 +60,11 @@ const (
 	stateVersion       = 2
 	defaultRetention   = 7 * 24 * time.Hour
 	maxRequestIDLength = 128
+	// A retry-safe recovery proves that the interrupted operation did not
+	// commit, but it does not prove that replaying the entire job will succeed.
+	// Bound automatic replays so deterministic failures (for example missing S3
+	// permissions or Object Lock) eventually release the per-server job lane.
+	maxRecoveryReplayAttempts = 3
 )
 
 // ProgressReporter allows jobs to report progress updates automatically.
@@ -183,6 +188,14 @@ type jobRecord struct {
 	// completed a full atomic state write.
 	recoveryResolutionPending bool
 	recoveryAttempts          int
+	// recoveryReplayAttempts survives daemon restarts and bounds whole-job
+	// replays after RecoveryRetrySafe. recoveryReplayPending holds the same
+	// per-server barrier as unresolved recovery until the delayed replay is
+	// selected, preventing ordinary work from being reordered ahead of a
+	// destructive replay.
+	recoveryReplayAttempts int
+	recoveryReplayPending  bool
+	recoveryRetryNotBefore time.Time
 }
 
 type idempotencyRecord struct {
@@ -224,23 +237,25 @@ type persistedState struct {
 }
 
 type persistedJob struct {
-	ID                 string                 `json:"id"`
-	Type               string                 `json:"type"`
-	ServerID           string                 `json:"server_id,omitempty"`
-	Data               map[string]interface{} `json:"data"`
-	Fingerprint        string                 `json:"fingerprint,omitempty"`
-	Status             Status                 `json:"status"`
-	Progress           int                    `json:"progress"`
-	Message            string                 `json:"message"`
-	Error              string                 `json:"error,omitempty"`
-	Result             interface{}            `json:"result,omitempty"`
-	RequestID          string                 `json:"request_id,omitempty"`
-	CallbackSequence   uint64                 `json:"callback_sequence"`
-	CreatedAt          time.Time              `json:"created_at"`
-	UpdatedAt          time.Time              `json:"updated_at"`
-	WebSocketEventType string                 `json:"websocket_event_type,omitempty"`
-	WebSocketEventData map[string]interface{} `json:"websocket_event_data,omitempty"`
-	Operation          *OperationCheckpoint   `json:"operation,omitempty"`
+	ID                     string                 `json:"id"`
+	Type                   string                 `json:"type"`
+	ServerID               string                 `json:"server_id,omitempty"`
+	Data                   map[string]interface{} `json:"data"`
+	Fingerprint            string                 `json:"fingerprint,omitempty"`
+	Status                 Status                 `json:"status"`
+	Progress               int                    `json:"progress"`
+	Message                string                 `json:"message"`
+	Error                  string                 `json:"error,omitempty"`
+	Result                 interface{}            `json:"result,omitempty"`
+	RequestID              string                 `json:"request_id,omitempty"`
+	CallbackSequence       uint64                 `json:"callback_sequence"`
+	CreatedAt              time.Time              `json:"created_at"`
+	UpdatedAt              time.Time              `json:"updated_at"`
+	WebSocketEventType     string                 `json:"websocket_event_type,omitempty"`
+	WebSocketEventData     map[string]interface{} `json:"websocket_event_data,omitempty"`
+	Operation              *OperationCheckpoint   `json:"operation,omitempty"`
+	RecoveryReplayAttempts int                    `json:"recovery_replay_attempts,omitempty"`
+	RecoveryRetryNotBefore *time.Time             `json:"recovery_retry_not_before,omitempty"`
 }
 
 // managedJob keeps the daemon job ID stable across a restart even when a
@@ -894,6 +909,7 @@ func (m *Manager) takeRunnable() (*jobRecord, *webSocketDelivery, bool) {
 		removedStale := false
 		for index, record := range m.pending {
 			recovering := record.recoveryRequired && record.instance.Status == StatusRunning
+			replaying := record.recoveryReplayPending && record.instance.Status == StatusPending
 			if record.instance.Status != StatusPending && !recovering {
 				m.pending = append(m.pending[:index], m.pending[index+1:]...)
 				removedStale = true
@@ -906,13 +922,20 @@ func (m *Manager) takeRunnable() (*jobRecord, *webSocketDelivery, bool) {
 			if record.admissionPending {
 				continue
 			}
-			if record.serverID != "" && ((m.sealedServers[record.serverID] && !recovering) ||
-				(m.recoveryServers[record.serverID] > 0 && !recovering) ||
+			if replaying && !record.recoveryRetryNotBefore.IsZero() && time.Now().Before(record.recoveryRetryNotBefore) {
+				continue
+			}
+			if record.serverID != "" && ((m.sealedServers[record.serverID] && !recovering && !replaying) ||
+				(m.recoveryServers[record.serverID] > 0 && !recovering && !replaying) ||
 				m.activeServers[record.serverID] != "" || m.blockedServers[record.serverID] > 0) {
 				continue
 			}
 			m.pending = append(m.pending[:index], m.pending[index+1:]...)
 			record.executing = true
+			if replaying {
+				m.setRecoveryReplayPendingLocked(record, false)
+				record.recoveryRetryNotBefore = time.Time{}
+			}
 			if recovering {
 				record.instance.Message = "Reconciling interrupted job"
 			} else {
@@ -1188,25 +1211,50 @@ func (m *Manager) finishRecovery(jobID string, decision RecoveryDecision, recove
 			m.finishExecution(jobID, nil, errors.New("job stopped before its external operation committed"))
 			return
 		}
+		if record.recoveryReplayAttempts >= maxRecoveryReplayAttempts {
+			record.recoveryResolutionPending = true
+			record.operation = nil
+			record.recoveryRetryNotBefore = time.Time{}
+			m.setRecoveryReplayPendingLocked(record, false)
+			m.mu.Unlock()
+			m.finishExecution(jobID, nil, fmt.Errorf(
+				"automatic recovery replay limit reached after %d attempts: %s; correct the underlying failure and submit a new job",
+				maxRecoveryReplayAttempts,
+				decision.Reason,
+			))
+			return
+		}
+		record.recoveryReplayAttempts++
+		delay := m.retryDelayLocked(record.recoveryReplayAttempts)
+		retryNotBefore := time.Now().UTC().Add(delay)
 		record.executing = false
 		record.recoveryResolutionPending = true
 		record.admissionPending = true
 		record.recoveryAttempts = 0
 		record.operation = nil
 		record.instance.Status = StatusPending
-		record.instance.Message = "Interrupted operation was proven safe to retry"
+		record.instance.Message = fmt.Sprintf(
+			"Interrupted operation was proven safe to retry; automatic replay %d/%d is waiting for backoff",
+			record.recoveryReplayAttempts,
+			maxRecoveryReplayAttempts,
+		)
 		record.instance.Error = ""
 		record.instance.UpdatedAt = time.Now().UTC()
+		record.recoveryRetryNotBefore = retryNotBefore
+		m.setRecoveryReplayPendingLocked(record, true)
 		if record.serverID != "" && m.activeServers[record.serverID] == jobID {
 			delete(m.activeServers, record.serverID)
 		}
-		m.pending = append(m.pending, record)
+		if !m.pendingContainsLocked(record) {
+			m.pending = append(m.pending, record)
+		}
 		err := m.persistLocked()
 		m.cond.Broadcast()
 		m.mu.Unlock()
 		if err != nil {
 			m.schedulePersistenceRetry()
 		}
+		m.scheduleRecoveryReplayWake(jobID, retryNotBefore)
 
 	case RecoveryFailed:
 		m.mu.Lock()
@@ -1265,6 +1313,33 @@ func (m *Manager) deferRecovery(jobID, reason string) {
 		m.pending = append(m.pending, current)
 		m.cond.Broadcast()
 	})
+}
+
+// scheduleRecoveryReplayWake wakes workers only after the persisted replay
+// deadline. The job remains in the pending queue (and retains its per-server
+// recovery barrier) so queue accounting and destructive-job ordering remain
+// stable throughout the delay.
+func (m *Manager) scheduleRecoveryReplayWake(jobID string, expected time.Time) {
+	delay := time.Until(expected)
+	if delay < 0 {
+		delay = 0
+	}
+	var wake func()
+	wake = func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		record, exists := m.jobs[jobID]
+		if !exists || m.stopping || isTerminal(record.instance.Status) || !record.recoveryReplayPending ||
+			record.recoveryRetryNotBefore.IsZero() || !record.recoveryRetryNotBefore.Equal(expected) {
+			return
+		}
+		if remaining := time.Until(record.recoveryRetryNotBefore); remaining > 0 {
+			time.AfterFunc(remaining, wake)
+			return
+		}
+		m.cond.Broadcast()
+	}
+	time.AfterFunc(delay, wake)
 }
 
 func (m *Manager) finishExecution(jobID string, result interface{}, executeErr error) {
@@ -1348,6 +1423,8 @@ func (m *Manager) setTerminalLocked(record *jobRecord, status Status, errorMessa
 	if isTerminal(record.instance.Status) {
 		return nil
 	}
+	m.setRecoveryReplayPendingLocked(record, false)
+	record.recoveryRetryNotBefore = time.Time{}
 	record.instance.Status = status
 	record.instance.Error = errorMessage
 	record.instance.UpdatedAt = time.Now().UTC()
@@ -1382,6 +1459,32 @@ func (m *Manager) setRecoveryRequiredLocked(record *jobRecord, required bool) {
 	}
 }
 
+// setRecoveryReplayPendingLocked uses the same per-server barrier as
+// unresolved operation recovery. A replay-safe destructive job must retain
+// its place ahead of ordinary work during backoff, even though its previous
+// prepared operation has been authoritatively cleared.
+func (m *Manager) setRecoveryReplayPendingLocked(record *jobRecord, pending bool) {
+	if record == nil || record.recoveryReplayPending == pending {
+		return
+	}
+	record.recoveryReplayPending = pending
+	if record.serverID == "" {
+		return
+	}
+	if m.recoveryServers == nil {
+		m.recoveryServers = make(map[string]int)
+	}
+	if pending {
+		m.recoveryServers[record.serverID]++
+		return
+	}
+	if m.recoveryServers[record.serverID] > 1 {
+		m.recoveryServers[record.serverID]--
+	} else {
+		delete(m.recoveryServers, record.serverID)
+	}
+}
+
 // HasUnresolvedRestoreRecovery reports whether startup loaded a restore whose
 // prior external mutation is not yet authoritative. It is used to keep the
 // Panel from globally normalizing restoring servers while local admission is
@@ -1390,7 +1493,7 @@ func (m *Manager) HasUnresolvedRestoreRecovery() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, record := range m.jobs {
-		if record.recoveryRequired && record.instance.Job.GetType() == "backup_restore" {
+		if (record.recoveryRequired || record.recoveryReplayPending) && record.instance.Job.GetType() == "backup_restore" {
 			return true
 		}
 	}
@@ -1404,6 +1507,15 @@ func (m *Manager) removePendingLocked(target *jobRecord) {
 			return
 		}
 	}
+}
+
+func (m *Manager) pendingContainsLocked(target *jobRecord) bool {
+	for _, record := range m.pending {
+		if record == target {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) queueReportLocked(record *jobRecord, terminal bool) *webSocketDelivery {
@@ -1675,6 +1787,7 @@ func (m *Manager) LoadState() error {
 	loadedJobs := make(map[string]*jobRecord, len(state.Jobs))
 	loadedPending := make([]*jobRecord, 0)
 	loadedRecoveryServers := make(map[string]int)
+	loadedReplayWakes := make(map[string]time.Time)
 	now := time.Now().UTC()
 	for _, persisted := range state.Jobs {
 		if persisted.ID == "" || persisted.Type == "" || !validStatus(persisted.Status) {
@@ -1682,6 +1795,16 @@ func (m *Manager) LoadState() error {
 		}
 		if _, exists := loadedJobs[persisted.ID]; exists {
 			return fmt.Errorf("duplicate persisted job ID: %s", persisted.ID)
+		}
+		if persisted.RecoveryReplayAttempts < 0 || persisted.RecoveryReplayAttempts > maxRecoveryReplayAttempts {
+			return fmt.Errorf("invalid recovery replay attempt count for job %s: %d", persisted.ID, persisted.RecoveryReplayAttempts)
+		}
+		retryNotBefore := time.Time{}
+		if persisted.RecoveryRetryNotBefore != nil {
+			retryNotBefore = persisted.RecoveryRetryNotBefore.UTC()
+			if retryNotBefore.IsZero() || persisted.Status != StatusPending || persisted.RecoveryReplayAttempts == 0 {
+				return fmt.Errorf("invalid recovery replay deadline for job %s", persisted.ID)
+			}
 		}
 		constructor := m.jobTypes[persisted.Type]
 		var delegate Job
@@ -1705,11 +1828,21 @@ func (m *Manager) LoadState() error {
 			job: managed, data: cloneMap(persisted.Data), serverID: persisted.ServerID,
 			webSocketEventType: persisted.WebSocketEventType, webSocketEventData: cloneMap(persisted.WebSocketEventData),
 			fingerprint: persisted.Fingerprint, ctx: ctx, cancel: cancel, done: make(chan struct{}), operation: operation,
+			recoveryReplayAttempts: persisted.RecoveryReplayAttempts, recoveryRetryNotBefore: retryNotBefore,
 		}
 		loadedJobs[persisted.ID] = record
 		if persisted.Status == StatusPending && constructorErr == nil {
 			if operation != nil {
 				return fmt.Errorf("pending job %s unexpectedly contains an operation checkpoint", persisted.ID)
+			}
+			if record.recoveryReplayAttempts > 0 {
+				record.recoveryReplayPending = true
+				if record.serverID != "" {
+					loadedRecoveryServers[record.serverID]++
+				}
+				if !record.recoveryRetryNotBefore.IsZero() && now.Before(record.recoveryRetryNotBefore) {
+					loadedReplayWakes[persisted.ID] = record.recoveryRetryNotBefore
+				}
 			}
 			loadedPending = append(loadedPending, record)
 			continue
@@ -1801,6 +1934,9 @@ func (m *Manager) LoadState() error {
 	m.outbox = loadedOutbox
 	m.blockedServers = loadedBlocked
 	m.recoveryServers = loadedRecoveryServers
+	for jobID, retryNotBefore := range loadedReplayWakes {
+		m.scheduleRecoveryReplayWake(jobID, retryNotBefore)
+	}
 	for _, record := range loadedJobs {
 		if record.instance.Status == StatusFailed && (record.instance.Message == "Job interrupted by daemon restart" || record.instance.Message == "Job could not be restored") {
 			m.queueReportLocked(record, true)
@@ -1827,12 +1963,18 @@ func (m *Manager) persistLocked() error {
 	sort.Strings(ids)
 	for _, id := range ids {
 		record := m.jobs[id]
+		var retryNotBefore *time.Time
+		if !record.recoveryRetryNotBefore.IsZero() {
+			value := record.recoveryRetryNotBefore.UTC()
+			retryNotBefore = &value
+		}
 		state.Jobs = append(state.Jobs, persistedJob{
 			ID: id, Type: record.instance.Job.GetType(), ServerID: record.serverID, Data: cloneMap(record.data), Fingerprint: record.fingerprint,
 			Status: record.instance.Status, Progress: record.instance.Progress, Message: record.instance.Message, Error: record.instance.Error,
 			Result: cloneValue(record.instance.Result), RequestID: record.instance.RequestID, CallbackSequence: record.instance.CallbackSequence,
 			CreatedAt: record.instance.CreatedAt, UpdatedAt: record.instance.UpdatedAt, WebSocketEventType: record.webSocketEventType,
 			WebSocketEventData: cloneMap(record.webSocketEventData), Operation: record.operation,
+			RecoveryReplayAttempts: record.recoveryReplayAttempts, RecoveryRetryNotBefore: retryNotBefore,
 		})
 	}
 	for requestID, entry := range m.idempotency {

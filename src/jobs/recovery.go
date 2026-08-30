@@ -408,9 +408,13 @@ type RusticSnapshotObservation struct {
 	Size       int64
 }
 
-func rusticCreateSnapshotMatches(evidence RusticCreateEvidence, snapshot RusticSnapshotObservation) bool {
+func rusticCreateStableIdentityMatches(evidence RusticCreateEvidence, snapshot RusticSnapshotObservation) bool {
 	return snapshot.ServerID == evidence.ServerID && snapshot.BackupUUID == evidence.BackupUUID && snapshot.Type == "server_backup" &&
-		len(snapshot.Paths) == 1 && filepath.Clean(snapshot.Paths[0]) == filepath.Clean(evidence.SourcePath) && validRusticSnapshotHash(snapshot.ID)
+		len(snapshot.Paths) == 1 && filepath.Clean(snapshot.Paths[0]) == filepath.Clean(evidence.SourcePath)
+}
+
+func rusticCreateSnapshotMatches(evidence RusticCreateEvidence, snapshot RusticSnapshotObservation) bool {
+	return rusticCreateStableIdentityMatches(evidence, snapshot) && validRusticSnapshotHash(snapshot.ID)
 }
 
 func ReconcileRusticCreate(evidence RusticCreateEvidence, snapshots []RusticSnapshotObservation) (RecoveryDecision, error) {
@@ -418,18 +422,27 @@ func ReconcileRusticCreate(evidence RusticCreateEvidence, snapshots []RusticSnap
 		return RecoveryDecision{}, err
 	}
 	matches := make([]RusticSnapshotObservation, 0, 1)
+	malformedMatches := 0
 	for _, snapshot := range snapshots {
 		if rusticCreateSnapshotMatches(evidence, snapshot) {
 			matches = append(matches, snapshot)
+		} else if rusticCreateStableIdentityMatches(evidence, snapshot) {
+			malformedMatches++
 		}
 	}
 
 	switch len(matches) {
 	case 0:
-		if evidence.Adapter == "rustic_local" {
-			return RecoveryDecision{Disposition: RecoveryRetrySafe, Reason: "no matching snapshot exists in the local repository"}, nil
+		if malformedMatches > 0 {
+			return RecoveryDecision{Disposition: RecoveryUnresolved, Reason: "matching repository observations contain an invalid Rustic snapshot identity"}, nil
 		}
-		return RecoveryDecision{Disposition: RecoveryUnresolved, Reason: "no matching snapshot is currently visible in the S3 repository"}, nil
+		// Callers reach reconciliation only after a complete authenticated
+		// repository listing. Rustic/S3 provides read-after-write consistency for
+		// new objects, so a clean no-match is proof that the stable create
+		// identity did not commit. Execute performs the same exact-tag preflight
+		// before retrying, which also prevents a duplicate if a snapshot becomes
+		// visible between this observation and the replay.
+		return RecoveryDecision{Disposition: RecoveryRetrySafe, Reason: "no matching snapshot exists in the authenticated repository observation"}, nil
 	case 1:
 		snapshot := matches[0]
 		size := snapshot.Size
@@ -460,15 +473,16 @@ func ReconcileRusticDelete(evidence RusticDeleteEvidence, snapshotPresent bool) 
 
 // ReconcileRusticBulkDelete accepts presence sets only from successful,
 // complete repository queries, keyed by adapter and the original persisted
-// identifier. A wholly present batch can be retried and a wholly absent batch
-// is complete. A partially applied batch stays unresolved because strict bulk
-// deletion must never silently skip the identifiers that are already absent.
+// identifier. Any remaining target makes replay safe: repository-level bulk
+// deletion resolves the batch from one fresh authenticated listing, skips only
+// clean absences, and sends only present canonical IDs to Rustic. This lets a
+// partially committed batch converge without treating authentication,
+// transport, parse, corruption, or identifier ambiguity errors as absence.
 func ReconcileRusticBulkDelete(evidence RusticBulkDeleteEvidence, present map[string]map[string]bool) (RecoveryDecision, error) {
 	if err := evidence.validate(); err != nil {
 		return RecoveryDecision{}, err
 	}
 	presentCount := 0
-	targetCount := 0
 	results := make([]map[string]interface{}, 0)
 	for _, group := range evidence.Groups {
 		needsObservation := false
@@ -484,19 +498,19 @@ func ReconcileRusticBulkDelete(evidence RusticBulkDeleteEvidence, present map[st
 		}
 		for _, item := range group.Backups {
 			if item.SnapshotID != "" {
-				targetCount++
-				if observed[item.SnapshotID] {
+				isPresent, observationExists := observed[item.SnapshotID]
+				if !observationExists {
+					return RecoveryDecision{Disposition: RecoveryUnresolved, Reason: "snapshot presence observation is missing for " + group.Adapter}, nil
+				}
+				if isPresent {
 					presentCount++
 				}
 			}
 			results = append(results, map[string]interface{}{"backup_uuid": item.BackupUUID, "successful": true})
 		}
 	}
-	if presentCount > 0 && presentCount < targetCount {
-		return RecoveryDecision{Disposition: RecoveryUnresolved, Reason: "bulk deletion was only partially applied"}, nil
-	}
-	if presentCount == targetCount && targetCount > 0 {
-		return RecoveryDecision{Disposition: RecoveryRetrySafe, Reason: "one or more target snapshots are still present"}, nil
+	if presentCount > 0 {
+		return RecoveryDecision{Disposition: RecoveryRetrySafe, Reason: "one or more target snapshots remain; replay will forget only present targets"}, nil
 	}
 	return RecoveryDecision{Disposition: RecoveryCompleted, Result: map[string]interface{}{
 		"operation": "bulk_delete", "successful": true, "successful_count": len(results), "failed_count": 0, "backups": results,

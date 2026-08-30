@@ -52,7 +52,7 @@ func (re *RequestError) Abort(c *gin.Context, status int) {
 
 	// Generate the base logger instance, attaching the unique request ID and
 	// the URL that was requested.
-	event := log.WithField("request_id", reqId).WithField("url", c.Request.URL.String())
+	event := log.WithField("request_id", reqId).WithField("url", redactedRequestURL(c.Request))
 	// If there is a server present in the gin.Context stack go ahead and pull it
 	// and attach that server UUID to the logs as well so that we can see what specific
 	// server triggered this error.
@@ -91,6 +91,24 @@ func (re *RequestError) Abort(c *gin.Context, status int) {
 	// ID that was present to make things super easy on people who don't know how
 	// or cannot view the response headers (where X-Request-Id would be present).
 	c.AbortWithStatusJSON(status, gin.H{"error": re.msg, "request_id": reqId})
+}
+
+// redactedRequestURL prevents bearer-style signed URL credentials from being
+// copied into error logs. The normal access logger applies the same policy, but
+// failures take this separate path and must be safe independently.
+func redactedRequestURL(request *http.Request) string {
+	if request == nil || request.URL == nil {
+		return ""
+	}
+
+	redacted := *request.URL
+	query := redacted.Query()
+	if _, present := query["token"]; present {
+		query.Set("token", "***")
+		redacted.RawQuery = query.Encode()
+	}
+
+	return redacted.String()
 }
 
 // Cause returns the underlying error.

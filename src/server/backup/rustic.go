@@ -2,7 +2,7 @@ package backup
 
 import (
 	"archive/tar"
-	"compress/gzip"
+	"bufio"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -16,12 +16,15 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
 	"github.com/google/uuid"
+	"github.com/klauspost/pgzip"
 
 	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/internal/rustic"
@@ -31,17 +34,48 @@ import (
 
 // Constants for rustic operations
 const (
-	DefaultTimeout        = 30 * time.Minute
-	SnapshotIDPattern     = `^[a-f0-9]{8}([a-f0-9]{56})?$`
-	SnapshotSavedPattern  = `snapshot\s+([a-f0-9]{8,64})\s+successfully\s+saved`
-	TempPrefix            = "elytra-rustic-"
-	SecureFileMode        = 0600
-	SecureDirMode         = 0700
-	rusticDumpStderrLimit = 16 * 1024
+	DefaultTimeout              = 30 * time.Minute
+	defaultPruneTimeout         = 6 * time.Hour
+	defaultPruneCleanupTimeout  = time.Hour
+	s3PrunePreflightTimeout     = 30 * time.Second
+	SnapshotIDPattern           = `^[a-f0-9]{8}([a-f0-9]{56})?$`
+	SnapshotSavedPattern        = `snapshot\s+([a-f0-9]{8,64})\s+successfully\s+saved`
+	TempPrefix                  = "elytra-rustic-"
+	SecureFileMode              = 0600
+	SecureDirMode               = 0700
+	rusticDumpStderrLimit       = 16 * 1024
+	rusticDiagnosticOutputLimit = 64 * 1024
+	rusticSummaryLineLimit      = 1024 * 1024
 
 	downloadEntrySpaceAllowance int64 = 4096
 	minimumDownloadRestoreSpace int64 = 1024 * 1024
 )
+
+// pruneTimeout returns the node-local maintenance ceiling. Tests and legacy
+// configurations may construct Configuration directly instead of applying
+// struct defaults, so zero retains the production default rather than causing
+// an immediate cancellation.
+func pruneTimeout() time.Duration {
+	seconds := config.Get().System.Backups.Rustic.PruneTimeout
+	if seconds <= 0 {
+		return defaultPruneTimeout
+	}
+
+	return time.Duration(seconds) * time.Second
+}
+
+// pruneCleanupTimeout gives native S3 reclamation a fresh, bounded budget
+// after Rustic finishes. It is intentionally separate from pruneTimeout:
+// otherwise a successful long-running Rustic pass can leave only milliseconds
+// for version/delete-marker cleanup and turn success into a replay loop.
+func pruneCleanupTimeout() time.Duration {
+	seconds := config.Get().System.Backups.Rustic.PruneCleanupTimeout
+	if seconds <= 0 {
+		return defaultPruneCleanupTimeout
+	}
+
+	return time.Duration(seconds) * time.Second
+}
 
 // ErrSnapshotNotFound is returned only when the repository was reached
 // successfully and the requested snapshot does not exist. Callers must not
@@ -59,8 +93,9 @@ var ErrSnapshotIdentifierAmbiguous = errors.New("snapshot identifier is ambiguou
 var ErrInvalidSnapshotIdentifier = errors.New("invalid snapshot identifier")
 
 var (
-	snapshotIDRegex    = regexp.MustCompile(SnapshotIDPattern)
-	snapshotSavedRegex = regexp.MustCompile(SnapshotSavedPattern)
+	snapshotIDRegex            = regexp.MustCompile(SnapshotIDPattern)
+	snapshotSavedRegex         = regexp.MustCompile(SnapshotSavedPattern)
+	rusticSnapshotSummaryRegex = regexp.MustCompile(`^total: ([0-9]+) dirs, ([0-9]+) files, ([0-9]+) bytes$`)
 )
 
 // Config represents a complete rustic backup configuration
@@ -161,6 +196,26 @@ type RusticBackup struct {
 	snapshot   *Snapshot
 }
 
+// PreparedRusticDownload owns a fully restored, private staging tree that can
+// be archived without any further access to the Rustic repository. Callers
+// must close it after WriteTarGz returns so the staging tree, host-space
+// reservation, and staging ownership lease are released.
+//
+// Keeping this ownership separate from RusticBackup lets the HTTP layer close
+// the repository and release its per-server repository lease before a slow
+// client starts consuming the tar.gz stream.
+type PreparedRusticDownload struct {
+	mu                  sync.Mutex
+	sourceDir           string
+	stagingRoot         string
+	stageDir            string
+	releaseReservation  func()
+	releaseStagingLease func()
+	logger              *log.Entry
+	closed              bool
+	cleanupErr          error
+}
+
 // rusticArchiveStreamer is implemented by rustic repositories that can dump a
 // snapshot directly to a tar.gz stream. It deliberately remains separate from
 // Repository: maintenance-only repository users do not need to implement a
@@ -169,25 +224,38 @@ type rusticArchiveStreamer interface {
 	streamSnapshotTarGz(context.Context, string, io.Writer) error
 }
 
+// rusticRestoreMetadataReader is implemented by Rustic repositories that can
+// calculate logical restore requirements for historical snapshots whose JSON
+// summary is absent or incomplete. Keeping this separate from Repository lets
+// test and alternate implementations fail closed without inventing metadata.
+type rusticRestoreMetadataReader interface {
+	snapshotRestoreMetadata(context.Context, string, string) (int64, int64, error)
+}
+
+// SnapshotSummaryInfo is deliberately presence-aware. Historical Rustic
+// versions and partially written metadata can omit individual summary fields;
+// a missing total must never be confused with a real zero-byte snapshot.
+type SnapshotSummaryInfo struct {
+	DataAdded           *int64 `json:"data_added"`
+	DataAddedPacked     *int64 `json:"data_added_packed"`
+	TotalBytesProcessed *int64 `json:"total_bytes_processed"`
+	TotalFilesProcessed *int64 `json:"total_files_processed"`
+	TotalDirsProcessed  *int64 `json:"total_dirs_processed"`
+}
+
 // SnapshotInfo represents detailed snapshot metadata from rustic JSON output
 type SnapshotInfo struct {
-	ID             string    `json:"id"`
-	Time           time.Time `json:"time"`
-	ProgramVersion string    `json:"program_version"`
-	Tree           string    `json:"tree"`
-	Paths          []string  `json:"paths"`
-	Hostname       string    `json:"hostname"`
-	Username       string    `json:"username"`
-	UID            int       `json:"uid"`
-	GID            int       `json:"gid"`
-	Tags           []string  `json:"tags,omitempty"`
-	Summary        *struct {
-		DataAdded           int64 `json:"data_added"`
-		DataAddedPacked     int64 `json:"data_added_packed"`
-		TotalBytesProcessed int64 `json:"total_bytes_processed"`
-		TotalFilesProcessed int64 `json:"total_files_processed"`
-		TotalDirsProcessed  int64 `json:"total_dirs_processed"`
-	} `json:"summary,omitempty"`
+	ID             string               `json:"id"`
+	Time           time.Time            `json:"time"`
+	ProgramVersion string               `json:"program_version"`
+	Tree           string               `json:"tree"`
+	Paths          []string             `json:"paths"`
+	Hostname       string               `json:"hostname"`
+	Username       string               `json:"username"`
+	UID            int                  `json:"uid"`
+	GID            int                  `json:"gid"`
+	Tags           []string             `json:"tags,omitempty"`
+	Summary        *SnapshotSummaryInfo `json:"summary,omitempty"`
 }
 
 // === FACTORY FUNCTIONS ===
@@ -571,71 +639,147 @@ func (r *RusticBackup) CanDownload() bool {
 	return r.snapshot != nil && r.snapshot.ID != ""
 }
 
-// DownloadTarGz restores the snapshot to a private temporary directory before
-// writing a tar.gz archive to the client. This intentionally uses Rustic's
-// restore command instead of its dump stream: restore has proven to be the more
-// reliable compatibility path for repositories created by older Rustic builds.
-// The temporary restore is removed on every return path.
-func (r *RusticBackup) DownloadTarGz(ctx context.Context, writer io.Writer) error {
+// PrepareDownload restores the snapshot to a private temporary directory and
+// returns a disk-backed download that no longer needs the Rustic repository.
+// This intentionally uses Rustic's restore command instead of its dump stream:
+// restore has proven to be the more reliable compatibility path for
+// repositories created by older Rustic builds.
+//
+// The caller must close the returned download. It is then safe to close this
+// RusticBackup and release its repository lease before calling WriteTarGz.
+func (r *RusticBackup) PrepareDownload(ctx context.Context) (*PreparedRusticDownload, error) {
 	if !r.CanDownload() {
-		return errors.New("backup cannot be downloaded")
+		return nil, errors.New("backup cannot be downloaded")
 	}
 	if ctx == nil {
-		return errors.New("download context is required")
-	}
-	if writer == nil {
-		return errors.New("download writer is required")
+		return nil, errors.New("download context is required")
 	}
 	if r.repository == nil {
-		return errors.New("backup repository is closed")
+		return nil, errors.New("backup repository is closed")
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if len(r.snapshot.Paths) != 1 {
-		return errors.New("snapshot does not contain exactly one source path")
+		return nil, errors.New("snapshot does not contain exactly one source path")
 	}
 
 	// Apply the same strict metadata validation used by the streaming restore
 	// path before creating anything or invoking Rustic.
 	if _, err := rusticDumpTarget(r.snapshot.ID, r.snapshot.Paths[0]); err != nil {
-		return err
+		return nil, err
 	}
 
-	tempBase := config.Get().System.TmpDirectory
-	if tempBase == "" {
-		tempBase = os.TempDir()
-	}
-	if err := os.MkdirAll(tempBase, SecureDirMode); err != nil {
-		return errors.Wrap(err, "failed to create backup download staging directory")
-	}
-	restoreBytes, restoreEntries, err := downloadRestoreReservation(r.snapshot)
+	restoreBytes, restoreEntries, err := r.resolveDownloadRestoreReservation(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	releaseReservation, err := filesystem.ReserveRestoreSpace(tempBase, restoreBytes, restoreEntries)
+	releaseStagingLease := acquireDownloadStagingLease()
+	stagingRoot, stagingOwner, err := prepareDownloadStagingRoot()
 	if err != nil {
-		return errors.Wrap(err, "cannot stage backup download")
+		releaseStagingLease()
+		return nil, errors.Wrap(err, "failed to prepare backup download staging directory")
 	}
-	tempDir, err := os.MkdirTemp(tempBase, TempPrefix+"download-")
+	releaseReservation, err := filesystem.ReserveRestoreSpace(stagingRoot, restoreBytes, restoreEntries)
+	if err != nil {
+		releaseStagingLease()
+		return nil, errors.Wrap(err, "cannot stage backup download")
+	}
+	stageDir, tempDir, err := createDownloadStage(stagingRoot, stagingOwner)
 	if err != nil {
 		releaseReservation()
-		return errors.Wrap(err, "failed to create temporary backup restore directory")
+		releaseStagingLease()
+		return nil, errors.Wrap(err, "failed to create temporary backup restore directory")
 	}
-	defer func() {
-		if cleanupErr := os.RemoveAll(tempDir); cleanupErr != nil {
-			r.log().WithError(cleanupErr).Warn("failed to remove temporary backup download restore")
-		}
-		releaseReservation()
-	}()
+	prepared := &PreparedRusticDownload{
+		sourceDir:           tempDir,
+		stagingRoot:         stagingRoot,
+		stageDir:            stageDir,
+		releaseReservation:  releaseReservation,
+		releaseStagingLease: releaseStagingLease,
+		logger:              r.log(),
+	}
+	runtime.SetFinalizer(prepared, (*PreparedRusticDownload).finalize)
 
 	if err := r.repository.RestoreSnapshot(ctx, r.snapshot.ID, tempDir, r.snapshot.Paths[0]); err != nil {
-		return errors.Wrap(err, "failed to restore snapshot for download")
+		_ = prepared.Close()
+		return nil, errors.Wrap(err, "failed to restore snapshot for download")
 	}
 	if err := ctx.Err(); err != nil {
+		_ = prepared.Close()
+		return nil, err
+	}
+	return prepared, nil
+}
+
+// WriteTarGz archives the already-restored staging tree. It performs no
+// repository access and may therefore run after the RusticBackup is closed.
+// A concurrent Close waits for the active archive write to return before it
+// removes the staging tree.
+func (d *PreparedRusticDownload) WriteTarGz(ctx context.Context, writer io.Writer) error {
+	if d == nil {
+		return errors.New("prepared download is required")
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed || d.sourceDir == "" {
+		return errors.New("prepared download is closed")
+	}
+	return createTarGzArchive(ctx, d.sourceDir, writer)
+}
+
+// Close removes the restored staging tree and releases all of its host-space
+// accounting. It is safe to call more than once.
+func (d *PreparedRusticDownload) Close() error {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return d.cleanupErr
+	}
+	d.closed = true
+	runtime.SetFinalizer(d, nil)
+
+	if d.stageDir != "" {
+		d.cleanupErr = removeDownloadStage(d.stagingRoot, d.stageDir)
+		if d.cleanupErr != nil && d.logger != nil {
+			d.logger.WithError(d.cleanupErr).Warn("failed to remove temporary backup download restore")
+		}
+	}
+	if d.releaseReservation != nil {
+		d.releaseReservation()
+		d.releaseReservation = nil
+	}
+	if d.releaseStagingLease != nil {
+		d.releaseStagingLease()
+		d.releaseStagingLease = nil
+	}
+	d.sourceDir = ""
+	return d.cleanupErr
+}
+
+func (d *PreparedRusticDownload) finalize() {
+	if d.logger != nil {
+		d.logger.Warn("finalizer cleaning up prepared backup download - Close() was not called")
+	}
+	_ = d.Close()
+}
+
+// DownloadTarGz is the compatibility helper for non-HTTP callers. HTTP
+// downloads use PrepareDownload directly so repository resources can be
+// released before the client delivery begins.
+func (r *RusticBackup) DownloadTarGz(ctx context.Context, writer io.Writer) error {
+	if writer == nil {
+		return errors.New("download writer is required")
+	}
+	prepared, err := r.PrepareDownload(ctx)
+	if err != nil {
 		return err
 	}
-	return createTarGzArchive(ctx, tempDir, writer)
+	defer prepared.Close()
+	return prepared.WriteTarGz(ctx, writer)
 }
 
 // Close cleans up resources
@@ -663,6 +807,33 @@ func (r *RusticBackup) finalize() {
 // a conservative host-space reservation. File payload bytes alone are not
 // sufficient because directories and small files each consume filesystem
 // metadata and at least one allocation unit.
+func (r *RusticBackup) resolveDownloadRestoreReservation(ctx context.Context) (int64, uint64, error) {
+	if r.snapshot == nil {
+		return 0, 0, errors.New("snapshot does not include restore-size metadata required for a safe download")
+	}
+	if r.snapshot.RestoreMetadataKnown {
+		return downloadRestoreReservation(r.snapshot)
+	}
+
+	reader, ok := r.repository.(rusticRestoreMetadataReader)
+	if !ok {
+		return 0, 0, errors.New("snapshot does not include complete restore-size metadata and the repository cannot calculate it safely")
+	}
+	restoreBytes, restoreEntries, err := reader.snapshotRestoreMetadata(ctx, r.snapshot.ID, r.snapshot.Paths[0])
+	if err != nil {
+		return 0, 0, errors.Wrap(err, "snapshot summary is incomplete and Rustic could not safely calculate restore-size metadata; run an integrity check and retry")
+	}
+
+	// Do not mutate shared snapshot metadata here. A RusticBackup is normally
+	// request-scoped, but calculating against a temporary value also keeps this
+	// path race-free if a caller attempts concurrent downloads.
+	return downloadRestoreReservation(&Snapshot{
+		RestoreBytes:         restoreBytes,
+		RestoreEntries:       restoreEntries,
+		RestoreMetadataKnown: true,
+	})
+}
+
 func downloadRestoreReservation(snapshot *Snapshot) (int64, uint64, error) {
 	if snapshot == nil || !snapshot.RestoreMetadataKnown {
 		return 0, 0, errors.New("snapshot does not include restore-size metadata required for a safe download")
@@ -688,9 +859,67 @@ func downloadRestoreReservation(snapshot *Snapshot) (int64, uint64, error) {
 	return requiredBytes, uint64(entries), nil
 }
 
+// snapshotFromInfo applies one metadata interpretation for local and S3
+// repositories. Only a complete, non-negative set of logical restore totals is
+// accepted. Incomplete historical summaries are resolved lazily via `rustic
+// ls --summary --recursive` immediately before a download is staged.
+func snapshotFromInfo(info SnapshotInfo) *Snapshot {
+	size := int64(1024)
+	if info.Summary != nil && info.Summary.DataAdded != nil && *info.Summary.DataAdded > 0 {
+		size = *info.Summary.DataAdded
+	}
+	restoreBytes, restoreEntries, restoreMetadataKnown := snapshotRestoreMetadataFromSummary(info.Summary)
+	tags := parseTags(info.Tags)
+
+	return &Snapshot{
+		ID:                   info.ID,
+		BackupUUID:           tags["backup_uuid"],
+		Size:                 size,
+		CreatedAt:            info.Time,
+		Tags:                 tags,
+		Paths:                info.Paths,
+		RestoreBytes:         restoreBytes,
+		RestoreEntries:       restoreEntries,
+		RestoreMetadataKnown: restoreMetadataKnown,
+	}
+}
+
+func snapshotRestoreMetadataFromSummary(summary *SnapshotSummaryInfo) (int64, int64, bool) {
+	if summary == nil || summary.TotalBytesProcessed == nil || summary.TotalFilesProcessed == nil || summary.TotalDirsProcessed == nil {
+		return 0, 0, false
+	}
+	bytes := *summary.TotalBytesProcessed
+	files := *summary.TotalFilesProcessed
+	dirs := *summary.TotalDirsProcessed
+	if bytes < 0 || files < 0 || dirs < 0 || files > math.MaxInt64-dirs {
+		return 0, 0, false
+	}
+	return bytes, files + dirs, true
+}
+
 // createTarGzArchive writes sourceDir as a gzip-compressed tar archive without
 // materializing a second archive file. sourceDir itself is omitted so archive
 // entries are rooted at the restored server filesystem.
+func backupDownloadCompressionLevel(configured string) int {
+	switch configured {
+	case "none":
+		return pgzip.NoCompression
+	case "best_compression":
+		return pgzip.BestCompression
+	default:
+		return pgzip.BestSpeed
+	}
+}
+
+func backupDownloadCompressionConcurrency(maxProcs int) int {
+	if maxProcs < 1 {
+		return 1
+	}
+	// Keep browser downloads from monopolizing large production nodes while
+	// still allowing gzip to use enough cores to avoid becoming the bottleneck.
+	return min(maxProcs, 8)
+}
+
 func createTarGzArchive(ctx context.Context, sourceDir string, writer io.Writer) error {
 	if ctx == nil {
 		return errors.New("archive context is required")
@@ -710,7 +939,14 @@ func createTarGzArchive(ctx context.Context, sourceDir string, writer io.Writer)
 		return errors.New("backup restore source must be a real directory")
 	}
 
-	gzipWriter := gzip.NewWriter(writer)
+	gzipWriter, err := pgzip.NewWriterLevel(writer, backupDownloadCompressionLevel(config.Get().System.Backups.CompressionLevel))
+	if err != nil {
+		return errors.Wrap(err, "failed to initialize backup archive compression")
+	}
+	if err := gzipWriter.SetConcurrency(1<<20, backupDownloadCompressionConcurrency(runtime.GOMAXPROCS(0))); err != nil {
+		_ = gzipWriter.Close()
+		return errors.Wrap(err, "failed to configure backup archive compression")
+	}
 	tarWriter := tar.NewWriter(gzipWriter)
 	copyBuffer := make([]byte, 128*1024)
 	walkErr := filepath.Walk(root, func(path string, info fs.FileInfo, walkErr error) error {
@@ -832,29 +1068,123 @@ func buildCheckArgs(opts CheckOptions) ([]string, string) {
 // the caller can persist the result regardless of outcome.
 func runCheckCommand(cmd *exec.Cmd, mode string, logger *log.Entry) *CheckResult {
 	started := time.Now()
-	output, err := cmd.CombinedOutput()
+	output, err := runRusticWithBoundedDiagnostics(cmd)
 	if err == nil {
 		return &CheckResult{OK: true, Mode: mode, CheckedAt: started}
 	}
-	msg := summarizeCheckFailure(string(output), err)
+	msg := summarizeCheckFailure(output, err)
 	logger.WithFields(log.Fields{"mode": mode, "summary": msg}).Error("rustic check failed")
 	return &CheckResult{OK: false, Mode: mode, Error: msg, CheckedAt: started}
+}
+
+// boundedDiagnosticCapture keeps the beginning and end of command output,
+// where Rustic normally emits its operation context and terminal failure,
+// while discarding the unbounded middle. Both stdout and stderr may write from
+// separate os/exec copy goroutines, so access is synchronized.
+type boundedDiagnosticCapture struct {
+	mu        sync.Mutex
+	prefix    []byte
+	tail      []byte
+	total     int64
+	truncated bool
+}
+
+func (b *boundedDiagnosticCapture) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	written := len(p)
+	b.total += int64(written)
+	half := rusticDiagnosticOutputLimit / 2
+	if remaining := half - len(b.prefix); remaining > 0 {
+		take := len(p)
+		if take > remaining {
+			take = remaining
+		}
+		b.prefix = append(b.prefix, p[:take]...)
+		p = p[take:]
+	}
+	if len(p) > 0 {
+		if len(p) >= half {
+			b.tail = append(b.tail[:0], p[len(p)-half:]...)
+		} else {
+			overflow := len(b.tail) + len(p) - half
+			if overflow > 0 {
+				copy(b.tail, b.tail[overflow:])
+				b.tail = b.tail[:len(b.tail)-overflow]
+			}
+			b.tail = append(b.tail, p...)
+		}
+	}
+	b.truncated = b.total > int64(rusticDiagnosticOutputLimit)
+	return written, nil
+}
+
+func (b *boundedDiagnosticCapture) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	contents := make([]byte, 0, len(b.prefix)+len(b.tail))
+	contents = append(contents, b.prefix...)
+	contents = append(contents, b.tail...)
+	return string(contents)
+}
+
+func (b *boundedDiagnosticCapture) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.prefix) + len(b.tail)
+}
+
+// runRusticWithBoundedDiagnostics consumes both output streams without ever
+// buffering more than rusticDiagnosticOutputLimit bytes. Callers must use the
+// returned text only for signature-based sanitization and must never expose or
+// log it verbatim because Rustic may include endpoints or credentials.
+func runRusticWithBoundedDiagnostics(cmd *exec.Cmd) (string, error) {
+	if cmd == nil {
+		return "", errors.New("rustic command is required")
+	}
+	var capture boundedDiagnosticCapture
+	cmd.Stdout = &capture
+	cmd.Stderr = &capture
+	err := cmd.Run()
+	return capture.String(), err
 }
 
 // summarizeCheckFailure produces a short, non-secret-bearing description of why
 // rustic check failed. Falls back to the exit error if no signature matches.
 func summarizeCheckFailure(output string, runErr error) string {
+	return summarizeRusticFailure("check", output, runErr)
+}
+
+func summarizeRusticFailure(operation, output string, runErr error) string {
+	lower := strings.ToLower(output)
 	switch {
-	case strings.Contains(output, "MAC check failed"), strings.Contains(output, "Data decryption failed"):
+	case strings.Contains(lower, "mac check failed"), strings.Contains(lower, "data decryption failed"), strings.Contains(lower, "no suitable key found"):
 		return "decryption failed (wrong password or rustic version drift)"
-	case strings.Contains(output, "pack") && strings.Contains(output, "not found"):
+	case strings.Contains(lower, "accessdenied"), strings.Contains(lower, "access denied"),
+		strings.Contains(lower, "invalidaccesskeyid"), strings.Contains(lower, "signaturedoesnotmatch"),
+		strings.Contains(lower, "status code: 401"), strings.Contains(lower, "status code: 403"):
+		return "repository authentication or authorization failed"
+	case strings.Contains(lower, "timed out"), strings.Contains(lower, "timeout"),
+		strings.Contains(lower, "connection refused"), strings.Contains(lower, "connection reset"),
+		strings.Contains(lower, "network is unreachable"), strings.Contains(lower, "dns error"),
+		strings.Contains(lower, "failed to lookup"), strings.Contains(lower, "dispatch failure"):
+		return "repository transport failed or timed out"
+	case strings.Contains(lower, "pack") && strings.Contains(lower, "not found"):
 		return "missing pack file referenced by index"
-	case strings.Contains(output, "incompatible with current rustic version"):
+	case strings.Contains(lower, "tree") && strings.Contains(lower, "not found"):
+		return "missing tree referenced by snapshot or index"
+	case strings.Contains(lower, "error loading index"), strings.Contains(lower, "loadindex returned errors"),
+		strings.Contains(lower, "index") && strings.Contains(lower, "invalid data"):
+		return "repository index is corrupt or unreadable"
+	case strings.Contains(lower, "pack") && (strings.Contains(lower, "invalid data") || strings.Contains(lower, "verification failed") || strings.Contains(lower, "decrypt")):
+		return "repository data pack failed integrity verification"
+	case strings.Contains(lower, "incompatible with current rustic version"):
 		return "repository format incompatible with current rustic binary"
-	case strings.Contains(output, "no repository") || strings.Contains(output, "No repository config file found"):
+	case strings.Contains(lower, "no repository") || strings.Contains(lower, "repository does not exist"):
 		return "repository does not exist or is unreachable"
 	default:
-		return fmt.Sprintf("rustic check exit error: %s", runErr.Error())
+		return fmt.Sprintf("rustic %s exit error: %s", operation, runErr.Error())
 	}
 }
 
@@ -988,6 +1318,20 @@ func formatTags(tags map[string]string) []string {
 	return result
 }
 
+// buildBackupArgs keeps the documented rustic backup option ordering shared by
+// every repository implementation. --custom-ignorefile is a backup option and
+// therefore must be placed before the positional source path.
+func buildBackupArgs(sourcePath string, tags map[string]string, ignoreFile string) []string {
+	args := []string{"backup"}
+	for _, tag := range formatTags(tags) {
+		args = append(args, "--tag", tag)
+	}
+	if ignoreFile != "" {
+		args = append(args, "--custom-ignorefile", ignoreFile)
+	}
+	return append(args, sourcePath)
+}
+
 // appendSnapshotTagFilter adds one comma-separated tag group. rustic treats
 // repeated --filter-tags flags as alternatives (OR), while tags within one
 // comma-separated group must all match (AND). Backup reconciliation relies on
@@ -1003,18 +1347,8 @@ func appendSnapshotTagFilter(args []string, filter map[string]string) []string {
 
 // getRusticBinary returns the path to the rustic binary
 func getRusticBinary() (string, error) {
-	// Try system PATH first
-	if path, err := rustic.GetBinaryPath(); err == nil {
-		return path, nil
-	}
-
-	// Fall back to configured path
 	cfg := config.Get().System.Backups.Rustic
-	if cfg.BinaryPath != "" {
-		return cfg.BinaryPath, nil
-	}
-
-	return "", errors.New("rustic binary not found")
+	return rustic.ResolveBinaryPath(cfg.BinaryPath)
 }
 
 // getCacheDir returns the cache directory for rustic
@@ -1053,6 +1387,87 @@ func rusticDumpTarget(snapshotID, sourcePath string) (string, error) {
 
 func rusticDumpArgs(target string) []string {
 	return []string{"--no-progress", "dump", "--archive", "targz", target}
+}
+
+func rusticSnapshotSummaryArgs(target string) []string {
+	return []string{"--no-progress", "ls", "--summary", "--recursive", target}
+}
+
+// runRusticSnapshotSummary consumes Rustic's listing as a stream and retains
+// only its final summary line. `rustic ls` emits one path per entry, so using
+// Output or CombinedOutput here would let a large repository exhaust daemon
+// memory. A per-line cap also prevents an adversarial historical filename from
+// forcing unbounded allocation.
+func runRusticSnapshotSummary(ctx context.Context, cmd *exec.Cmd) (int64, int64, error) {
+	if ctx == nil {
+		return 0, 0, errors.New("snapshot metadata context is required")
+	}
+	if cmd == nil {
+		return 0, 0, errors.New("rustic snapshot metadata command is required")
+	}
+
+	var stderr boundedStderr
+	cmd.Stderr = &stderr
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return 0, 0, errors.Wrap(err, "failed to open Rustic snapshot metadata stream")
+	}
+	if err := cmd.Start(); err != nil {
+		return 0, 0, errors.Wrap(err, "failed to start Rustic snapshot metadata scan")
+	}
+
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), rusticSummaryLineLimit)
+	lastLine := ""
+	for scanner.Scan() {
+		lastLine = scanner.Text()
+	}
+	scanErr := scanner.Err()
+	if scanErr != nil && cmd.Process != nil {
+		// The process may still be writing after the scanner rejects a line.
+		// Kill it and always Wait below so no child or pipe is leaked.
+		_ = cmd.Process.Kill()
+	}
+	waitErr := cmd.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return 0, 0, err
+	}
+	if scanErr != nil {
+		return 0, 0, errors.Wrap(scanErr, "Rustic snapshot metadata output exceeded the safe line limit")
+	}
+	if waitErr != nil {
+		return 0, 0, errors.Wrap(waitErr, summarizeRusticFailure("snapshot metadata scan", string(stderr.data), waitErr))
+	}
+
+	matches := rusticSnapshotSummaryRegex.FindStringSubmatch(lastLine)
+	if len(matches) != 4 {
+		return 0, 0, errors.New("Rustic snapshot metadata scan did not return a valid final summary")
+	}
+	dirs, err := parseRusticSummaryCount(matches[1], "directory")
+	if err != nil {
+		return 0, 0, err
+	}
+	files, err := parseRusticSummaryCount(matches[2], "file")
+	if err != nil {
+		return 0, 0, err
+	}
+	bytes, err := parseRusticSummaryCount(matches[3], "byte")
+	if err != nil {
+		return 0, 0, err
+	}
+	if files > math.MaxInt64-dirs {
+		return 0, 0, errors.New("Rustic snapshot entry total exceeds safe host-space accounting")
+	}
+	return bytes, files + dirs, nil
+}
+
+func parseRusticSummaryCount(value, field string) (int64, error) {
+	parsed, err := strconv.ParseUint(value, 10, 64)
+	if err != nil || parsed > math.MaxInt64 {
+		return 0, errors.Errorf("Rustic snapshot %s total exceeds safe host-space accounting", field)
+	}
+	return int64(parsed), nil
 }
 
 // boundedStderr captures enough rustic stderr for classification while making

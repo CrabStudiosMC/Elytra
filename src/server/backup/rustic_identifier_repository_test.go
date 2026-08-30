@@ -69,7 +69,7 @@ func TestRepositoryOperationsResolveHistoricalBackupUUIDToCanonicalSnapshot(t *t
 	}
 }
 
-func TestRepositoryBulkDeleteFailsBeforeForgetWhenAnyIdentifierDoesNotResolve(t *testing.T) {
+func TestRepositoryBulkDeleteForgetsOnlyTargetsStillPresent(t *testing.T) {
 	elytraconfig.Set(&elytraconfig.Configuration{AuthenticationToken: "identifier-resolution-test-token"})
 	canonicalID := "12345678" + strings.Repeat("a", 56)
 	snapshotsJSON := `[{"group_key":null,"snapshots":[{"id":"` + canonicalID + `"}]}]`
@@ -84,11 +84,33 @@ func TestRepositoryBulkDeleteFailsBeforeForgetWhenAnyIdentifierDoesNotResolve(t 
 				"12345678",
 				strings.Repeat("f", 64),
 			})
-			require.ErrorIs(t, err, ErrSnapshotNotFound)
+			require.NoError(t, err)
 
 			calls, readErr := os.ReadFile(callsFile)
 			require.NoError(t, readErr)
-			require.NotContains(t, string(calls), "forget", "no destructive command may run for a partially resolved batch")
+			require.Contains(t, string(calls), "forget "+canonicalID)
+			require.NotContains(t, string(calls), strings.Repeat("f", 64))
+		})
+	}
+}
+
+func TestRepositoryBulkDeleteStillFailsBeforeForgetOnAmbiguousIdentifier(t *testing.T) {
+	elytraconfig.Set(&elytraconfig.Configuration{AuthenticationToken: "identifier-resolution-test-token"})
+	prefix := "12345678"
+	snapshotsJSON := `[{"group_key":null,"snapshots":[{"id":"` + prefix + strings.Repeat("a", 56) + `"},{"id":"` + prefix + strings.Repeat("b", 56) + `"}]}]`
+
+	for _, adapter := range []string{"local", "s3"} {
+		t.Run(adapter, func(t *testing.T) {
+			callsFile := installRusticIdentifierTestBinary(t, snapshotsJSON)
+			repository := newIdentifierTestRepository(t, adapter)
+			defer repository.Close()
+
+			err := repository.DeleteSnapshots(context.Background(), []string{prefix})
+			require.ErrorIs(t, err, ErrSnapshotIdentifierAmbiguous)
+
+			calls, readErr := os.ReadFile(callsFile)
+			require.NoError(t, readErr)
+			require.NotContains(t, string(calls), "forget")
 		})
 	}
 }

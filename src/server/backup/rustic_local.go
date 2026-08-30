@@ -13,8 +13,6 @@ import (
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
-
-	serverfs "github.com/pyrohost/elytra/src/server/filesystem"
 )
 
 // LocalRepository implements Repository for local filesystem storage
@@ -145,25 +143,10 @@ func (r *LocalRepository) Info(ctx context.Context) (*RepositoryInfo, error) {
 
 // CreateSnapshot creates a new backup snapshot
 func (r *LocalRepository) CreateSnapshot(ctx context.Context, path string, tags map[string]string, ignoreFile string) (*Snapshot, error) {
-	// Build backup command
-	args := []string{"backup"}
-
-	// Add tags
-	for _, tag := range formatTags(tags) {
-		args = append(args, "--tag", tag)
-	}
-
-	// Add path
-	args = append(args, path)
-
+	args := buildBackupArgs(path, tags, ignoreFile)
 	cmd, err := r.buildCommand(ctx, args...)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to build backup command")
-	}
-
-	// Set ignore file if provided
-	if ignoreFile != "" {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("RUSTIC_IGNORE_FILE=%s", ignoreFile))
 	}
 
 	output, err := cmd.CombinedOutput()
@@ -213,32 +196,7 @@ func (r *LocalRepository) ListSnapshots(ctx context.Context, filter map[string]s
 	var snapshots []*Snapshot
 	for _, result := range results {
 		for _, info := range result.Snapshots {
-			size := int64(1024)
-			restoreBytes := int64(0)
-			restoreEntries := int64(0)
-			restoreMetadataKnown := info.Summary != nil
-			if info.Summary != nil && info.Summary.DataAdded > 0 {
-				size = info.Summary.DataAdded
-			}
-			if info.Summary != nil {
-				restoreBytes = info.Summary.TotalBytesProcessed
-				restoreEntries = info.Summary.TotalFilesProcessed + info.Summary.TotalDirsProcessed
-			}
-
-			tags := parseTags(info.Tags)
-			backupUUID := tags["backup_uuid"]
-
-			snapshots = append(snapshots, &Snapshot{
-				ID:                   info.ID,
-				BackupUUID:           backupUUID,
-				Size:                 size,
-				CreatedAt:            info.Time,
-				Tags:                 tags,
-				Paths:                info.Paths,
-				RestoreBytes:         restoreBytes,
-				RestoreEntries:       restoreEntries,
-				RestoreMetadataKnown: restoreMetadataKnown,
-			})
+			snapshots = append(snapshots, snapshotFromInfo(info))
 		}
 	}
 
@@ -304,9 +262,10 @@ func (r *LocalRepository) DeleteSnapshot(ctx context.Context, id string) error {
 }
 
 // DeleteSnapshots forgets many snapshots with a SINGLE `forget` invocation.
-// Every identifier must resolve before deletion begins; a missing or ambiguous
-// historical reference fails the entire batch rather than reporting a partial
-// delete as successful. Reuses DeleteSnapshot's 60s timeout treatment.
+// A complete authenticated listing resolves present targets to canonical IDs
+// and skips clean absences, making interrupted batches idempotent. Invalid or
+// ambiguous references still fail before Rustic receives a destructive command.
+// Reuses DeleteSnapshot's 60s timeout treatment.
 func (r *LocalRepository) DeleteSnapshots(ctx context.Context, ids []string) error {
 	// Resolve which requested IDs still exist via a single snapshots query.
 	existing, err := r.filterExistingSnapshots(ctx, ids)
@@ -348,17 +307,19 @@ func (r *LocalRepository) DeleteSnapshots(ctx context.Context, ids []string) err
 
 // filterExistingSnapshots resolves every identifier using a SINGLE
 // `snapshots --json` listing. The historical name is retained for nearby
-// callers, but resolution is strict and all-or-nothing.
+// callers; only clean absence is skipped, while malformed/ambiguous targets and
+// repository query failures remain fatal.
 func (r *LocalRepository) filterExistingSnapshots(ctx context.Context, ids []string) ([]string, error) {
 	return resolveRepositorySnapshotIDs(ctx, r, ids)
 }
 
-// Prune reclaims disk space from snapshots that have been forgotten.
-// Used by the panel's scheduled / on-demand prune to clear chunks that
-// the per-delete `forget --prune --keep-delete 1d` left behind once their
-// grace period has elapsed.
+// Prune performs one safe Rustic maintenance pass for forgotten snapshots.
+// Rustic deletion is deliberately two phase: one pass marks unreferenced
+// packs, and a later pass (after its keep-delete grace period) removes them.
+// The Panel persists and schedules that required follow-up pass.
 func (r *LocalRepository) Prune(ctx context.Context) error {
-	pruneCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	timeout := pruneTimeout()
+	pruneCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	cmd, err := r.buildCommand(pruneCtx, "prune")
@@ -369,7 +330,7 @@ func (r *LocalRepository) Prune(ctx context.Context) error {
 	if _, err := cmd.CombinedOutput(); err != nil {
 		if pruneCtx.Err() == context.DeadlineExceeded {
 			r.logger.Error("repository prune timed out")
-			return errors.New("repository prune timed out after 10 minutes")
+			return errors.Errorf("repository prune timed out after %s", timeout)
 		}
 		r.logger.WithError(err).Error("repository prune failed")
 		return errors.New("failed to prune repository")
@@ -464,8 +425,14 @@ func (r *LocalRepository) RestoreSnapshot(ctx context.Context, snapshotID string
 		return errors.Wrap(err, "failed to build restore command")
 	}
 
-	if err := cmd.Run(); err != nil {
-		return errors.Wrap(err, "restore failed")
+	output, err := runRusticWithBoundedDiagnostics(cmd)
+	if err != nil {
+		summary := summarizeRusticFailure("restore", output, err)
+		r.logger.WithFields(log.Fields{
+			"snapshot_id": snapshot.ID,
+			"summary":     summary,
+		}).Error("rustic restore command failed")
+		return errors.Errorf("local restore failed: %s", summary)
 	}
 
 	return nil
@@ -482,42 +449,28 @@ func (r *LocalRepository) streamSnapshotTarGz(ctx context.Context, target string
 	return streamRusticCommand(ctx, cmd, writer)
 }
 
+func (r *LocalRepository) snapshotRestoreMetadata(ctx context.Context, snapshotID, sourcePath string) (int64, int64, error) {
+	target, err := rusticDumpTarget(snapshotID, sourcePath)
+	if err != nil {
+		return 0, 0, err
+	}
+	cmd, err := r.buildCommand(ctx, rusticSnapshotSummaryArgs(target)...)
+	if err != nil {
+		return 0, 0, errors.Wrap(err, "failed to build Rustic snapshot metadata command")
+	}
+	return runRusticSnapshotSummary(ctx, cmd)
+}
+
 // Destroy completely removes the repository and all its data
 func (r *LocalRepository) Destroy(ctx context.Context) error {
 	r.logger.WithField("path", r.repoPath).Info("destroying local repository")
-
-	// Inspect the final path component without following it. RemoveAll removes a
-	// symlink itself rather than the directory it points at, which previously
-	// allowed cleanup to report success while the real repository (and every
-	// backup in it) remained on disk. Following an arbitrary link for recursive
-	// deletion would be unsafe, so fail closed and require the operator to repair
-	// the legacy layout explicitly.
-	info, err := os.Lstat(r.repoPath)
-	if os.IsNotExist(err) {
+	removed, err := destroyLocalRepositoryAtConfiguredRoot(ctx, r.config.ServerUUID, r.repoPath)
+	if err != nil {
+		return err
+	}
+	if !removed {
 		r.logger.Info("repository does not exist, nothing to destroy")
 		return nil
-	}
-	if err != nil {
-		return errors.Wrap(err, "failed to inspect repository directory")
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("refusing to recursively destroy a symlinked local repository")
-	}
-	if !info.IsDir() {
-		return errors.New("local repository path is not a directory")
-	}
-
-	// Remove the entire repository directory
-	if err := os.RemoveAll(r.repoPath); err != nil {
-		return errors.Wrap(err, "failed to remove repository directory")
-	}
-	if err := serverfs.FsyncDirectory(filepath.Dir(r.repoPath)); err != nil {
-		return errors.Wrap(err, "failed to persist repository removal")
-	}
-	if _, err := os.Lstat(r.repoPath); err == nil {
-		return errors.New("local repository still exists after removal")
-	} else if !os.IsNotExist(err) {
-		return errors.Wrap(err, "failed to verify repository removal")
 	}
 
 	r.logger.Info("local repository destroyed successfully")

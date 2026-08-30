@@ -879,41 +879,62 @@ func (j *BackupRestoreJob) successfulRestoreResult() map[string]interface{} {
 var _ server.RusticRestoreOperationRecorder = (*backupRestoreOperationRecorder)(nil)
 
 // BackupDeleteAllJob handles deletion of all backups and repository destruction
+const defaultBackupDeleteAllTimeout = 24 * time.Hour
+
 type BackupDeleteAllJob struct {
-	id            string
-	serverID      string
-	backups       []map[string]interface{}
-	progress      int
-	message       string
-	serverManager *server.Manager
-	client        remote.Client
+	id               string
+	serverID         string
+	backups          []map[string]interface{}
+	executionTimeout time.Duration
+	progress         int
+	message          string
+	serverManager    *server.Manager
+	client           remote.Client
 }
 
 // NewBackupDeleteAllJob creates a new delete all backups job
-func NewBackupDeleteAllJob(data map[string]interface{}, serverManager *server.Manager, client remote.Client) (Job, error) {
+func NewBackupDeleteAllJob(data map[string]interface{}, serverManager *server.Manager, client remote.Client, configuredTimeout ...time.Duration) (Job, error) {
 	serverID, ok := data["server_id"].(string)
 	if !ok || serverID == "" {
 		return nil, fmt.Errorf("server_id is required")
 	}
 
-	// Parse backups list (optional - may be empty if no backups exist)
+	// The list is optional because a repository can still exist after the last
+	// Panel row has been removed. If it is supplied, however, parse it strictly:
+	// delete-all is destructive and must never silently skip malformed or legacy
+	// rows before destroying the Rustic repositories.
 	var backups []map[string]interface{}
-	if backupsData, ok := data["backups"].([]interface{}); ok {
-		for _, b := range backupsData {
-			if backupMap, ok := b.(map[string]interface{}); ok {
-				backups = append(backups, backupMap)
+	if rawBackups, exists := data["backups"]; exists {
+		backupsData, ok := rawBackups.([]interface{})
+		if !ok {
+			return nil, fmt.Errorf("backups must be an array")
+		}
+		for index, candidate := range backupsData {
+			backupMap, ok := candidate.(map[string]interface{})
+			if !ok {
+				return nil, fmt.Errorf("backup %d must be an object", index)
 			}
+			if err := validateDeleteAllBackup(index, backupMap); err != nil {
+				return nil, err
+			}
+			backups = append(backups, backupMap)
 		}
 	}
 
+	executionTimeout := defaultBackupDeleteAllTimeout
+	if len(configuredTimeout) > 0 && configuredTimeout[0] > 0 {
+		executionTimeout = configuredTimeout[0]
+	}
+
 	return &BackupDeleteAllJob{
-		id:            uuid.New().String(),
-		serverID:      serverID,
-		backups:       backups,
-		progress:      0,
-		message:       "Delete all backups queued",
-		serverManager: serverManager,
-		client:        client,
+		id:               uuid.New().String(),
+		serverID:         serverID,
+		backups:          backups,
+		executionTimeout: executionTimeout,
+		progress:         0,
+		message:          "Delete all backups queued",
+		serverManager:    serverManager,
+		client:           client,
 	}, nil
 }
 
@@ -936,10 +957,46 @@ func (j *BackupDeleteAllJob) Validate() error {
 	if j.serverID == "" {
 		return fmt.Errorf("server_id is required")
 	}
+	for index, candidate := range j.backups {
+		if err := validateDeleteAllBackup(index, candidate); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateDeleteAllBackup(index int, candidate map[string]interface{}) error {
+	backupUUID, ok := candidate["uuid"].(string)
+	if !ok || backupUUID == "" {
+		return fmt.Errorf("uuid is required for backup %d", index)
+	}
+
+	adapter, ok := candidate["adapter"].(string)
+	if !ok || !validRusticAdapter(adapter) {
+		return fmt.Errorf("unsupported adapter for backup %d: %q", index, adapter)
+	}
+
+	// Snapshot identity is intentionally not a delete-all prerequisite. The
+	// authoritative operation never passes individual IDs to Rustic; it purges
+	// the validated server-scoped repository prefixes. Historical Panel rows can
+	// therefore carry a legacy/malformed/null snapshot_id without stranding the
+	// repository. Single and bulk deletion remain strict about identifiers.
+
 	return nil
 }
 
 func (j *BackupDeleteAllJob) Execute(ctx context.Context, reporter ProgressReporter) (interface{}, error) {
+	if err := j.Validate(); err != nil {
+		return nil, err
+	}
+	timeout := j.executionTimeout
+	if timeout <= 0 {
+		timeout = defaultBackupDeleteAllTimeout
+	}
+	executionCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ctx = executionCtx
+
 	logger := log.WithFields(log.Fields{
 		"job_id":       j.id,
 		"server_id":    j.serverID,
@@ -971,6 +1028,9 @@ func (j *BackupDeleteAllJob) Execute(ctx context.Context, reporter ProgressRepor
 			_ = repository.repo.Close()
 		}
 	}()
+	if err := validateDeleteAllRepositoryCoverage(j.backups, repositories); err != nil {
+		return nil, err
+	}
 
 	durable, err := requireDurableOperationReporter(reporter)
 	if err != nil {
@@ -991,65 +1051,18 @@ func (j *BackupDeleteAllJob) Execute(ctx context.Context, reporter ProgressRepor
 
 	deletedCount := 0
 	failedCount := 0
-	repositoriesByAdapter := make(map[string]backup.Repository, len(repositories))
-	for _, repository := range repositories {
-		repositoriesByAdapter[repository.evidence.Adapter] = repository.repo
-	}
-
-	// Delete individual snapshot references first. Repository.DeleteSnapshot is
-	// idempotent and distinguishes a clean absence from repository access errors.
-	if len(j.backups) > 0 {
-		reporter.ReportProgress(10, fmt.Sprintf("Deleting %d backup files...", len(j.backups)))
-		logger.WithField("backup_count", len(j.backups)).Info("starting individual backup deletion")
-
-		for i, backupData := range j.backups {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			backupUUID, _ := backupData["uuid"].(string)
-			adapter, _ := backupData["adapter"].(string)
-			snapshotID, _ := backupData["snapshot_id"].(string)
-
-			progress := 10 + (40 * (i + 1) / len(j.backups))
-			reporter.ReportProgress(progress, fmt.Sprintf("Deleting backup %d of %d...", i+1, len(j.backups)))
-
-			backupLogger := logger.WithFields(log.Fields{
-				"backup_uuid": backupUUID,
-				"adapter":     adapter,
-			})
-
-			if backup.AdapterType(adapter) != backup.RusticLocalAdapter && backup.AdapterType(adapter) != backup.RusticS3Adapter {
-				backupLogger.Warn("unsupported adapter type, skipping")
-				failedCount++
-				continue
-			}
-			var deleteErr error
-			if snapshotID != "" {
-				if repository := repositoriesByAdapter[adapter]; repository != nil {
-					deleteErr = repository.DeleteSnapshot(ctx, snapshotID)
-				}
-			}
-
-			if deleteErr != nil {
-				backupLogger.WithError(deleteErr).Warn("failed to delete backup, continuing")
-				failedCount++
-			} else {
-				backupLogger.Info("backup deleted successfully")
-				deletedCount++
-			}
-		}
-	}
-
-	reporter.ReportProgress(70, "Destroying repositories...")
+	reporter.ReportProgress(15, "Permanently purging repository objects...")
 
 	// Destroy all found repositories - MUST succeed for job to be successful
 	destroyedRepos := 0
 	var destroyErrors []error
 
-	for _, repoStruct := range repositories {
+	for index, repoStruct := range repositories {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, errors.Errorf("delete-all timed out or was cancelled before repository purge completed: %v", err)
 		}
+		progress := 15 + (70 * index / max(len(repositories), 1))
+		reporter.ReportProgress(progress, fmt.Sprintf("Purging %s repository...", repoStruct.backupType))
 		logger.WithField("backup_type", repoStruct.backupType).Info("destroying repository")
 
 		if err := repoStruct.repo.Destroy(ctx); err != nil {
@@ -1083,11 +1096,16 @@ func (j *BackupDeleteAllJob) Execute(ctx context.Context, reporter ProgressRepor
 			errorMsg += err.Error()
 		}
 
-		return map[string]interface{}{
+		result := map[string]interface{}{
 			"deleted": false, "backup_count": len(j.backups), "deleted_count": deletedCount, "failed_count": failedCount,
 			"repository_count": len(repositories), "destroyed_repos": destroyedRepos, "successful": false,
-		}, errors.New(errorMsg)
+		}
+		if ctx.Err() == context.DeadlineExceeded {
+			return result, errors.Errorf("delete-all exceeded its %s deadline while purging repositories; repository deletion may be partial and will be recovered safely: %s", timeout, errorMsg)
+		}
+		return result, errors.New(errorMsg)
 	}
+	deletedCount = len(j.backups)
 
 	result := map[string]interface{}{
 		"deleted":          true,
@@ -1109,9 +1127,34 @@ func (j *BackupDeleteAllJob) Execute(ctx context.Context, reporter ProgressRepor
 	return result, nil
 }
 
+func validateDeleteAllRepositoryCoverage(backups []map[string]interface{}, repositories []deleteAllRepository) error {
+	// The Panel always exposes at least the node's current Rustic adapter, even
+	// when it has no live backup rows. Reaching this point with no repository
+	// therefore means configuration discovery failed; reporting success would
+	// falsely claim an orphaned repository had been purged.
+	if len(repositories) == 0 {
+		return errors.New("refusing delete-all: no Rustic repository is configured for this server")
+	}
+	if len(backups) == 0 {
+		return nil
+	}
+	configured := make(map[string]struct{}, len(repositories))
+	for _, repository := range repositories {
+		configured[repository.evidence.Adapter] = struct{}{}
+	}
+	for _, candidate := range backups {
+		adapter, _ := candidate["adapter"].(string)
+		if _, ok := configured[adapter]; !ok {
+			return errors.Errorf("refusing delete-all: %s backups exist but that repository is not configured on this node", adapter)
+		}
+	}
+	return nil
+}
+
 // BackupPruneJob reclaims storage from rustic repositories. Per-delete
-// `forget --prune --keep-delete 1d` leaves chunks on disk for a grace
-// period; this job runs a standalone `rustic prune` to clean them up.
+// Snapshot deletion only runs `forget`. This job performs one safe standalone
+// `rustic prune` pass; the Panel schedules the required second pass after
+// Rustic's keep-delete grace period.
 type BackupPruneJob struct {
 	id            string
 	serverID      string
@@ -1480,6 +1523,7 @@ func (j *BackupBulkDeleteJob) Execute(ctx context.Context, reporter ProgressRepo
 	type repositorySizeCheck struct {
 		repository backup.Repository
 		logger     *log.Entry
+		adapter    string
 	}
 	repositoriesForSize := make([]repositorySizeCheck, 0, len(j.groups))
 	defer func() {
@@ -1549,7 +1593,11 @@ func (j *BackupBulkDeleteJob) Execute(ctx context.Context, reporter ProgressRepo
 
 		// Repository size is optional and deliberately deferred until the durable
 		// operation result has been persisted below.
-		repositoriesForSize = append(repositoriesForSize, repositorySizeCheck{repository: repository, logger: groupLogger})
+		repositoriesForSize = append(repositoriesForSize, repositorySizeCheck{
+			repository: repository,
+			logger:     groupLogger,
+			adapter:    group.adapterType,
+		})
 	}
 
 	// The job manager spreads this result map into both the panel completion
@@ -1570,6 +1618,7 @@ func (j *BackupBulkDeleteJob) Execute(ctx context.Context, reporter ProgressRepo
 		return nil, errors.Wrap(err, "failed to persist bulk deletion result")
 	}
 
+	repositorySizes := make(map[string]int64, len(repositoriesForSize))
 	for _, candidate := range repositoriesForSize {
 		sizeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		repoSize, sizeErr := candidate.repository.GetRepositorySize(sizeCtx)
@@ -1577,8 +1626,17 @@ func (j *BackupBulkDeleteJob) Execute(ctx context.Context, reporter ProgressRepo
 		if sizeErr != nil {
 			candidate.logger.WithError(sizeErr).Warn("failed to get repository size after bulk delete")
 		} else {
+			repositorySizes[candidate.adapter] = repoSize
 			candidate.logger.WithField("repository_size_bytes", repoSize).Info("repository size retrieved after bulk delete")
 		}
+	}
+	if len(repositorySizes) > 0 {
+		// A bulk delete can span both Rustic adapters. Report sizes by adapter so
+		// the Panel never overwrites one repository's accounting with the last
+		// repository observed. This metadata is intentionally collected after the
+		// durable mutation commit: a size-query failure cannot make a completed
+		// deletion ambiguous or unsafe to recover.
+		result["repository_sizes"] = repositorySizes
 	}
 
 	reporter.ReportProgress(100, fmt.Sprintf("Bulk delete complete: %d succeeded, %d failed", successfulCount, failedCount))
@@ -2025,6 +2083,19 @@ func (j *BackupBulkDeleteJob) RecoverOperation(ctx context.Context, checkpoint *
 			return RecoveryDecision{}, errors.Wrap(queryErr, "failed to query repository during bulk recovery")
 		}
 		observed := make(map[string]bool)
+		// Populate an explicit clean-absence observation for every persisted
+		// target. Reconciliation rejects a missing key, so a partial/broken query
+		// can never be confused with an absent snapshot.
+		for _, candidateGroup := range evidence.Groups {
+			if candidateGroup.Adapter != group.Adapter {
+				continue
+			}
+			for _, item := range candidateGroup.Backups {
+				if item.SnapshotID != "" {
+					observed[item.SnapshotID] = false
+				}
+			}
+		}
 		if exists {
 			snapshots, listErr := repository.ListSnapshots(ctx, nil)
 			if listErr != nil {

@@ -1,7 +1,3 @@
-// note: a lot of this logic is duplicated and flakey, but it works! I need to
-// completely rewrite this from scratch now that I know all the intricies of rustic
-// but oh my god it was a fucking journey to get here - ellie
-
 package backup
 
 import (
@@ -248,25 +244,10 @@ func (r *S3Repository) Info(ctx context.Context) (*RepositoryInfo, error) {
 
 // CreateSnapshot creates a new backup snapshot
 func (r *S3Repository) CreateSnapshot(ctx context.Context, path string, tags map[string]string, ignoreFile string) (*Snapshot, error) {
-	// Build backup command
-	args := []string{"backup"}
-
-	// Add tags
-	for _, tag := range formatTags(tags) {
-		args = append(args, "--tag", tag)
-	}
-
-	// Add path
-	args = append(args, path)
-
+	args := buildBackupArgs(path, tags, ignoreFile)
 	cmd, err := r.buildCommand(ctx, args...)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to build backup command")
-	}
-
-	// Set ignore file if provided
-	if ignoreFile != "" {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("RUSTIC_IGNORE_FILE=%s", ignoreFile))
 	}
 
 	output, err := cmd.CombinedOutput()
@@ -327,32 +308,7 @@ func (r *S3Repository) ListSnapshots(ctx context.Context, filter map[string]stri
 	var snapshots []*Snapshot
 	for _, result := range results {
 		for _, info := range result.Snapshots {
-			size := int64(1024)
-			restoreBytes := int64(0)
-			restoreEntries := int64(0)
-			restoreMetadataKnown := info.Summary != nil
-			if info.Summary != nil && info.Summary.DataAdded > 0 {
-				size = info.Summary.DataAdded
-			}
-			if info.Summary != nil {
-				restoreBytes = info.Summary.TotalBytesProcessed
-				restoreEntries = info.Summary.TotalFilesProcessed + info.Summary.TotalDirsProcessed
-			}
-
-			tags := parseTags(info.Tags)
-			backupUUID := tags["backup_uuid"]
-
-			snapshots = append(snapshots, &Snapshot{
-				ID:                   info.ID,
-				BackupUUID:           backupUUID,
-				Size:                 size,
-				CreatedAt:            info.Time,
-				Tags:                 tags,
-				Paths:                info.Paths,
-				RestoreBytes:         restoreBytes,
-				RestoreEntries:       restoreEntries,
-				RestoreMetadataKnown: restoreMetadataKnown,
-			})
+			snapshots = append(snapshots, snapshotFromInfo(info))
 		}
 	}
 
@@ -489,10 +445,10 @@ func (r *S3Repository) deleteSnapshotWithTimeout(ctx context.Context, id string,
 }
 
 // DeleteSnapshots forgets many snapshots with a SINGLE `forget` invocation.
-// Every identifier must resolve before deletion begins; a missing or ambiguous
-// historical reference fails the entire batch rather than reporting a partial
-// delete as successful. The forget itself reuses DeleteSnapshot's retry and
-// timeout treatment.
+// A complete authenticated listing resolves present targets to canonical IDs
+// and skips clean absences, making interrupted batches idempotent. Invalid or
+// ambiguous references still fail before Rustic receives a destructive command.
+// The forget itself reuses DeleteSnapshot's retry and timeout treatment.
 func (r *S3Repository) DeleteSnapshots(ctx context.Context, ids []string) error {
 	// Resolve which requested IDs still exist via a single snapshots query.
 	existing, err := r.filterExistingSnapshots(ctx, ids)
@@ -504,9 +460,9 @@ func (r *S3Repository) DeleteSnapshots(ctx context.Context, ids []string) error 
 		return nil
 	}
 
-	// Try the batched forget+prune up to 3 times with 3-minute timeouts.
-	// Pruning requires scanning the repository and deleting unreferenced S3
-	// blobs which can take time; mirrors DeleteSnapshot's retry treatment.
+	// Try the metadata-only batched forget up to 3 times with 3-minute timeouts.
+	// Mirrors DeleteSnapshot's retry treatment; storage reclamation is handled
+	// separately by the durable prune job.
 	maxRetries := 3
 	timeout := 3 * time.Minute
 
@@ -516,7 +472,7 @@ func (r *S3Repository) DeleteSnapshots(ctx context.Context, ids []string) error 
 			"attempt":        attempt,
 			"max_retries":    maxRetries,
 			"timeout":        timeout,
-		}).Info("attempting batched S3 snapshot deletion with pruning")
+		}).Info("attempting batched S3 snapshot deletion")
 
 		err := r.deleteSnapshotsWithTimeout(ctx, existing, timeout)
 		if err == nil {
@@ -548,14 +504,15 @@ func (r *S3Repository) DeleteSnapshots(ctx context.Context, ids []string) error 
 
 // filterExistingSnapshots resolves every identifier using a SINGLE
 // `snapshots --json` listing. The historical name is retained for nearby
-// callers, but resolution is strict and all-or-nothing.
+// callers; only clean absence is skipped, while malformed/ambiguous targets and
+// repository query failures remain fatal.
 func (r *S3Repository) filterExistingSnapshots(ctx context.Context, ids []string) ([]string, error) {
 	return resolveRepositorySnapshotIDs(ctx, r, ids)
 }
 
 // deleteSnapshotsWithTimeout performs a single batched deletion attempt with
 // the specified timeout. Mirrors deleteSnapshotWithTimeout but passes multiple
-// snapshot IDs so rustic runs the repack ONCE after forgetting all of them.
+// snapshot IDs to one metadata-only forget command.
 func (r *S3Repository) deleteSnapshotsWithTimeout(ctx context.Context, ids []string, timeout time.Duration) error {
 	deleteCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -601,21 +558,47 @@ func (r *S3Repository) deleteSnapshotsWithTimeout(ctx context.Context, ids []str
 	}
 }
 
-// Prune reclaims space from snapshots that were forgotten by previous
-// `forget --prune --keep-delete 1d` calls but whose chunks are still on the
-// bucket. Uses a longer timeout than local because S3 prune is network-bound.
+// Prune performs one safe Rustic maintenance pass for forgotten snapshots.
+// Rustic deletion is deliberately two phase: one pass marks unreferenced
+// packs, and a later pass (after its keep-delete grace period) removes them.
+// The Panel persists and schedules that required follow-up pass. If bucket
+// versioning is enabled, the native cleanup also permanently removes versions
+// hidden behind delete markers so a successful prune really reclaims storage.
 func (r *S3Repository) Prune(ctx context.Context) error {
-	pruneCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
+	timeout := pruneTimeout()
+	pruneCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+
+	// Compatibility root selection is read-only but must happen first: legacy
+	// repositories can live under a different IAM-scoped prefix than the newly
+	// configured root. Probe the exact repository Rustic will actually prune.
+	if err := r.ensureRepositoryRoot(pruneCtx); err != nil {
+		return errors.Wrap(err, "failed to resolve S3 repository before prune permission preflight")
+	}
+
+	// Fail before Rustic mutates repository metadata when a deployment still
+	// uses the older, narrower IAM policy. These read-only probes are separately
+	// bounded so an unavailable provider cannot consume the six-hour prune
+	// budget without ever starting Rustic. The observed versioning state is
+	// reused by post-prune cleanup.
+	preflightCtx, preflightCancel := context.WithTimeout(pruneCtx, s3PrunePreflightTimeout)
+	preflight, err := r.inspectS3PruneCapabilities(preflightCtx)
+	preflightCancel()
+	if err != nil {
+		return errors.Wrap(err, "S3 prune permission preflight failed before repository mutation")
+	}
 
 	cmd, err := r.buildCommand(pruneCtx, "prune")
 	if err != nil {
 		return errors.Wrap(err, "failed to build prune command")
 	}
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	// Prune output is not consumed. Discard it instead of retaining an
+	// attacker/provider-controlled stream in RAM for a potentially multi-hour
+	// command. Exit failures are deliberately reported without raw Rustic
+	// diagnostics because profiles may contain repository credentials.
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
 
 	if err := cmd.Start(); err != nil {
 		return errors.Wrap(err, "failed to start prune command")
@@ -628,9 +611,29 @@ func (r *S3Repository) Prune(ctx context.Context) error {
 
 	select {
 	case err := <-done:
+		// Rustic no longer needs its timeout context. Native S3 cleanup receives
+		// a fresh budget below, still bounded by the caller's parent context.
+		cancel()
 		if err != nil {
 			r.logger.WithError(err).Error("repository prune failed")
 			return errors.New("failed to prune repository")
+		}
+		cleanupTimeout := pruneCleanupTimeout()
+		cleanupCtx, cleanupCancel := context.WithTimeout(ctx, cleanupTimeout)
+		defer cleanupCancel()
+		if err := r.purgePrunedObjectVersionsWithState(cleanupCtx, preflight.versioning); err != nil {
+			// Do not attach the provider-controlled error: S3-compatible services
+			// may reflect endpoint or credential material into their response text.
+			r.logger.Error("repository prune could not permanently reclaim S3 objects; verify provider health and cleanup IAM permissions, then retry prune")
+			if cleanupCtx.Err() == context.DeadlineExceeded {
+				return errors.Errorf("failed to reclaim versioned S3 objects after prune: cleanup timed out after %s", cleanupTimeout)
+			}
+			// S3 exposes no read-only API that proves DeleteObjectVersion or
+			// AbortMultipartUpload authorization. Listing permissions were proved
+			// before mutation above, but these write permissions can only fail here.
+			// Rustic prune is idempotent and the durable prune job is retry-safe, so
+			// make the required operator action unambiguous.
+			return errors.New("Rustic prune completed but S3 reclamation failed; verify provider health and s3:DeleteObjectVersion and s3:AbortMultipartUpload permissions, then retry prune")
 		}
 		r.logger.Info("repository pruned")
 		return nil
@@ -639,7 +642,7 @@ func (r *S3Repository) Prune(ctx context.Context) error {
 			cmd.Process.Kill()
 		}
 		r.logger.Error("repository prune timed out")
-		return errors.New("repository prune timed out after 30 minutes")
+		return errors.Errorf("repository prune timed out after %s", timeout)
 	}
 }
 
@@ -728,14 +731,14 @@ func (r *S3Repository) RestoreSnapshot(ctx context.Context, snapshotID string, t
 		return errors.Wrap(err, "failed to build restore command")
 	}
 
-	output, err := cmd.CombinedOutput()
+	output, err := runRusticWithBoundedDiagnostics(cmd)
 	if err != nil {
-		outputStr := string(output)
+		summary := summarizeRusticFailure("restore", output, err)
 		r.logger.WithFields(log.Fields{
 			"snapshot_id": snapshot.ID,
-			"output":      outputStr,
+			"summary":     summary,
 		}).Error("rustic restore command failed")
-		return errors.Wrapf(err, "S3 restore failed: %s", outputStr)
+		return errors.Errorf("S3 restore failed: %s", summary)
 	}
 
 	return nil
@@ -752,70 +755,41 @@ func (r *S3Repository) streamSnapshotTarGz(ctx context.Context, target string, w
 	return streamRusticCommand(ctx, cmd, writer)
 }
 
-// Destroy removes every snapshot with Rustic and then permanently purges all
-// current objects, historical versions, delete markers, and incomplete uploads
-// from both supported server-scoped roots using the native S3 API.
+func (r *S3Repository) snapshotRestoreMetadata(ctx context.Context, snapshotID, sourcePath string) (int64, int64, error) {
+	target, err := rusticDumpTarget(snapshotID, sourcePath)
+	if err != nil {
+		return 0, 0, err
+	}
+	cmd, err := r.buildCommand(ctx, rusticSnapshotSummaryArgs(target)...)
+	if err != nil {
+		return 0, 0, errors.Wrap(err, "failed to build Rustic snapshot metadata command")
+	}
+	return runRusticSnapshotSummary(ctx, cmd)
+}
+
+// Destroy permanently purges all current objects, historical versions, delete
+// markers, and incomplete uploads from both validated server-scoped roots via
+// the native S3 API. Explicit repository destruction is authoritative and must
+// not depend on Rustic being able to decrypt or parse repository metadata: a
+// wrong password, corrupt index, split legacy/configured history, or missing
+// Rustic binary must not prevent an otherwise authorized delete-all request
+// from erasing the exact server prefixes.
 func (r *S3Repository) Destroy(ctx context.Context) error {
-	r.logger.Info("destroying S3 repository")
+	r.logger.WithFields(log.Fields{
+		"configured_root": r.configuredRoot,
+		"legacy_root":     r.legacyRoot,
+	}).Info("destroying S3 repository with native exact-prefix purge")
 
-	// Create a timeout context for the destroy operation
-	destroyCtx, cancel := context.WithTimeout(ctx, 30*time.Minute)
-	defer cancel()
-
-	// Use rustic to remove all snapshots first, then delete the repository config
-	// This ensures proper cleanup of all S3 objects
-	// Use --keep-none to delete all snapshots, --instant-delete to immediately reclaim storage
-	cmd, err := r.buildCommand(destroyCtx, "forget", "--keep-none", "--prune", "--instant-delete")
-	if err != nil {
-		return errors.Wrap(err, "failed to build destroy command")
-	}
-
-	output, err := cmd.CombinedOutput()
-	outputStr := string(output)
-
-	if err != nil {
-		// Absence is idempotent, but generic "not found" text is not proof of
-		// absence: DNS, endpoint, credentials, and proxy failures can all contain
-		// those words and must leave deletion pending for retry. Even an absent
-		// Rustic config still falls through to the native purge because orphaned
-		// data objects, versions, or multipart uploads can remain under the prefix.
-		if rusticS3RepositoryIsAbsent(outputStr) {
-			r.logger.Info("Rustic repository config is absent; purging any remaining S3 prefix objects")
-		} else {
-			// Check if it timed out
-			if destroyCtx.Err() == context.DeadlineExceeded {
-				r.logger.WithField("timeout", "30 minutes").Error("repository destruction timed out")
-				return errors.New("repository destruction timed out after 30 minutes - repository may be very large or S3 is slow")
-			}
-
-			// Log the actual error for debugging (but don't expose credentials in return value)
-			r.logger.WithFields(log.Fields{
-				"error":  err.Error(),
-				"output": outputStr,
-			}).Error("rustic destroy command failed")
-
-			return errors.Errorf("failed to destroy S3 repository: %s", err.Error())
-		}
-	} else {
-		// Do not trust process exit alone for a destructive completion. A
-		// successful authenticated listing proves no snapshot remains before the
-		// native prefix purge removes the repository metadata itself.
-		remaining, verifyErr := r.ListSnapshots(destroyCtx, nil)
-		if verifyErr != nil {
-			return errors.Wrap(verifyErr, "failed to verify S3 repository destruction")
-		}
-		if len(remaining) != 0 {
-			return errors.Errorf("S3 repository destruction left %d snapshot(s)", len(remaining))
-		}
-	}
-
-	if err := r.purgeRepositoryObjects(destroyCtx); err != nil {
+	if err := r.purgeRepositoryObjects(ctx); err != nil {
 		return errors.Wrap(err, "failed to permanently purge S3 repository objects")
 	}
-	r.logger.WithField("output", outputStr).Info("S3 repository and all object versions destroyed successfully")
+	r.logger.Info("S3 repository and all object versions destroyed successfully")
 	return nil
 }
 
+// rusticS3RepositoryIsAbsent is intentionally narrow. It is used only while
+// probing configured versus legacy roots: generic 404, authentication,
+// transport, password, and corruption failures are not proof of absence.
 func rusticS3RepositoryIsAbsent(output string) bool {
 	lower := strings.ToLower(output)
 	return strings.Contains(lower, "no repository config file found") ||
@@ -859,15 +833,12 @@ func (r *S3Repository) createConfigFile() error {
 		return nil
 	}
 
-	// Create secure temp directory
-	tempDir, err := os.MkdirTemp("", TempPrefix+"s3-")
+	// Create and durably mark a private temp directory before writing any
+	// credential-bearing profiles. Startup cleanup can then distinguish stale
+	// Elytra state from unrelated or operator-owned temporary data.
+	tempDir, err := createRusticS3ProfileDirectory()
 	if err != nil {
 		return errors.Wrap(err, "failed to create temp directory")
-	}
-
-	if err := os.Chmod(tempDir, SecureDirMode); err != nil {
-		os.RemoveAll(tempDir)
-		return errors.Wrap(err, "failed to set temp directory permissions")
 	}
 
 	// Keep immutable profiles for both roots. Commands can safely run in
@@ -1074,11 +1045,14 @@ func (r *S3Repository) probeRepositoryProfile(ctx context.Context, profile strin
 	if err != nil {
 		return false, err
 	}
-	output, runErr := cmd.CombinedOutput()
+	// This probe is part of the first command on an unresolved S3 repository,
+	// including restore. A repository with a very large snapshot listing must
+	// not make root selection buffer unbounded JSON in daemon memory.
+	output, runErr := runRusticWithBoundedDiagnostics(cmd)
 	if runErr == nil {
 		return true, nil
 	}
-	if rusticS3RepositoryIsAbsent(string(output)) {
+	if rusticS3RepositoryIsAbsent(output) {
 		return false, nil
 	}
 	return false, errors.Wrap(runErr, "rustic repository probe failed")

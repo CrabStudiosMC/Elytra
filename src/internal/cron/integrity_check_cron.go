@@ -64,20 +64,29 @@ func (c *integrityCheckCron) checkServer(ctx context.Context, l *log.Entry, clie
 	}
 	defer lease.Release()
 
-	repos := openRusticRepositories(ctx, client, s.ID(), sl)
-	if len(repos) == 0 {
+	repos, openFailures := openRusticRepositories(ctx, client, s.ID(), sl)
+	if len(repos) == 0 && len(openFailures) == 0 {
 		return
 	}
 	defer closeAll(repos)
 
+	mode := checkMode(c.readDataSubsetPercent)
 	var worst *backup.CheckResult
+	if len(openFailures) > 0 {
+		worst = &backup.CheckResult{
+			OK:        false,
+			Mode:      mode,
+			CheckedAt: time.Now().UTC(),
+			Error:     openFailures[0],
+		}
+	}
 	for _, r := range repos {
 		checkCtx, cancel := context.WithTimeout(ctx, perCheckTimeout)
 		result, err := r.repo.Check(checkCtx, backup.CheckOptions{ReadDataSubsetPercent: c.readDataSubsetPercent})
 		cancel()
 		if err != nil {
 			sl.WithField("backend", r.backendType).WithError(err).Error("failed to start integrity check")
-			result = &backup.CheckResult{OK: false, Mode: "index", Error: "failed to start rustic check", CheckedAt: time.Now()}
+			result = &backup.CheckResult{OK: false, Mode: mode, Error: "failed to run rustic check", CheckedAt: time.Now().UTC()}
 		}
 		if worst == nil || (worst.OK && !result.OK) {
 			worst = result
@@ -108,13 +117,21 @@ type openRepo struct {
 	repo        backup.Repository
 }
 
+type rusticConfigProvider interface {
+	GetServerRusticConfig(context.Context, string, string) (remote.RusticBackupRequest, error)
+}
+
 // openRusticRepositories asks the panel for both possible rustic configs
 // (local + s3) and returns Repositories for whichever the panel actually has
 // configured. Servers with no rustic backups configured will return [].
-func openRusticRepositories(ctx context.Context, client remote.Client, serverUUID string, l *log.Entry) []openRepo {
+func openRusticRepositories(ctx context.Context, client rusticConfigProvider, serverUUID string, l *log.Entry) ([]openRepo, []string) {
 	out := make([]openRepo, 0, 2)
+	failures := make([]string, 0, 2)
 
-	if localConfig, err := client.GetServerRusticConfig(ctx, serverUUID, "local"); err == nil && localConfig.RepositoryPath != "" {
+	if localConfig, err := client.GetServerRusticConfig(ctx, serverUUID, "local"); err != nil {
+		l.WithError(err).Error("could not load local rustic repository configuration for integrity check")
+		failures = append(failures, "unable to inspect configured local backup repository")
+	} else if localConfig.RepositoryPath != "" {
 		cfg := backup.Config{
 			ServerUUID: serverUUID,
 			Password:   localConfig.RepositoryPassword,
@@ -124,14 +141,18 @@ func openRusticRepositories(ctx context.Context, client remote.Client, serverUUI
 		if repo, err := backup.NewLocalRepository(cfg); err == nil {
 			out = append(out, openRepo{backendType: "local", repo: repo})
 		} else {
-			l.WithError(err).Debug("could not build local rustic repository for integrity check")
+			l.WithError(err).Error("could not build local rustic repository for integrity check")
+			failures = append(failures, "unable to inspect configured local backup repository")
 		}
 	}
 
 	// An empty repository path is the supported legacy S3 layout
 	// (rustic-repos/<server UUID>), not evidence that S3 is unconfigured. The
 	// bucket is the authoritative configuredness signal for this adapter.
-	if s3Config, err := client.GetServerRusticConfig(ctx, serverUUID, "s3"); err == nil && s3Config.S3Credentials != nil && s3Config.S3Credentials.Bucket != "" {
+	if s3Config, err := client.GetServerRusticConfig(ctx, serverUUID, "s3"); err != nil {
+		l.WithError(err).Error("could not load s3 rustic repository configuration for integrity check")
+		failures = append(failures, "unable to inspect configured s3 backup repository")
+	} else if s3Config.S3Credentials != nil && s3Config.S3Credentials.Bucket != "" {
 		cfg := backup.Config{
 			ServerUUID: serverUUID,
 			Password:   s3Config.RepositoryPassword,
@@ -152,11 +173,25 @@ func openRusticRepositories(ctx context.Context, client remote.Client, serverUUI
 		if repo, err := backup.NewS3Repository(cfg); err == nil {
 			out = append(out, openRepo{backendType: "s3", repo: repo})
 		} else {
-			l.WithError(err).Debug("could not build s3 rustic repository for integrity check")
+			l.WithError(err).Error("could not build s3 rustic repository for integrity check")
+			failures = append(failures, "unable to inspect configured s3 backup repository")
 		}
 	}
 
-	return out
+	return out, failures
+}
+
+func checkMode(subset int) string {
+	switch subset {
+	case 0:
+		return "index"
+	case 5:
+		return "subset-5"
+	case 100:
+		return "full"
+	default:
+		return "subset"
+	}
 }
 
 func closeAll(repos []openRepo) {

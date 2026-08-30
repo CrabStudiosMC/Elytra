@@ -59,6 +59,57 @@ func TestDeleteAllOpensConfiguredS3RepositoryWithEmptyRepositoryPath(t *testing.
 	require.Equal(t, string(backup.RusticS3Adapter), repositories[0].evidence.Adapter)
 }
 
+func TestDeleteAllConstructorRejectsMalformedOrLegacyBackupRows(t *testing.T) {
+	base := func(backups interface{}) map[string]interface{} {
+		return map[string]interface{}{
+			"server_id": "server-1",
+			"backups":   backups,
+		}
+	}
+
+	_, err := NewBackupDeleteAllJob(base("not-an-array"), nil, nil)
+	require.ErrorContains(t, err, "backups must be an array")
+
+	_, err = NewBackupDeleteAllJob(base([]interface{}{"not-an-object"}), nil, nil)
+	require.ErrorContains(t, err, "backup 0 must be an object")
+
+	_, err = NewBackupDeleteAllJob(base([]interface{}{map[string]interface{}{
+		"uuid": "backup-1", "adapter": "wings", "snapshot_id": nil,
+	}}), nil, nil)
+	require.ErrorContains(t, err, "unsupported adapter")
+
+	job, err := NewBackupDeleteAllJob(base([]interface{}{map[string]interface{}{
+		"uuid": "backup-1", "adapter": "rustic_s3", "snapshot_id": "invalid",
+	}}), nil, nil)
+	require.NoError(t, err, "authoritative prefix deletion must not be blocked by a historical snapshot ID format")
+	require.NoError(t, job.Validate())
+
+	job, err = NewBackupDeleteAllJob(base([]interface{}{map[string]interface{}{
+		"uuid": "failed-backup", "adapter": "rustic_s3", "snapshot_id": nil,
+	}}), nil, nil)
+	require.NoError(t, err, "a null snapshot ID represents an already-absent failed backup")
+	require.NoError(t, job.Validate())
+
+	job, err = NewBackupDeleteAllJob(map[string]interface{}{"server_id": "server-1"}, nil, nil)
+	require.NoError(t, err, "an empty repository can be destroyed after its last Panel row was removed")
+	require.NoError(t, job.Validate())
+
+	configured, err := NewBackupDeleteAllJob(map[string]interface{}{"server_id": "server-1"}, nil, nil, 37*time.Second)
+	require.NoError(t, err)
+	require.Equal(t, 37*time.Second, configured.(*BackupDeleteAllJob).executionTimeout)
+}
+
+func TestDeleteAllRequiresEveryReferencedAdapterToBeConfigured(t *testing.T) {
+	rows := []map[string]interface{}{{"uuid": "backup-1", "adapter": "rustic_s3", "snapshot_id": nil}}
+	repositories := []deleteAllRepository{{evidence: RusticRepositoryEvidence{Adapter: "rustic_local"}}}
+
+	require.ErrorContains(t, validateDeleteAllRepositoryCoverage(rows, repositories), "rustic_s3 backups exist")
+	repositories = append(repositories, deleteAllRepository{evidence: RusticRepositoryEvidence{Adapter: "rustic_s3"}})
+	require.NoError(t, validateDeleteAllRepositoryCoverage(rows, repositories))
+	require.ErrorContains(t, validateDeleteAllRepositoryCoverage(nil, nil), "no Rustic repository is configured")
+	require.NoError(t, validateDeleteAllRepositoryCoverage(nil, repositories), "an empty Panel row set still purges configured repositories")
+}
+
 func TestBulkDeleteConstructorRejectsMalformedOrInvalidSnapshotEntries(t *testing.T) {
 	base := func(backups []interface{}) map[string]interface{} {
 		return map[string]interface{}{
@@ -190,6 +241,16 @@ func TestObserveRusticCreateBindsExactIdentityTags(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, RecoveryCompleted, decision.Disposition)
 	require.Equal(t, strings.Repeat("a", 64), decision.Result["snapshot_id"])
+}
+
+func TestObserveRusticCreateDoesNotTurnRepositoryFailureIntoNoMatch(t *testing.T) {
+	queryErr := errors.New("authenticated repository query failed")
+	repository := &jobRepositoryStub{listErr: queryErr}
+	evidence := RusticCreateEvidence{ServerID: "server-1", BackupUUID: "backup-1", Adapter: "rustic_s3", SourcePath: "/srv/server-1"}
+
+	observed, err := observeRusticCreate(context.Background(), repository, evidence)
+	require.Nil(t, observed)
+	require.ErrorIs(t, err, queryErr)
 }
 
 func TestRepositoryRecoveryFingerprintExcludesRotatingSecrets(t *testing.T) {

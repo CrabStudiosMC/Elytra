@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/pgzip"
 	"github.com/stretchr/testify/require"
 
 	elytraconfig "github.com/pyrohost/elytra/src/config"
@@ -65,6 +66,30 @@ func (w errorWriter) Write([]byte) (int, error) {
 	return 0, w.err
 }
 
+type closeObservingRestoreRepository struct {
+	*restoreRepositoryStub
+	closeCalled bool
+}
+
+func (r *closeObservingRestoreRepository) Close() error {
+	r.closeCalled = true
+	return nil
+}
+
+type metadataRestoreRepositoryStub struct {
+	*restoreRepositoryStub
+	metadataCalled bool
+	metadata       func(context.Context, string, string) (int64, int64, error)
+}
+
+func (r *metadataRestoreRepositoryStub) snapshotRestoreMetadata(ctx context.Context, snapshotID, sourcePath string) (int64, int64, error) {
+	r.metadataCalled = true
+	if r.metadata != nil {
+		return r.metadata(ctx, snapshotID, sourcePath)
+	}
+	return 0, 0, nil
+}
+
 func downloadCommand(ctx context.Context, script string, env ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", script)
 	cmd.Env = append(os.Environ(), env...)
@@ -83,6 +108,21 @@ func setDownloadTempDirectory(t *testing.T) string {
 	return downloadTemp
 }
 
+func assertNoOwnedDownloadStages(t *testing.T, downloadTemp string) {
+	t.Helper()
+	base, err := resolveDownloadTempBase(downloadTemp, false)
+	require.NoError(t, err)
+	owner := downloadStagingOwner(elytraconfig.Get(), base)
+	root := filepath.Join(base, downloadStagingRootPrefix+owner)
+	entries, err := os.ReadDir(root)
+	if os.IsNotExist(err) {
+		return
+	}
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "only the durable staging ownership marker should remain")
+	require.Equal(t, downloadOwnerMarker, entries[0].Name())
+}
+
 func TestDownloadTarGzRestoresToDiskBeforeWritingArchive(t *testing.T) {
 	downloadTemp := setDownloadTempDirectory(t)
 	restoreStarted := make(chan struct{})
@@ -94,8 +134,16 @@ func TestDownloadTarGzRestoresToDiskBeforeWritingArchive(t *testing.T) {
 		if source != "/srv/server-1" {
 			return fmt.Errorf("snapshot source = %q", source)
 		}
-		if parent := filepath.Dir(target); parent != downloadTemp {
-			return fmt.Errorf("temporary restore parent = %q, want %q", parent, downloadTemp)
+		if filepath.Base(target) != downloadStagePayload {
+			return fmt.Errorf("temporary restore target = %q, want a payload directory", target)
+		}
+		stage := filepath.Dir(target)
+		if !validDownloadStageName(filepath.Base(stage)) {
+			return fmt.Errorf("temporary restore stage = %q, want an Elytra stage", stage)
+		}
+		root := filepath.Dir(stage)
+		if parent := filepath.Dir(root); parent != downloadTemp || !strings.HasPrefix(filepath.Base(root), downloadStagingRootPrefix) {
+			return fmt.Errorf("temporary restore root = %q, want an identity-scoped root beneath %q", root, downloadTemp)
 		}
 		close(restoreStarted)
 		select {
@@ -151,9 +199,48 @@ func TestDownloadTarGzRestoresToDiskBeforeWritingArchive(t *testing.T) {
 	assertDiskBackedTarGzContents(t, writer.Bytes())
 	require.True(t, repository.restoreCalled)
 	require.False(t, repository.streamCalled, "downloads must not use Rustic's dump stream")
-	entries, err := os.ReadDir(downloadTemp)
+	assertNoOwnedDownloadStages(t, downloadTemp)
+}
+
+func TestPreparedDownloadSurvivesRepositoryCloseUntilDeliveryCompletes(t *testing.T) {
+	downloadTemp := setDownloadTempDirectory(t)
+	repository := &closeObservingRestoreRepository{restoreRepositoryStub: &restoreRepositoryStub{restore: func(_ context.Context, _, target, _ string) error {
+		if err := os.Mkdir(filepath.Join(target, "empty"), 0o700); err != nil {
+			return err
+		}
+		if err := os.Mkdir(filepath.Join(target, "nested"), 0o700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(target, "proof.txt"), []byte("restored before download"), 0o600); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(target, "nested", "data.bin"), []byte{0x00, 0xfe, 0xff}, 0o600); err != nil {
+			return err
+		}
+		return os.Symlink("proof.txt", filepath.Join(target, "proof-link"))
+	}}}
+	backup := newRestoreBackupForTest(repository)
+
+	prepared, err := backup.PrepareDownload(context.Background())
 	require.NoError(t, err)
-	require.Empty(t, entries, "temporary restore must be removed after download")
+	stageDir := prepared.stageDir
+	require.DirExists(t, stageDir)
+	require.False(t, repository.closeCalled)
+
+	require.NoError(t, backup.Close())
+	require.True(t, repository.closeCalled)
+	require.Nil(t, backup.repository)
+
+	var archive bytes.Buffer
+	require.NoError(t, prepared.WriteTarGz(context.Background(), &archive), "delivery must not access the closed repository")
+	assertDiskBackedTarGzContents(t, archive.Bytes())
+	require.DirExists(t, stageDir, "staging must remain reserved through client delivery")
+
+	require.NoError(t, prepared.Close())
+	require.NoError(t, prepared.Close(), "prepared download cleanup must be idempotent")
+	require.NoDirExists(t, stageDir)
+	require.ErrorContains(t, prepared.WriteTarGz(context.Background(), io.Discard), "closed")
+	assertNoOwnedDownloadStages(t, downloadTemp)
 }
 
 func TestStreamRusticCommandCancellationKillsRustic(t *testing.T) {
@@ -208,9 +295,7 @@ func TestDownloadTarGzPropagatesWriterFailure(t *testing.T) {
 	err := backup.DownloadTarGz(context.Background(), errorWriter{err: writeErr})
 	require.ErrorIs(t, err, writeErr)
 	require.True(t, repository.restoreCalled)
-	entries, readErr := os.ReadDir(downloadTemp)
-	require.NoError(t, readErr)
-	require.Empty(t, entries, "temporary restore must be removed after writer failure")
+	assertNoOwnedDownloadStages(t, downloadTemp)
 }
 
 func TestStreamRusticCommandPropagatesRedactedCommandFailure(t *testing.T) {
@@ -271,9 +356,7 @@ func TestDownloadTarGzRestoreFailureWritesNothingAndCleansUp(t *testing.T) {
 	err := backup.DownloadTarGz(context.Background(), writer)
 	require.ErrorIs(t, err, restoreErr)
 	require.Empty(t, writer.Bytes(), "restore failures must happen before the HTTP archive starts")
-	entries, readErr := os.ReadDir(downloadTemp)
-	require.NoError(t, readErr)
-	require.Empty(t, entries, "partial restore must be removed after failure")
+	assertNoOwnedDownloadStages(t, downloadTemp)
 }
 
 func TestDownloadTarGzUsesCallerContextBeforeRepositoryAccess(t *testing.T) {
@@ -304,6 +387,58 @@ func TestDownloadTarGzRejectsUnknownRestoreSizeBeforeRepositoryAccess(t *testing
 	require.Empty(t, entries)
 }
 
+func TestDownloadTarGzCalculatesHistoricalRestoreSizeBeforeRepositoryAccess(t *testing.T) {
+	downloadTemp := setDownloadTempDirectory(t)
+	type contextKey struct{}
+	ctx := context.WithValue(context.Background(), contextKey{}, "metadata-context")
+	repository := &metadataRestoreRepositoryStub{
+		restoreRepositoryStub: &restoreRepositoryStub{},
+		metadata: func(gotCtx context.Context, snapshotID, sourcePath string) (int64, int64, error) {
+			require.Equal(t, "metadata-context", gotCtx.Value(contextKey{}))
+			require.Equal(t, strings.Repeat("a", 64), snapshotID)
+			require.Equal(t, "/srv/server-1", sourcePath)
+			return 512 * 1024, 10, nil
+		},
+	}
+	backup := newRestoreBackupForTest(repository)
+	backup.snapshot.RestoreMetadataKnown = false
+
+	require.NoError(t, backup.DownloadTarGz(ctx, io.Discard))
+	require.True(t, repository.metadataCalled)
+	require.True(t, repository.restoreCalled)
+	assertNoOwnedDownloadStages(t, downloadTemp)
+}
+
+func TestDownloadTarGzFailsClosedWhenHistoricalMetadataScanFails(t *testing.T) {
+	downloadTemp := setDownloadTempDirectory(t)
+	repository := &metadataRestoreRepositoryStub{
+		restoreRepositoryStub: &restoreRepositoryStub{},
+		metadata: func(context.Context, string, string) (int64, int64, error) {
+			return 0, 0, stderrors.New("repository tree is unreadable")
+		},
+	}
+	backup := newRestoreBackupForTest(repository)
+	backup.snapshot.RestoreMetadataKnown = false
+
+	err := backup.DownloadTarGz(context.Background(), io.Discard)
+	require.ErrorContains(t, err, "run an integrity check and retry")
+	require.True(t, repository.metadataCalled)
+	require.False(t, repository.restoreCalled)
+	entries, readErr := os.ReadDir(downloadTemp)
+	require.NoError(t, readErr)
+	require.Empty(t, entries)
+}
+
+func TestDownloadTarGzDoesNotScanWhenSummaryTotalsAreComplete(t *testing.T) {
+	setDownloadTempDirectory(t)
+	repository := &metadataRestoreRepositoryStub{restoreRepositoryStub: &restoreRepositoryStub{}}
+	backup := newRestoreBackupForTest(repository)
+
+	require.NoError(t, backup.DownloadTarGz(context.Background(), io.Discard))
+	require.False(t, repository.metadataCalled)
+	require.True(t, repository.restoreCalled)
+}
+
 func TestDownloadTarGzRejectsInsufficientStagingSpaceBeforeRestore(t *testing.T) {
 	downloadTemp := setDownloadTempDirectory(t)
 	repository := &restoreRepositoryStub{}
@@ -316,9 +451,7 @@ func TestDownloadTarGzRejectsInsufficientStagingSpaceBeforeRestore(t *testing.T)
 	require.ErrorContains(t, err, "insufficient host space")
 	require.False(t, repository.restoreCalled)
 	require.Empty(t, writer.Bytes())
-	entries, readErr := os.ReadDir(downloadTemp)
-	require.NoError(t, readErr)
-	require.Empty(t, entries)
+	assertNoOwnedDownloadStages(t, downloadTemp)
 }
 
 func assertDiskBackedTarGzContents(t *testing.T, archive []byte) {
@@ -365,4 +498,26 @@ func TestBoundedStderrCapsCapturedDiagnostics(t *testing.T) {
 	require.Equal(t, len(payload), n)
 	require.Len(t, stderr.data, rusticDumpStderrLimit)
 	require.True(t, stderr.truncated)
+}
+
+func TestBackupDownloadCompressionLevelHonorsConfiguration(t *testing.T) {
+	tests := map[string]int{
+		"none":             pgzip.NoCompression,
+		"best_compression": pgzip.BestCompression,
+		"best_speed":       pgzip.BestSpeed,
+		"unknown":          pgzip.BestSpeed,
+		"":                 pgzip.BestSpeed,
+	}
+	for configured, expected := range tests {
+		t.Run(configured, func(t *testing.T) {
+			require.Equal(t, expected, backupDownloadCompressionLevel(configured))
+		})
+	}
+}
+
+func TestBackupDownloadCompressionConcurrencyIsBounded(t *testing.T) {
+	tests := map[int]int{-1: 1, 0: 1, 1: 1, 4: 4, 8: 8, 32: 8}
+	for maxProcs, expected := range tests {
+		require.Equal(t, expected, backupDownloadCompressionConcurrency(maxProcs))
+	}
 }

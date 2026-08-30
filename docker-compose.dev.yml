@@ -5,7 +5,8 @@ services:
             dockerfile: Dockerfile
             args:
                 VERSION: dev
-                RUSTIC_VERSION: v0.11.3
+                RUSTIC_VERSION: v0.11.4
+                RUSTIC_DIGEST: sha256:bb8e60aef240ca54ea1091f42f07d48f552edf8474062e55b5c72e7cdf3a9949
         image: elytra:dev
         restart: unless-stopped
         tty: true
@@ -33,6 +34,11 @@ services:
             ELYTRA_SYSTEM_ROOT_DIRECTORY: "/var/lib/elytra"
             ELYTRA_SYSTEM_DATA: "/var/lib/elytra/volumes"
             ELYTRA_SYSTEM_LOG_DIRECTORY: "/var/log/elytra"
+            ELYTRA_SYSTEM_TMP_DIRECTORY: "/var/lib/elytra/tmp"
+            ELYTRA_SYSTEM_BACKUPS_RUSTIC_LOCAL_REPOSITORY_PATH: "/var/lib/pterodactyl/rustic-repos"
+            ELYTRA_SYSTEM_BACKUPS_RUSTIC_PRUNE_TIMEOUT: "21600"
+            ELYTRA_SYSTEM_BACKUPS_RUSTIC_PRUNE_CLEANUP_TIMEOUT: "3600"
+            ELYTRA_SYSTEM_BACKUPS_RUSTIC_DELETE_ALL_TIMEOUT: "86400"
 
             # Docker integration (required for managing containers)
             ELYTRA_DOCKER_TMPFS_SIZE: "100"
@@ -43,6 +49,8 @@ services:
             - "/var/run/docker.sock:/var/run/docker.sock:ro"
             - "/var/lib/docker/containers/:/var/lib/docker/containers/:ro"
             - "./data:/var/lib/elytra"
+            - "./data/rustic-repos:/var/lib/pterodactyl/rustic-repos"
+            - "./data/rustic-cache:/var/lib/pterodactyl/rustic-cache"
             - "./logs:/var/log/elytra"
             - "./config.dev.yml:/etc/elytra/config.yml:ro"
 

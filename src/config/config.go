@@ -150,9 +150,10 @@ type SystemConfiguration struct {
 
 	// TmpDirectory specifies where temporary files for Elytra installation processes
 	// and disk-backed backup downloads should be created. Backup downloads can require
-	// enough free space for the complete uncompressed snapshot. This supports
-	// environments running docker-in-docker.
-	TmpDirectory string `default:"/tmp/elytra" json:"-" yaml:"tmp_directory"`
+	// enough free space for the complete uncompressed snapshot. Keep this on Elytra's
+	// persistent data volume so a container restart cannot hide abandoned staging data
+	// in the container overlay filesystem.
+	TmpDirectory string `default:"/var/lib/elytra/tmp" json:"-" yaml:"tmp_directory"`
 
 	// The user that should own all of the server files, and be used for containers.
 	Username string `default:"pyrodactyl" yaml:"username"`
@@ -351,6 +352,31 @@ type RusticConfiguration struct {
 	// Pack size configuration for performance tuning
 	TreePackSizeMB int `default:"4" yaml:"tree_pack_size_mb"`
 	DataPackSizeMB int `default:"32" yaml:"data_pack_size_mb"`
+
+	// PruneTimeout is the maximum lifetime, in seconds, of a repository prune.
+	// Large S3 repositories routinely need longer than the historical 30 minute
+	// hard limit. The operation is durable and replay-safe, but it still needs a
+	// finite operator-controlled ceiling so a wedged backend cannot occupy the
+	// per-server repository lease forever.
+	PruneTimeout int `default:"21600" json:"-" yaml:"prune_timeout"`
+
+	// PruneCleanupTimeout is a separate ceiling, in seconds, for permanently
+	// removing obsolete S3 object versions and incomplete multipart uploads
+	// after Rustic itself has completed. Keeping a distinct budget prevents a
+	// long Rustic pass from starving the native cleanup phase.
+	PruneCleanupTimeout int `default:"3600" json:"-" yaml:"prune_cleanup_timeout"`
+
+	// DeleteAllTimeout is the maximum lifetime, in seconds, of one authoritative
+	// repository purge. Large versioned buckets can contain many more objects
+	// than the current repository index reports, so the default is deliberately
+	// generous while remaining finite.
+	DeleteAllTimeout int `default:"86400" json:"-" yaml:"delete_all_timeout"`
+
+	// IntegrityCheckTimeout is the maximum lifetime, in seconds, of one
+	// repository integrity job. Full S3 checks can legitimately run for hours,
+	// but a finite node-local ceiling prevents a wedged backend from retaining
+	// the per-server repository lease forever.
+	IntegrityCheckTimeout int `default:"86400" json:"-" yaml:"integrity_check_timeout"`
 }
 
 // LocalRepositoryConfig defines configuration for local rustic repositories
@@ -360,7 +386,7 @@ type LocalRepositoryConfig struct {
 
 	// Base directory for local repositories. json:"-" so it can never be set to
 	// a path outside the jail via POST /api/update (CWE-552).
-	RepositoryPath string `default:"/var/lib/elytra/rustic-repos" json:"-" yaml:"repository_path"`
+	RepositoryPath string `default:"/var/lib/pterodactyl/rustic-repos" json:"-" yaml:"repository_path"`
 
 	// Whether to use hot/cold storage setup for local repos
 	UseColdStorage bool `default:"false" yaml:"use_cold_storage"`
@@ -582,12 +608,28 @@ func SetDebugViaFlag(d bool) {
 // modifications is by using the Update() function and passing data through in
 // the callback.
 func Get() *Configuration {
+	c := GetIfConfigured()
+	if c == nil {
+		panic("config: global configuration has not been initialized")
+	}
+	return c
+}
+
+// GetIfConfigured returns a copy of the global configuration, or nil when
+// startup has not installed one yet. Most runtime code should use Get so a
+// missing configuration remains a programmer error. Narrow pre-startup and
+// package-isolated paths can use this method when a conservative unset identity
+// is safer than dereferencing a nil global.
+func GetIfConfigured() *Configuration {
 	mu.RLock()
+	defer mu.RUnlock()
+	if _config == nil {
+		return nil
+	}
 	// Create a copy of the struct so that all modifications made beyond this
 	// point are immutable.
 	//goland:noinspection GoVetCopyLock
 	c := *_config
-	mu.RUnlock()
 	return &c
 }
 

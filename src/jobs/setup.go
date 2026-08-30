@@ -1,6 +1,9 @@
 package jobs
 
 import (
+	"time"
+
+	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/remote"
 	"github.com/pyrohost/elytra/src/server"
 )
@@ -20,7 +23,12 @@ func SetupJobs(manager *Manager, serverManager *server.Manager, client remote.Cl
 	})
 
 	manager.RegisterJobType("backup_delete_all", func(data map[string]interface{}) (Job, error) {
-		return NewBackupDeleteAllJob(data, serverManager, client)
+		seconds := config.Get().System.Backups.Rustic.DeleteAllTimeout
+		timeout := defaultBackupDeleteAllTimeout
+		if seconds > 0 {
+			timeout = time.Duration(seconds) * time.Second
+		}
+		return NewBackupDeleteAllJob(data, serverManager, client, timeout)
 	})
 
 	manager.RegisterJobType("backup_prune", func(data map[string]interface{}) (Job, error) {
@@ -31,4 +39,16 @@ func SetupJobs(manager *Manager, serverManager *server.Manager, client remote.Cl
 		return NewBackupBulkDeleteJob(data, serverManager, client)
 	})
 
+	manager.RegisterJobType(backupIntegrityJobType, func(data map[string]interface{}) (Job, error) {
+		seconds := config.Get().System.Backups.Rustic.IntegrityCheckTimeout
+		timeout := defaultBackupIntegrityTimeout
+		if seconds > 0 {
+			timeout = time.Duration(seconds) * time.Second
+			if timeout <= 0 {
+				timeout = defaultBackupIntegrityTimeout
+			}
+		}
+
+		return NewBackupIntegrityJob(data, serverManager, client, timeout)
+	})
 }
