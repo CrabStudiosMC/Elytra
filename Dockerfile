@@ -1,3 +1,7 @@
+ARG RUSTIC_VERSION=v0.11.3
+
+FROM ghcr.io/rustic-rs/rustic:${RUSTIC_VERSION} AS rustic
+
 # Stage 1 (Build)
 FROM --platform=$BUILDPLATFORM golang:1.24-alpine AS builder
 
@@ -28,7 +32,7 @@ FROM gcr.io/distroless/static:latest
 COPY --from=builder /etc/os-release /etc/os-release
 COPY --from=builder /etc/mime.types /etc/mime.types
 COPY --from=builder /app/elytra /usr/bin/
-COPY --from=ghcr.io/rustic-rs/rustic:v0.10.0 /rustic /usr/local/bin/rustic
+COPY --from=rustic /rustic /usr/local/bin/rustic
 
 ENTRYPOINT ["/usr/bin/elytra"]
 CMD ["--config", "/etc/elytra/config.yml"]

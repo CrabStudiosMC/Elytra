@@ -686,65 +686,17 @@ func (r *S3Repository) GetSnapshotSizes(ctx context.Context) (map[string]int64, 
 	sizeCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
-	cmd, err := r.buildCommand(sizeCtx, "snapshots", "--json")
+	snapshots, err := r.ListSnapshots(sizeCtx, nil)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to build snapshot list command")
-	}
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		// Check for context timeout
 		if sizeCtx.Err() == context.DeadlineExceeded {
 			return nil, errors.New("snapshot list query timed out after 60 seconds")
 		}
-		return nil, errors.New("failed to get snapshot list")
+		return nil, errors.Wrap(err, "failed to get snapshot list")
 	}
 
-	// Clean the output - remove any INFO messages before JSON
-	outputStr := string(output)
-	// Remove lines that start with [INFO], [WARN], [ERROR], etc.
-	lines := strings.Split(outputStr, "\n")
-	var jsonLines []string
-	foundJSON := false
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		// Skip empty lines and log messages
-		if line == "" || strings.HasPrefix(line, "[INFO]") || strings.HasPrefix(line, "[WARN]") || strings.HasPrefix(line, "[ERROR]") {
-			continue
-		}
-		// Look for JSON content (starts with [ or {)
-		if !foundJSON && (strings.HasPrefix(line, "[") || strings.HasPrefix(line, "{")) {
-			foundJSON = true
-		}
-		if foundJSON {
-			jsonLines = append(jsonLines, line)
-		}
-	}
-
-	cleanedOutput := []byte(strings.Join(jsonLines, "\n"))
-
-	// Handle grouped results (same format as ListSnapshots)
-	var results []struct {
-		GroupKey  json.RawMessage `json:"group_key"`
-		Snapshots []SnapshotInfo  `json:"snapshots"`
-	}
-
-	if err := json.Unmarshal(cleanedOutput, &results); err != nil {
-		return nil, errors.Wrapf(err, "failed to parse snapshot list: %s", string(cleanedOutput))
-	}
-
-	// Convert to map of snapshot ID -> size
-	snapshotSizes := make(map[string]int64)
-	for _, result := range results {
-		for _, info := range result.Snapshots {
-			// Use same size calculation logic as ListSnapshots
-			size := int64(1024) // Default minimum size
-			if info.Summary != nil && info.Summary.DataAdded > 0 {
-				size = info.Summary.DataAdded
-			}
-			snapshotSizes[info.ID] = size
-		}
+	snapshotSizes := make(map[string]int64, len(snapshots))
+	for _, snapshot := range snapshots {
+		snapshotSizes[snapshot.ID] = snapshot.Size
 	}
 
 	r.logger.WithField("snapshot_count", len(snapshotSizes)).Info("S3 snapshot sizes retrieved")

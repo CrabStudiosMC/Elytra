@@ -322,7 +322,7 @@ func TestS3RepositoryMinIOExactBackupUUIDFilter(t *testing.T) {
 }
 
 // TestS3RepositoryMinIOStreamedDownload verifies the complete production data
-// path against real object storage and the pinned rustic binary: snapshot packs
+// path against real object storage and the configured rustic binary: snapshot packs
 // are read from S3 and emitted as a valid tar.gz without a temporary restore.
 // Its dedicated repository root is cleared before and after the test so it does
 // not modify any of the compatibility roots used above.
@@ -411,6 +411,29 @@ func TestS3RepositoryMinIOStreamedDownload(t *testing.T) {
 	if resolvedByHistoricalUUID.ID != snapshot.ID {
 		t.Fatalf("historical streamed lookup resolved %s, want %s", resolvedByHistoricalUUID.ID, snapshot.ID)
 	}
+	if _, err := repository.Info(ctx); err != nil {
+		t.Fatalf("failed to read S3 repository info: %v", err)
+	}
+	if size, err := repository.GetRepositorySize(ctx); err != nil || size <= 0 {
+		t.Fatalf("failed to read S3 repository size: size=%d err=%v", size, err)
+	}
+	sizes, err := repository.GetSnapshotSizes(ctx)
+	if err != nil || sizes[snapshot.ID] <= 0 {
+		t.Fatalf("failed to read S3 snapshot sizes: sizes=%v err=%v", sizes, err)
+	}
+	for _, options := range []CheckOptions{
+		{},
+		{ReadDataSubsetPercent: 5},
+		{ReadDataSubsetPercent: 100},
+	} {
+		result, err := repository.Check(ctx, options)
+		if err != nil || result == nil || !result.OK {
+			t.Fatalf("S3 integrity check %+v failed: result=%+v err=%v", options, result, err)
+		}
+	}
+	if err := repository.Prune(ctx); err != nil {
+		t.Fatalf("standalone S3 prune failed: %v", err)
+	}
 	backup := &RusticBackup{repository: repository, snapshot: resolvedByHistoricalUUID}
 	var archive bytes.Buffer
 	if err := backup.DownloadTarGz(ctx, &archive); err != nil {
@@ -433,13 +456,23 @@ func TestS3RepositoryMinIOStreamedDownload(t *testing.T) {
 	if err != nil || string(proof) != "streamed from minio" {
 		t.Fatalf("restored proof file mismatch: content=%q err=%v", string(proof), err)
 	}
-	// Rustic v0.10's tar dump and both forms of `rustic ls` expose no inode or
-	// link metadata for source hardlinks: it emits each as an independent regular
-	// file. Ensure that upstream flattening remains lossless. The safe extractor
-	// separately preserves genuine tar TypeLink records in its focused tests.
+	// Ensure hardlinked source data remains readable regardless of whether the
+	// selected Rustic release flattens it or emits a tar hardlink record. The
+	// safe extractor separately covers genuine tar TypeLink records.
 	hardlinkContents, err := os.ReadFile(filepath.Join(restoreTarget, "proof-hardlink"))
 	if err != nil || string(hardlinkContents) != "streamed from minio" {
 		t.Fatalf("restored hardlink content mismatch after Rustic flattening: content=%q err=%v", string(hardlinkContents), err)
+	}
+
+	// Also exercise Rustic's native restore command, which remains available to
+	// the legacy restore path alongside Elytra's streamed safe extractor.
+	nativeRestoreTarget := t.TempDir()
+	if err := repository.RestoreSnapshot(ctx, snapshot.ID, nativeRestoreTarget, source); err != nil {
+		t.Fatalf("failed to run native S3 restore: %v", err)
+	}
+	nativeProof, err := os.ReadFile(filepath.Join(nativeRestoreTarget, "proof.txt"))
+	if err != nil || string(nativeProof) != "streamed from minio" {
+		t.Fatalf("native S3 restore proof mismatch: content=%q err=%v", string(nativeProof), err)
 	}
 }
 

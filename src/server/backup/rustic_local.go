@@ -422,33 +422,16 @@ func (r *LocalRepository) GetSnapshotSizes(ctx context.Context) (map[string]int6
 	sizeCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
-	cmd, err := r.buildCommand(sizeCtx, "snapshots", "--json")
+	snapshots, err := r.ListSnapshots(sizeCtx, nil)
 	if err != nil {
-		return nil, errors.Wrap(err, "failed to build snapshot list command")
-	}
-
-	output, err := cmd.CombinedOutput()
-	if err != nil {
-		// Check for context timeout
 		if sizeCtx.Err() == context.DeadlineExceeded {
 			return nil, errors.New("snapshot list query timed out after 60 seconds")
 		}
-		return nil, errors.New("failed to get snapshot list")
+		return nil, errors.Wrap(err, "failed to get snapshot list")
 	}
 
-	// Parse JSON output to get snapshot sizes
-	var snapshotList []struct {
-		ID   string `json:"id"`
-		Size int64  `json:"size"`
-	}
-
-	if err := json.Unmarshal(output, &snapshotList); err != nil {
-		return nil, errors.New("failed to parse snapshot list")
-	}
-
-	// Convert to map of snapshot ID -> size
-	snapshotSizes := make(map[string]int64)
-	for _, snapshot := range snapshotList {
+	snapshotSizes := make(map[string]int64, len(snapshots))
+	for _, snapshot := range snapshots {
 		snapshotSizes[snapshot.ID] = snapshot.Size
 	}
 

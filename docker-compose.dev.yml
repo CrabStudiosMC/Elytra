@@ -5,8 +5,7 @@ services:
             dockerfile: Dockerfile
             args:
                 VERSION: dev
-                RUSTIC_VERSION: v0.10.0
-                RUSTIC_TARGET: x86_64-unknown-linux-musl
+                RUSTIC_VERSION: v0.11.3
         image: elytra:dev
         restart: unless-stopped
         tty: true
