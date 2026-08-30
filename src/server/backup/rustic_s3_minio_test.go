@@ -321,17 +321,22 @@ func TestS3RepositoryMinIOExactBackupUUIDFilter(t *testing.T) {
 	}
 }
 
-// TestS3RepositoryMinIOStreamedDownload verifies the complete production data
-// path against real object storage and the configured rustic binary: snapshot packs
-// are read from S3 and emitted as a valid tar.gz without a temporary restore.
+// TestS3RepositoryMinIODiskBackedDownload verifies the complete production data
+// path against real object storage and the configured Rustic binary: snapshot packs
+// are restored to Elytra's temporary disk and emitted as a valid tar.gz.
 // Its dedicated repository root is cleared before and after the test so it does
 // not modify any of the compatibility roots used above.
-func TestS3RepositoryMinIOStreamedDownload(t *testing.T) {
+func TestS3RepositoryMinIODiskBackedDownload(t *testing.T) {
 	endpoint := os.Getenv("ELYTRA_TEST_S3_ENDPOINT")
 	if endpoint == "" {
 		t.Skip("ELYTRA_TEST_S3_ENDPOINT is not set")
 	}
-	elytraconfig.Set(&elytraconfig.Configuration{AuthenticationToken: "isolated-s3-download-test-token"})
+	elytraconfig.Set(&elytraconfig.Configuration{
+		AuthenticationToken: "isolated-s3-download-test-token",
+		System: elytraconfig.SystemConfiguration{
+			TmpDirectory: t.TempDir(),
+		},
+	})
 
 	s3 := &S3Config{
 		Bucket:          requireS3TestEnv(t, "ELYTRA_TEST_S3_BUCKET"),
@@ -437,9 +442,9 @@ func TestS3RepositoryMinIOStreamedDownload(t *testing.T) {
 	backup := &RusticBackup{repository: repository, snapshot: resolvedByHistoricalUUID}
 	var archive bytes.Buffer
 	if err := backup.DownloadTarGz(ctx, &archive); err != nil {
-		t.Fatalf("failed to stream S3 snapshot as tar.gz: %v", err)
+		t.Fatalf("failed to download disk-backed S3 snapshot as tar.gz: %v", err)
 	}
-	assertStreamedTarGzContents(t, archive.Bytes())
+	assertTarGzContents(t, archive.Bytes())
 
 	// Exercise the production restore path against the same real S3/Rustic
 	// stream. This proves the safe extractor understands Rustic's exact tar
@@ -476,7 +481,7 @@ func TestS3RepositoryMinIOStreamedDownload(t *testing.T) {
 	}
 }
 
-func assertStreamedTarGzContents(t *testing.T, archive []byte) {
+func assertTarGzContents(t *testing.T, archive []byte) {
 	t.Helper()
 	gz, err := gzip.NewReader(bytes.NewReader(archive))
 	if err != nil {

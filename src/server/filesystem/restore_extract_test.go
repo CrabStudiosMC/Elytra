@@ -179,6 +179,44 @@ func TestRestoreSpaceLedgerRejectsLowInodeAvailability(t *testing.T) {
 	require.ErrorContains(t, err, "insufficient host inodes")
 }
 
+func TestReserveRestoreSpaceRejectsWholeTreeOvercommit(t *testing.T) {
+	root := t.TempDir()
+	originalStatfs := restoreStatfs
+	restoreStatfs = func(_ string, stat *unix.Statfs_t) error {
+		*stat = unix.Statfs_t{
+			Blocks: 1_000,
+			Bavail: 1_000,
+			Bsize:  4096,
+			Files:  10_000,
+			Ffree:  10_000,
+		}
+		return nil
+	}
+	t.Cleanup(func() { restoreStatfs = originalStatfs })
+
+	_, err := ReserveRestoreSpace(root, 4*1024*1024, 10)
+	require.ErrorContains(t, err, "insufficient host space")
+}
+
+func TestReserveRestoreSpaceRejectsWholeTreeInodeOvercommit(t *testing.T) {
+	root := t.TempDir()
+	originalStatfs := restoreStatfs
+	restoreStatfs = func(_ string, stat *unix.Statfs_t) error {
+		*stat = unix.Statfs_t{
+			Blocks: 1_000_000,
+			Bavail: 1_000_000,
+			Bsize:  4096,
+			Files:  100,
+			Ffree:  10,
+		}
+		return nil
+	}
+	t.Cleanup(func() { restoreStatfs = originalStatfs })
+
+	_, err := ReserveRestoreSpace(root, 1024, 6)
+	require.ErrorContains(t, err, "insufficient host inodes")
+}
+
 func TestSyncRestoreTreeRejectsSpecialFiles(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, syscall.Mkfifo(filepath.Join(root, "pipe"), 0o600))

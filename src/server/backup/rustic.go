@@ -1,12 +1,15 @@
 package backup
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -35,6 +38,9 @@ const (
 	SecureFileMode        = 0600
 	SecureDirMode         = 0700
 	rusticDumpStderrLimit = 16 * 1024
+
+	downloadEntrySpaceAllowance int64 = 4096
+	minimumDownloadRestoreSpace int64 = 1024 * 1024
 )
 
 // ErrSnapshotNotFound is returned only when the repository was reached
@@ -84,12 +90,15 @@ type S3Config struct {
 
 // Snapshot represents a backup snapshot
 type Snapshot struct {
-	ID         string            `json:"id"`
-	BackupUUID string            `json:"backup_uuid"`
-	Size       int64             `json:"size"`
-	CreatedAt  time.Time         `json:"created_at"`
-	Tags       map[string]string `json:"tags"`
-	Paths      []string          `json:"paths"`
+	ID                   string            `json:"id"`
+	BackupUUID           string            `json:"backup_uuid"`
+	Size                 int64             `json:"size"`
+	CreatedAt            time.Time         `json:"created_at"`
+	Tags                 map[string]string `json:"tags"`
+	Paths                []string          `json:"paths"`
+	RestoreBytes         int64             `json:"-"`
+	RestoreEntries       int64             `json:"-"`
+	RestoreMetadataKnown bool              `json:"-"`
 }
 
 // Repository defines the interface for rustic repository operations
@@ -173,8 +182,11 @@ type SnapshotInfo struct {
 	GID            int       `json:"gid"`
 	Tags           []string  `json:"tags,omitempty"`
 	Summary        *struct {
-		DataAdded       int64 `json:"data_added"`
-		DataAddedPacked int64 `json:"data_added_packed"`
+		DataAdded           int64 `json:"data_added"`
+		DataAddedPacked     int64 `json:"data_added_packed"`
+		TotalBytesProcessed int64 `json:"total_bytes_processed"`
+		TotalFilesProcessed int64 `json:"total_files_processed"`
+		TotalDirsProcessed  int64 `json:"total_dirs_processed"`
 	} `json:"summary,omitempty"`
 }
 
@@ -559,9 +571,11 @@ func (r *RusticBackup) CanDownload() bool {
 	return r.snapshot != nil && r.snapshot.ID != ""
 }
 
-// DownloadTarGz streams rustic's native tar.gz dump directly to writer. Rustic
-// reconstructs repository objects as stdout is consumed; no complete restore
-// tree or archive is materialized in Elytra's temporary directory first.
+// DownloadTarGz restores the snapshot to a private temporary directory before
+// writing a tar.gz archive to the client. This intentionally uses Rustic's
+// restore command instead of its dump stream: restore has proven to be the more
+// reliable compatibility path for repositories created by older Rustic builds.
+// The temporary restore is removed on every return path.
 func (r *RusticBackup) DownloadTarGz(ctx context.Context, writer io.Writer) error {
 	if !r.CanDownload() {
 		return errors.New("backup cannot be downloaded")
@@ -575,19 +589,53 @@ func (r *RusticBackup) DownloadTarGz(ctx context.Context, writer io.Writer) erro
 	if r.repository == nil {
 		return errors.New("backup repository is closed")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(r.snapshot.Paths) != 1 {
 		return errors.New("snapshot does not contain exactly one source path")
 	}
 
-	target, err := rusticDumpTarget(r.snapshot.ID, r.snapshot.Paths[0])
+	// Apply the same strict metadata validation used by the streaming restore
+	// path before creating anything or invoking Rustic.
+	if _, err := rusticDumpTarget(r.snapshot.ID, r.snapshot.Paths[0]); err != nil {
+		return err
+	}
+
+	tempBase := config.Get().System.TmpDirectory
+	if tempBase == "" {
+		tempBase = os.TempDir()
+	}
+	if err := os.MkdirAll(tempBase, SecureDirMode); err != nil {
+		return errors.Wrap(err, "failed to create backup download staging directory")
+	}
+	restoreBytes, restoreEntries, err := downloadRestoreReservation(r.snapshot)
 	if err != nil {
 		return err
 	}
-	streamer, ok := r.repository.(rusticArchiveStreamer)
-	if !ok {
-		return errors.New("backup repository does not support streaming downloads")
+	releaseReservation, err := filesystem.ReserveRestoreSpace(tempBase, restoreBytes, restoreEntries)
+	if err != nil {
+		return errors.Wrap(err, "cannot stage backup download")
 	}
-	return streamer.streamSnapshotTarGz(ctx, target, writer)
+	tempDir, err := os.MkdirTemp(tempBase, TempPrefix+"download-")
+	if err != nil {
+		releaseReservation()
+		return errors.Wrap(err, "failed to create temporary backup restore directory")
+	}
+	defer func() {
+		if cleanupErr := os.RemoveAll(tempDir); cleanupErr != nil {
+			r.log().WithError(cleanupErr).Warn("failed to remove temporary backup download restore")
+		}
+		releaseReservation()
+	}()
+
+	if err := r.repository.RestoreSnapshot(ctx, r.snapshot.ID, tempDir, r.snapshot.Paths[0]); err != nil {
+		return errors.Wrap(err, "failed to restore snapshot for download")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return createTarGzArchive(ctx, tempDir, writer)
 }
 
 // Close cleans up resources
@@ -610,6 +658,157 @@ func (r *RusticBackup) finalize() {
 }
 
 // === UTILITY FUNCTIONS ===
+
+// downloadRestoreReservation converts Rustic's logical snapshot summary into
+// a conservative host-space reservation. File payload bytes alone are not
+// sufficient because directories and small files each consume filesystem
+// metadata and at least one allocation unit.
+func downloadRestoreReservation(snapshot *Snapshot) (int64, uint64, error) {
+	if snapshot == nil || !snapshot.RestoreMetadataKnown {
+		return 0, 0, errors.New("snapshot does not include restore-size metadata required for a safe download")
+	}
+	if snapshot.RestoreBytes < 0 || snapshot.RestoreEntries < 0 {
+		return 0, 0, errors.New("snapshot contains invalid restore-size metadata")
+	}
+	if snapshot.RestoreEntries == math.MaxInt64 {
+		return 0, 0, errors.New("snapshot restore entry count is too large")
+	}
+	entries := snapshot.RestoreEntries + 1 // Include the staging root itself.
+	if entries > math.MaxInt64/downloadEntrySpaceAllowance {
+		return 0, 0, errors.New("snapshot restore metadata overflows host-space accounting")
+	}
+	metadataBytes := entries * downloadEntrySpaceAllowance
+	if snapshot.RestoreBytes > math.MaxInt64-metadataBytes {
+		return 0, 0, errors.New("snapshot restore size overflows host-space accounting")
+	}
+	requiredBytes := snapshot.RestoreBytes + metadataBytes
+	if requiredBytes < minimumDownloadRestoreSpace {
+		requiredBytes = minimumDownloadRestoreSpace
+	}
+	return requiredBytes, uint64(entries), nil
+}
+
+// createTarGzArchive writes sourceDir as a gzip-compressed tar archive without
+// materializing a second archive file. sourceDir itself is omitted so archive
+// entries are rooted at the restored server filesystem.
+func createTarGzArchive(ctx context.Context, sourceDir string, writer io.Writer) error {
+	if ctx == nil {
+		return errors.New("archive context is required")
+	}
+	if writer == nil {
+		return errors.New("archive writer is required")
+	}
+	root, err := filepath.Abs(sourceDir)
+	if err != nil {
+		return errors.Wrap(err, "failed to resolve backup restore directory")
+	}
+	rootInfo, err := os.Lstat(root)
+	if err != nil {
+		return errors.Wrap(err, "failed to inspect backup restore directory")
+	}
+	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New("backup restore source must be a real directory")
+	}
+
+	gzipWriter := gzip.NewWriter(writer)
+	tarWriter := tar.NewWriter(gzipWriter)
+	copyBuffer := make([]byte, 128*1024)
+	walkErr := filepath.Walk(root, func(path string, info fs.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		relativePath, err := filepath.Rel(root, path)
+		if err != nil {
+			return errors.Wrap(err, "failed to resolve backup archive path")
+		}
+		if relativePath == "." {
+			return nil
+		}
+		if relativePath == ".." || filepath.IsAbs(relativePath) || strings.HasPrefix(relativePath, ".."+string(filepath.Separator)) {
+			return errors.New("backup archive path escapes restore directory")
+		}
+
+		var linkTarget string
+		if info.Mode()&os.ModeSymlink != 0 {
+			linkTarget, err = os.Readlink(path)
+			if err != nil {
+				return errors.Wrap(err, "failed to read backup archive symlink")
+			}
+		} else if !info.IsDir() && !info.Mode().IsRegular() {
+			return errors.Errorf("unsupported file type in backup archive: %s", filepath.ToSlash(relativePath))
+		}
+
+		header, err := tar.FileInfoHeader(info, linkTarget)
+		if err != nil {
+			return errors.Wrap(err, "failed to create backup archive header")
+		}
+		header.Name = filepath.ToSlash(relativePath)
+		if info.IsDir() {
+			header.Name += "/"
+		}
+		if err := tarWriter.WriteHeader(header); err != nil {
+			return errors.Wrap(err, "failed to write backup archive header")
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+
+		file, err := os.Open(path)
+		if err != nil {
+			return errors.Wrap(err, "failed to open restored backup file")
+		}
+		copyErr := copyArchiveFile(ctx, tarWriter, file, copyBuffer)
+		closeErr := file.Close()
+		if copyErr != nil {
+			return errors.Wrap(copyErr, "failed to write restored backup file")
+		}
+		if closeErr != nil {
+			return errors.Wrap(closeErr, "failed to close restored backup file")
+		}
+		return nil
+	})
+	if walkErr != nil {
+		_ = tarWriter.Close()
+		_ = gzipWriter.Close()
+		return walkErr
+	}
+	if err := tarWriter.Close(); err != nil {
+		_ = gzipWriter.Close()
+		return errors.Wrap(err, "failed to finalize backup tar archive")
+	}
+	if err := gzipWriter.Close(); err != nil {
+		return errors.Wrap(err, "failed to finalize compressed backup archive")
+	}
+	return nil
+}
+
+func copyArchiveFile(ctx context.Context, writer io.Writer, reader io.Reader, buffer []byte) error {
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		read, readErr := reader.Read(buffer)
+		if read > 0 {
+			written, writeErr := writer.Write(buffer[:read])
+			if writeErr != nil {
+				return writeErr
+			}
+			if written != read {
+				return io.ErrShortWrite
+			}
+		}
+		if readErr == io.EOF {
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
+}
 
 // buildCheckArgs returns the rustic argv and a short mode label for the given options.
 func buildCheckArgs(opts CheckOptions) ([]string, string) {

@@ -1,11 +1,14 @@
 package backup
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	stderrors "errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +20,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	elytraconfig "github.com/pyrohost/elytra/src/config"
 )
 
 type observingWriter struct {
@@ -46,6 +51,12 @@ func (w *observingWriter) String() string {
 	return w.data.String()
 }
 
+func (w *observingWriter) Bytes() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return bytes.Clone(w.data.Bytes())
+}
+
 type errorWriter struct {
 	err error
 }
@@ -60,23 +71,55 @@ func downloadCommand(ctx context.Context, script string, env ...string) *exec.Cm
 	return cmd
 }
 
-func TestDownloadTarGzStreamsBeforeRusticCompletesWithoutTempRestore(t *testing.T) {
-	releaseFile := filepath.Join(t.TempDir(), "release")
-	downloadTemp := filepath.Join(t.TempDir(), "download-tmp")
-	require.NoError(t, os.Mkdir(downloadTemp, 0o700))
-	t.Setenv("TMPDIR", downloadTemp)
-
-	repository := &restoreRepositoryStub{
-		stream: func(ctx context.Context, target string, writer io.Writer) error {
-			require.Equal(t, strings.Repeat("a", 64)+":/srv/server-1", target)
-			cmd := downloadCommand(ctx, `
-				printf 'archive-prefix'
-				while [ ! -f "$RELEASE_FILE" ]; do sleep 0.01; done
-				printf 'archive-suffix'
-			`, "RELEASE_FILE="+releaseFile)
-			return streamRusticCommand(ctx, cmd, writer)
+func setDownloadTempDirectory(t *testing.T) string {
+	t.Helper()
+	downloadTemp := t.TempDir()
+	elytraconfig.Set(&elytraconfig.Configuration{
+		AuthenticationToken: "disk-backed-download-test-token",
+		System: elytraconfig.SystemConfiguration{
+			TmpDirectory: downloadTemp,
 		},
-	}
+	})
+	return downloadTemp
+}
+
+func TestDownloadTarGzRestoresToDiskBeforeWritingArchive(t *testing.T) {
+	downloadTemp := setDownloadTempDirectory(t)
+	restoreStarted := make(chan struct{})
+	releaseRestore := make(chan struct{})
+	repository := &restoreRepositoryStub{restore: func(ctx context.Context, snapshotID, target, source string) error {
+		if snapshotID != strings.Repeat("a", 64) {
+			return fmt.Errorf("snapshot ID = %q", snapshotID)
+		}
+		if source != "/srv/server-1" {
+			return fmt.Errorf("snapshot source = %q", source)
+		}
+		if parent := filepath.Dir(target); parent != downloadTemp {
+			return fmt.Errorf("temporary restore parent = %q, want %q", parent, downloadTemp)
+		}
+		close(restoreStarted)
+		select {
+		case <-releaseRestore:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if err := os.Mkdir(filepath.Join(target, "empty"), 0o700); err != nil {
+			return err
+		}
+		if err := os.Mkdir(filepath.Join(target, "nested"), 0o700); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(target, "proof.txt"), []byte("restored before download"), 0o600); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(target, "nested", "data.bin"), []byte{0x00, 0xfe, 0xff}, 0o600); err != nil {
+			return err
+		}
+		if err := os.Symlink("proof.txt", filepath.Join(target, "proof-link")); err != nil {
+			return err
+		}
+		return nil
+	}}
 	backup := newRestoreBackupForTest(repository)
 	writer := newObservingWriter()
 	result := make(chan error, 1)
@@ -85,52 +128,46 @@ func TestDownloadTarGzStreamsBeforeRusticCompletesWithoutTempRestore(t *testing.
 	}()
 
 	select {
-	case <-writer.first:
-	case err := <-result:
-		t.Fatalf("download completed before producing its first bytes: %v", err)
+	case <-restoreStarted:
 	case <-time.After(3 * time.Second):
-		t.Fatal("download did not stream its first bytes")
+		t.Fatal("download did not start its temporary restore")
 	}
 	select {
+	case <-writer.first:
+		t.Fatal("download wrote response bytes before the temporary restore completed")
 	case err := <-result:
-		t.Fatalf("download completed before rustic was released: %v", err)
-	default:
+		t.Fatalf("download completed before the restore was released: %v", err)
+	case <-time.After(100 * time.Millisecond):
 	}
 
-	require.NoError(t, os.WriteFile(releaseFile, []byte("release"), 0o600))
+	close(releaseRestore)
 	select {
 	case err := <-result:
 		require.NoError(t, err)
 	case <-time.After(3 * time.Second):
-		t.Fatal("download did not finish after rustic was released")
+		t.Fatal("download did not finish after the restore was released")
 	}
 
-	require.Equal(t, "archive-prefixarchive-suffix", writer.String())
-	require.True(t, repository.streamCalled)
-	require.False(t, repository.restoreCalled, "downloads must not restore a temporary filesystem tree")
+	assertDiskBackedTarGzContents(t, writer.Bytes())
+	require.True(t, repository.restoreCalled)
+	require.False(t, repository.streamCalled, "downloads must not use Rustic's dump stream")
 	entries, err := os.ReadDir(downloadTemp)
 	require.NoError(t, err)
-	require.Empty(t, entries, "downloads must not materialize data under TMPDIR")
+	require.Empty(t, entries, "temporary restore must be removed after download")
 }
 
-func TestDownloadTarGzCancellationKillsRustic(t *testing.T) {
+func TestStreamRusticCommandCancellationKillsRustic(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "rustic.pid")
-	repository := &restoreRepositoryStub{
-		stream: func(ctx context.Context, _ string, writer io.Writer) error {
-			cmd := downloadCommand(ctx, `
-				printf 'started'
-				echo $$ > "$PID_FILE"
-				exec sleep 30
-			`, "PID_FILE="+pidFile)
-			return streamRusticCommand(ctx, cmd, writer)
-		},
-	}
-	backup := newRestoreBackupForTest(repository)
 	writer := newObservingWriter()
 	ctx, cancel := context.WithCancel(context.Background())
+	cmd := downloadCommand(ctx, `
+		printf 'started'
+		echo $$ > "$PID_FILE"
+		exec sleep 30
+	`, "PID_FILE="+pidFile)
 	result := make(chan error, 1)
 	go func() {
-		result <- backup.DownloadTarGz(ctx, writer)
+		result <- streamRusticCommand(ctx, cmd, writer)
 	}()
 
 	select {
@@ -161,47 +198,41 @@ func TestDownloadTarGzCancellationKillsRustic(t *testing.T) {
 }
 
 func TestDownloadTarGzPropagatesWriterFailure(t *testing.T) {
+	downloadTemp := setDownloadTempDirectory(t)
 	writeErr := stderrors.New("client disconnected")
-	repository := &restoreRepositoryStub{
-		stream: func(ctx context.Context, _ string, writer io.Writer) error {
-			cmd := downloadCommand(ctx, `printf 'archive-data'; exec sleep 30`)
-			return streamRusticCommand(ctx, cmd, writer)
-		},
-	}
+	repository := &restoreRepositoryStub{restore: func(_ context.Context, _, target, _ string) error {
+		return os.WriteFile(filepath.Join(target, "data.bin"), bytes.Repeat([]byte("x"), 256*1024), 0o600)
+	}}
 	backup := newRestoreBackupForTest(repository)
 
-	started := time.Now()
 	err := backup.DownloadTarGz(context.Background(), errorWriter{err: writeErr})
 	require.ErrorIs(t, err, writeErr)
-	require.Less(t, time.Since(started), 3*time.Second, "writer failure should terminate rustic immediately")
+	require.True(t, repository.restoreCalled)
+	entries, readErr := os.ReadDir(downloadTemp)
+	require.NoError(t, readErr)
+	require.Empty(t, entries, "temporary restore must be removed after writer failure")
 }
 
-func TestDownloadTarGzPropagatesRedactedCommandFailure(t *testing.T) {
+func TestStreamRusticCommandPropagatesRedactedCommandFailure(t *testing.T) {
 	const secret = "s3-secret-that-must-not-escape"
-	repository := &restoreRepositoryStub{
-		stream: func(ctx context.Context, _ string, writer io.Writer) error {
-			cmd := downloadCommand(ctx, `
-				printf '%s\n' "$DOWNLOAD_SECRET" >&2
-				i=0
-				while [ "$i" -lt 4000 ]; do
-					printf 'very-long-rustic-diagnostic-line\n' >&2
-					i=$((i + 1))
-				done
-				exit 42
-			`, "DOWNLOAD_SECRET="+secret)
-			return streamRusticCommand(ctx, cmd, writer)
-		},
-	}
-	backup := newRestoreBackupForTest(repository)
-
-	err := backup.DownloadTarGz(context.Background(), io.Discard)
+	cmd := downloadCommand(context.Background(), `
+		printf '%s\n' "$DOWNLOAD_SECRET" >&2
+		i=0
+		while [ "$i" -lt 4000 ]; do
+			printf 'very-long-rustic-diagnostic-line\n' >&2
+			i=$((i + 1))
+		done
+		exit 42
+	`, "DOWNLOAD_SECRET="+secret)
+	err := streamRusticCommand(context.Background(), cmd, io.Discard)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "rustic archive stream failed")
 	require.NotContains(t, err.Error(), secret)
 	require.Less(t, len(err.Error()), 512, "bounded stderr must not be returned in the error")
 }
 
-func TestDownloadTarGzValidatesSnapshotTargetBeforeStartingRustic(t *testing.T) {
+func TestDownloadTarGzValidatesSnapshotTargetBeforeRestoring(t *testing.T) {
+	setDownloadTempDirectory(t)
 	tests := []struct {
 		name  string
 		id    string
@@ -222,8 +253,103 @@ func TestDownloadTarGzValidatesSnapshotTargetBeforeStartingRustic(t *testing.T) 
 			err := backup.DownloadTarGz(context.Background(), io.Discard)
 			require.Error(t, err)
 			require.False(t, repository.streamCalled)
+			require.False(t, repository.restoreCalled)
 		})
 	}
+}
+
+func TestDownloadTarGzRestoreFailureWritesNothingAndCleansUp(t *testing.T) {
+	downloadTemp := setDownloadTempDirectory(t)
+	restoreErr := stderrors.New("repository pack is unreadable")
+	repository := &restoreRepositoryStub{restore: func(_ context.Context, _, target, _ string) error {
+		require.NoError(t, os.WriteFile(filepath.Join(target, "partial"), []byte("partial"), 0o600))
+		return restoreErr
+	}}
+	backup := newRestoreBackupForTest(repository)
+	writer := newObservingWriter()
+
+	err := backup.DownloadTarGz(context.Background(), writer)
+	require.ErrorIs(t, err, restoreErr)
+	require.Empty(t, writer.Bytes(), "restore failures must happen before the HTTP archive starts")
+	entries, readErr := os.ReadDir(downloadTemp)
+	require.NoError(t, readErr)
+	require.Empty(t, entries, "partial restore must be removed after failure")
+}
+
+func TestDownloadTarGzUsesCallerContextBeforeRepositoryAccess(t *testing.T) {
+	setDownloadTempDirectory(t)
+	repository := &restoreRepositoryStub{}
+	backup := newRestoreBackupForTest(repository)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := backup.DownloadTarGz(ctx, io.Discard)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, repository.restoreCalled)
+}
+
+func TestDownloadTarGzRejectsUnknownRestoreSizeBeforeRepositoryAccess(t *testing.T) {
+	downloadTemp := setDownloadTempDirectory(t)
+	repository := &restoreRepositoryStub{}
+	backup := newRestoreBackupForTest(repository)
+	backup.snapshot.RestoreMetadataKnown = false
+	writer := newObservingWriter()
+
+	err := backup.DownloadTarGz(context.Background(), writer)
+	require.ErrorContains(t, err, "restore-size metadata")
+	require.False(t, repository.restoreCalled)
+	require.Empty(t, writer.Bytes())
+	entries, readErr := os.ReadDir(downloadTemp)
+	require.NoError(t, readErr)
+	require.Empty(t, entries)
+}
+
+func TestDownloadTarGzRejectsInsufficientStagingSpaceBeforeRestore(t *testing.T) {
+	downloadTemp := setDownloadTempDirectory(t)
+	repository := &restoreRepositoryStub{}
+	backup := newRestoreBackupForTest(repository)
+	backup.snapshot.RestoreBytes = math.MaxInt64 - 2*downloadEntrySpaceAllowance
+	backup.snapshot.RestoreEntries = 1
+	writer := newObservingWriter()
+
+	err := backup.DownloadTarGz(context.Background(), writer)
+	require.ErrorContains(t, err, "insufficient host space")
+	require.False(t, repository.restoreCalled)
+	require.Empty(t, writer.Bytes())
+	entries, readErr := os.ReadDir(downloadTemp)
+	require.NoError(t, readErr)
+	require.Empty(t, entries)
+}
+
+func assertDiskBackedTarGzContents(t *testing.T, archive []byte) {
+	t.Helper()
+	gzipReader, err := gzip.NewReader(bytes.NewReader(archive))
+	require.NoError(t, err)
+	tarReader := tar.NewReader(gzipReader)
+	entries := make(map[string]*tar.Header)
+	contents := make(map[string][]byte)
+	for {
+		header, err := tarReader.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		name := strings.TrimSuffix(header.Name, "/")
+		copyHeader := *header
+		entries[name] = &copyHeader
+		if header.Typeflag == tar.TypeReg || header.Typeflag == tar.TypeRegA {
+			contents[name], err = io.ReadAll(tarReader)
+			require.NoError(t, err)
+		}
+	}
+	require.NoError(t, gzipReader.Close())
+	require.Equal(t, []byte("restored before download"), contents["proof.txt"])
+	require.Equal(t, []byte{0x00, 0xfe, 0xff}, contents["nested/data.bin"])
+	require.Contains(t, entries, "empty")
+	require.Contains(t, entries, "proof-link")
+	require.Equal(t, byte(tar.TypeDir), entries["empty"].Typeflag)
+	require.Equal(t, byte(tar.TypeSymlink), entries["proof-link"].Typeflag)
+	require.Equal(t, "proof.txt", entries["proof-link"].Linkname)
 }
 
 func TestRusticDumpArgsUseNativeTarGzArchive(t *testing.T) {

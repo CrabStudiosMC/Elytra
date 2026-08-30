@@ -1,8 +1,11 @@
 package backup
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +25,7 @@ func TestRepositoryOperationsResolveHistoricalBackupUUIDToCanonicalSnapshot(t *t
         "snapshots": [{
             "id": "` + canonicalID + `",
             "paths": ["/srv/server-1"],
+            "summary": {"total_bytes_processed": 7, "total_files_processed": 1, "total_dirs_processed": 1},
             "tags": ["backup_uuid:` + backupUUID + `", "server_uuid:server-1", "type:server_backup"]
         }]
     }]`
@@ -39,7 +43,16 @@ func TestRepositoryOperationsResolveHistoricalBackupUUIDToCanonicalSnapshot(t *t
 			backup := &RusticBackup{repository: repository, snapshot: resolved}
 			var archive bytes.Buffer
 			require.NoError(t, backup.DownloadTarGz(context.Background(), &archive))
-			require.Equal(t, "archive", archive.String())
+			gzipReader, err := gzip.NewReader(bytes.NewReader(archive.Bytes()))
+			require.NoError(t, err)
+			tarReader := tar.NewReader(gzipReader)
+			header, err := tarReader.Next()
+			require.NoError(t, err)
+			require.Equal(t, "archive.txt", header.Name)
+			contents, err := io.ReadAll(tarReader)
+			require.NoError(t, err)
+			require.Equal(t, "archive", string(contents))
+			require.NoError(t, gzipReader.Close())
 
 			require.NoError(t, repository.RestoreSnapshot(
 				context.Background(), backupUUID, t.TempDir(), "/srv/server-1",
@@ -48,8 +61,8 @@ func TestRepositoryOperationsResolveHistoricalBackupUUIDToCanonicalSnapshot(t *t
 
 			calls, err := os.ReadFile(callsFile)
 			require.NoError(t, err)
-			require.Contains(t, string(calls), "dump --archive targz "+canonicalID+":/srv/server-1")
 			require.Contains(t, string(calls), "restore "+canonicalID+":/srv/server-1")
+			require.NotContains(t, string(calls), "dump --archive targz")
 			require.Contains(t, string(calls), "forget "+canonicalID)
 			require.NotContains(t, string(calls), "forget "+backupUUID)
 		})
@@ -124,10 +137,11 @@ case "$1" in
     snapshots)
         printf '%s' "$ELYTRA_IDENTIFIER_TEST_SNAPSHOTS"
         ;;
-    dump)
-        printf 'archive'
-        ;;
-    restore|forget)
+    restore)
+		mkdir -p "$3"
+		printf 'archive' > "$3/archive.txt"
+		;;
+    forget)
         ;;
     *)
         exit 97

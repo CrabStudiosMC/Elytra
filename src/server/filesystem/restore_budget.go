@@ -117,6 +117,21 @@ func (b *RestoreBudget) ReserveSpace(size int64) (func(), error) {
 	return reservation.release, nil
 }
 
+// ReserveRestoreSpace reserves the complete host-space and inode requirement
+// for an operation which must materialize a tree before it can validate each
+// entry individually. The returned release function must remain held until the
+// materialized tree has been removed.
+func ReserveRestoreSpace(target string, bytes int64, entries uint64) (func(), error) {
+	if entries == 0 {
+		entries = 1
+	}
+	reservation, err := reserveRestoreSpaceWithInodes(target, bytes, entries)
+	if err != nil {
+		return nil, err
+	}
+	return reservation.release, nil
+}
+
 func (b *RestoreBudget) rollbackEntry(size int64) {
 	b.mu.Lock()
 	b.usedEntries--
@@ -170,8 +185,15 @@ var restoreStatfs = unix.Statfs
 // write, preventing concurrent restores from both observing and consuming the
 // same free blocks.
 func reserveRestoreSpace(target string, amount int64) (*restoreSpaceReservation, error) {
+	return reserveRestoreSpaceWithInodes(target, amount, 1)
+}
+
+func reserveRestoreSpaceWithInodes(target string, amount int64, inodes uint64) (*restoreSpaceReservation, error) {
 	if amount <= 0 {
 		return nil, fmt.Errorf("restore-space reservation must be positive")
+	}
+	if inodes == 0 {
+		return nil, fmt.Errorf("restore-inode reservation must be positive")
 	}
 
 	restoreSpaceLedger.Lock()
@@ -216,15 +238,15 @@ func reserveRestoreSpace(target string, amount int64) (*restoreSpaceReservation,
 			return nil, fmt.Errorf("insufficient host inodes for restore: safety reserve is %d inodes", inodeSafety)
 		}
 		usableInodes := freeInodes - inodeSafety
-		if pending.inodes >= usableInodes {
-			return nil, fmt.Errorf("insufficient host inodes for restore: %d inodes already reserved", pending.inodes)
+		if pending.inodes > usableInodes || inodes > usableInodes-pending.inodes {
+			return nil, fmt.Errorf("insufficient host inodes for restore: need %d inodes with %d already reserved", inodes, pending.inodes)
 		}
 	}
 
 	pending.bytes += amount
-	pending.inodes++
+	pending.inodes += inodes
 	restoreSpaceLedger.pending[uint64(st.Dev)] = pending
-	return &restoreSpaceReservation{device: uint64(st.Dev), bytes: amount, inodes: 1}, nil
+	return &restoreSpaceReservation{device: uint64(st.Dev), bytes: amount, inodes: inodes}, nil
 }
 
 func statRestoreFilesystem(path string) (*unix.Stat_t, error) {

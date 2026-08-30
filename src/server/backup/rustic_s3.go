@@ -328,20 +328,30 @@ func (r *S3Repository) ListSnapshots(ctx context.Context, filter map[string]stri
 	for _, result := range results {
 		for _, info := range result.Snapshots {
 			size := int64(1024)
+			restoreBytes := int64(0)
+			restoreEntries := int64(0)
+			restoreMetadataKnown := info.Summary != nil
 			if info.Summary != nil && info.Summary.DataAdded > 0 {
 				size = info.Summary.DataAdded
+			}
+			if info.Summary != nil {
+				restoreBytes = info.Summary.TotalBytesProcessed
+				restoreEntries = info.Summary.TotalFilesProcessed + info.Summary.TotalDirsProcessed
 			}
 
 			tags := parseTags(info.Tags)
 			backupUUID := tags["backup_uuid"]
 
 			snapshots = append(snapshots, &Snapshot{
-				ID:         info.ID,
-				BackupUUID: backupUUID,
-				Size:       size,
-				CreatedAt:  info.Time,
-				Tags:       tags,
-				Paths:      info.Paths,
+				ID:                   info.ID,
+				BackupUUID:           backupUUID,
+				Size:                 size,
+				CreatedAt:            info.Time,
+				Tags:                 tags,
+				Paths:                info.Paths,
+				RestoreBytes:         restoreBytes,
+				RestoreEntries:       restoreEntries,
+				RestoreMetadataKnown: restoreMetadataKnown,
 			})
 		}
 	}

@@ -149,7 +149,9 @@ type SystemConfiguration struct {
 	BackupDirectory string `default:"/var/lib/elytra/backups" json:"-" yaml:"backup_directory"`
 
 	// TmpDirectory specifies where temporary files for Elytra installation processes
-	// should be created. This supports environments running docker-in-docker.
+	// and disk-backed backup downloads should be created. Backup downloads can require
+	// enough free space for the complete uncompressed snapshot. This supports
+	// environments running docker-in-docker.
 	TmpDirectory string `default:"/tmp/elytra" json:"-" yaml:"tmp_directory"`
 
 	// The user that should own all of the server files, and be used for containers.

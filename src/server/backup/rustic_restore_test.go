@@ -75,8 +75,11 @@ func newRestoreBackupForTest(repository Repository) *RusticBackup {
 	return &RusticBackup{
 		repository: repository,
 		snapshot: &Snapshot{
-			ID:         strings.Repeat("a", 64),
-			BackupUUID: "backup-1",
+			ID:                   strings.Repeat("a", 64),
+			BackupUUID:           "backup-1",
+			RestoreBytes:         512 * 1024,
+			RestoreEntries:       10,
+			RestoreMetadataKnown: true,
 			Tags: map[string]string{
 				"server_uuid": "server-1",
 			},

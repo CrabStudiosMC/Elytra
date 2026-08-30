@@ -27,12 +27,17 @@ func TestLocalRepositoryRusticUpgradeCompatibility(t *testing.T) {
 	if _, err := getRusticBinary(); err != nil {
 		t.Fatalf("current rustic binary is unavailable: %v", err)
 	}
-	elytraconfig.Set(&elytraconfig.Configuration{AuthenticationToken: "isolated-rustic-upgrade-test-token"})
-
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
 	root := t.TempDir()
+	downloadTemp := filepath.Join(root, "download-staging")
+	elytraconfig.Set(&elytraconfig.Configuration{
+		AuthenticationToken: "isolated-rustic-upgrade-test-token",
+		System: elytraconfig.SystemConfiguration{
+			TmpDirectory: downloadTemp,
+		},
+	})
 	repositoryPath := filepath.Join(root, "repository")
 	sourcePath := filepath.Join(root, "source")
 	if err := os.MkdirAll(repositoryPath, 0o700); err != nil {
@@ -139,6 +144,20 @@ func TestLocalRepositoryRusticUpgradeCompatibility(t *testing.T) {
 		t.Fatalf("streamed dump failed against legacy repository: %v", err)
 	}
 	assertUpgradeArchive(t, archive.Bytes(), proof)
+
+	archive.Reset()
+	download := &RusticBackup{repository: repository, snapshot: legacySnapshot}
+	if err := download.DownloadTarGz(ctx, &archive); err != nil {
+		t.Fatalf("disk-backed download failed against legacy repository: %v", err)
+	}
+	assertUpgradeArchive(t, archive.Bytes(), proof)
+	stagedEntries, err := os.ReadDir(downloadTemp)
+	if err != nil {
+		t.Fatalf("failed to inspect download staging cleanup: %v", err)
+	}
+	if len(stagedEntries) != 0 {
+		t.Fatalf("disk-backed legacy download left %d staging entries", len(stagedEntries))
+	}
 
 	restorePath := filepath.Join(root, "restore")
 	if err := os.MkdirAll(restorePath, 0o700); err != nil {
