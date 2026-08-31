@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +25,8 @@ import (
 
 	elytraconfig "github.com/pyrohost/elytra/src/config"
 )
+
+const experimentalEquivalentPreflightBytes = 64 << 10
 
 type observingWriter struct {
 	mu    sync.Mutex
@@ -64,6 +67,94 @@ type errorWriter struct {
 
 func (w errorWriter) Write([]byte) (int, error) {
 	return 0, w.err
+}
+
+type thresholdObservingWriter struct {
+	mu        sync.Mutex
+	buffer    bytes.Buffer
+	threshold int
+	reached   chan struct{}
+	once      sync.Once
+}
+
+func newThresholdObservingWriter(threshold int) *thresholdObservingWriter {
+	return &thresholdObservingWriter{threshold: threshold, reached: make(chan struct{})}
+}
+
+func (w *thresholdObservingWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	written, err := w.buffer.Write(p)
+	if w.buffer.Len() > w.threshold {
+		w.once.Do(func() { close(w.reached) })
+	}
+	return written, err
+}
+
+func (w *thresholdObservingWriter) Bytes() []byte {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return bytes.Clone(w.buffer.Bytes())
+}
+
+type blockingRusticGateWriter struct {
+	started chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	writes  int
+}
+
+func (w *blockingRusticGateWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	w.writes++
+	w.mu.Unlock()
+	select {
+	case <-w.started:
+	default:
+		close(w.started)
+	}
+	<-w.release
+	return len(p), nil
+}
+
+func (w *blockingRusticGateWriter) WriteCount() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.writes
+}
+
+type shortRusticGateWriter struct{}
+
+func (shortRusticGateWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return len(p) - 1, nil
+}
+
+type failOnWriteCallWriter struct {
+	mu       sync.Mutex
+	failOn   int
+	calls    int
+	written  int
+	writeErr error
+}
+
+func (w *failOnWriteCallWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.calls++
+	if w.calls >= w.failOn {
+		return 0, w.writeErr
+	}
+	w.written += len(p)
+	return len(p), nil
+}
+
+func (w *failOnWriteCallWriter) Written() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.written
 }
 
 type closeObservingRestoreRepository struct {
@@ -199,6 +290,7 @@ func TestDownloadTarGzRestoresToDiskBeforeWritingArchive(t *testing.T) {
 	assertDiskBackedTarGzContents(t, writer.Bytes())
 	require.True(t, repository.restoreCalled)
 	require.False(t, repository.streamCalled, "downloads must not use Rustic's dump stream")
+	require.False(t, repository.tarStreamCalled, "stable downloads must not use the experimental raw tar stream")
 	assertNoOwnedDownloadStages(t, downloadTemp)
 }
 
@@ -241,6 +333,334 @@ func TestPreparedDownloadSurvivesRepositoryCloseUntilDeliveryCompletes(t *testin
 	require.NoDirExists(t, stageDir)
 	require.ErrorContains(t, prepared.WriteTarGz(context.Background(), io.Discard), "closed")
 	assertNoOwnedDownloadStages(t, downloadTemp)
+}
+
+func TestStreamDownloadTarGzUsesRawRusticTarWithoutStaging(t *testing.T) {
+	downloadTemp := setDownloadTempDirectory(t)
+	repository := &restoreRepositoryStub{tarStream: func(_ context.Context, target string, writer io.Writer) error {
+		require.Equal(t, strings.Repeat("a", 64)+":/srv/server-1", target)
+		tarWriter := tar.NewWriter(writer)
+		contents := []byte("direct stream proof")
+		require.NoError(t, tarWriter.WriteHeader(&tar.Header{Name: "proof.txt", Mode: 0o600, Size: int64(len(contents))}))
+		_, err := tarWriter.Write(contents)
+		require.NoError(t, err)
+		return tarWriter.Close()
+	}}
+	backup := newRestoreBackupForTest(repository)
+
+	var archive bytes.Buffer
+	require.NoError(t, backup.StreamDownloadTarGz(context.Background(), &archive))
+	require.True(t, repository.tarStreamCalled)
+	require.False(t, repository.streamCalled, "experimental downloads must request raw tar, not Rustic's single-threaded targz")
+	require.False(t, repository.restoreCalled, "experimental downloads must not restore a staging tree")
+
+	gzipReader, err := gzip.NewReader(bytes.NewReader(archive.Bytes()))
+	require.NoError(t, err)
+	tarReader := tar.NewReader(gzipReader)
+	header, err := tarReader.Next()
+	require.NoError(t, err)
+	require.Equal(t, "proof.txt", header.Name)
+	contents, err := io.ReadAll(tarReader)
+	require.NoError(t, err)
+	require.Equal(t, []byte("direct stream proof"), contents)
+	require.NoError(t, gzipReader.Close())
+	entries, err := os.ReadDir(downloadTemp)
+	require.NoError(t, err)
+	require.Empty(t, entries, "direct streaming must not materialize a restore or archive")
+}
+
+func TestStreamDownloadTarGzProducesBytesBeforeRusticCompletes(t *testing.T) {
+	setDownloadTempDirectory(t)
+	release := make(chan struct{})
+	repository := &restoreRepositoryStub{tarStream: func(ctx context.Context, _ string, writer io.Writer) error {
+		payload := bytes.Repeat([]byte("streaming-data-0123456789"), 128*1024)
+		if _, err := writer.Write(payload); err != nil {
+			return err
+		}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}
+	backup := newRestoreBackupForTest(repository)
+	writer := newObservingWriter()
+	done := make(chan error, 1)
+	go func() { done <- backup.StreamDownloadTarGz(context.Background(), writer) }()
+
+	select {
+	case <-writer.first:
+	case err := <-done:
+		t.Fatalf("experimental stream completed before Rustic was released: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("experimental stream did not produce bytes while Rustic was running")
+	}
+	close(release)
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("experimental stream did not finish")
+	}
+}
+
+func TestStreamDownloadTarGzCancellationKillsRustic(t *testing.T) {
+	setDownloadTempDirectory(t)
+	pidFile := filepath.Join(t.TempDir(), "rustic-stream.pid")
+	repository := &restoreRepositoryStub{tarStream: func(ctx context.Context, _ string, writer io.Writer) error {
+		cmd := downloadCommand(ctx, `
+			dd if=/dev/zero bs=1048576 count=10 2>/dev/null
+			echo $$ > "$PID_FILE"
+			exec sleep 30
+		`, "PID_FILE="+pidFile)
+		return streamRusticCommand(ctx, cmd, writer)
+	}}
+	backup := newRestoreBackupForTest(repository)
+	writer := newObservingWriter()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- backup.StreamDownloadTarGz(ctx, writer) }()
+
+	select {
+	case <-writer.first:
+	case <-time.After(3 * time.Second):
+		t.Fatal("experimental stream did not start")
+	}
+	var pid int
+	require.Eventually(t, func() bool {
+		value, err := os.ReadFile(pidFile)
+		if err != nil {
+			return false
+		}
+		pid, err = strconv.Atoi(strings.TrimSpace(string(value)))
+		return err == nil && pid > 0
+	}, 2*time.Second, 10*time.Millisecond)
+
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(3 * time.Second):
+		t.Fatal("experimental Rustic process survived cancellation")
+	}
+	require.Eventually(t, func() bool { return syscall.Kill(pid, 0) == syscall.ESRCH }, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestStreamDownloadTarGzPropagatesRusticAndCompressionFailures(t *testing.T) {
+	setDownloadTempDirectory(t)
+	streamErr := stderrors.New("sanitized rustic stream failure")
+	writeErr := stderrors.New("client disconnected")
+	repository := &restoreRepositoryStub{tarStream: func(_ context.Context, _ string, writer io.Writer) error {
+		_, _ = writer.Write(bytes.Repeat([]byte("x"), 2<<20))
+		return streamErr
+	}}
+	backup := newRestoreBackupForTest(repository)
+
+	err := backup.StreamDownloadTarGz(context.Background(), errorWriter{err: writeErr})
+	require.ErrorIs(t, err, streamErr)
+	require.ErrorIs(t, err, writeErr)
+}
+
+func TestStreamDownloadTarGzDoesNotFlushBufferedFooterAfterRusticFailure(t *testing.T) {
+	setDownloadTempDirectory(t)
+	streamErr := stderrors.New("rustic raw tar failed")
+	payload := make([]byte, 512*1024)
+	_, err := rand.New(rand.NewSource(1)).Read(payload)
+	require.NoError(t, err)
+	repository := &restoreRepositoryStub{tarStream: func(_ context.Context, _ string, writer io.Writer) error {
+		_, err := writer.Write(payload)
+		require.NoError(t, err)
+		return streamErr
+	}}
+	backup := newRestoreBackupForTest(repository)
+	var compressed bytes.Buffer
+
+	err = backup.StreamDownloadTarGz(context.Background(), &compressed)
+	require.ErrorIs(t, err, streamErr)
+	require.Less(t, compressed.Len(), experimentalEquivalentPreflightBytes,
+		"known failure flushed enough buffered output to cross the HTTP preflight")
+}
+
+func TestStreamDownloadTarGzCommittedFailureHasNoCleanGzipFooter(t *testing.T) {
+	setDownloadTempDirectory(t)
+	streamErr := stderrors.New("rustic failed after output")
+	payload := make([]byte, 4*1024*1024)
+	_, err := rand.New(rand.NewSource(2)).Read(payload)
+	require.NoError(t, err)
+	target := newThresholdObservingWriter(experimentalEquivalentPreflightBytes)
+	repository := &restoreRepositoryStub{tarStream: func(_ context.Context, _ string, writer io.Writer) error {
+		_, err := writer.Write(payload)
+		if err != nil {
+			return err
+		}
+		select {
+		case <-target.reached:
+		case <-time.After(3 * time.Second):
+			return stderrors.New("compressed output did not cross preflight boundary")
+		}
+		return streamErr
+	}}
+	backup := newRestoreBackupForTest(repository)
+
+	err = backup.StreamDownloadTarGz(context.Background(), target)
+	require.ErrorIs(t, err, streamErr)
+	compressed := target.Bytes()
+	require.Greater(t, len(compressed), experimentalEquivalentPreflightBytes,
+		"fixture did not cross the HTTP preflight boundary")
+	gzipReader, gzipErr := gzip.NewReader(bytes.NewReader(compressed))
+	require.NoError(t, gzipErr)
+	_, readErr := io.ReadAll(gzipReader)
+	require.Error(t, readErr, "known-truncated stream must not have a clean gzip footer")
+}
+
+func TestStreamDownloadTarGzCancellationBeforeCloseDoesNotPublishFooter(t *testing.T) {
+	setDownloadTempDirectory(t)
+	payload := make([]byte, 4*1024*1024)
+	_, err := rand.New(rand.NewSource(3)).Read(payload)
+	require.NoError(t, err)
+	target := newThresholdObservingWriter(experimentalEquivalentPreflightBytes)
+	ctx, cancel := context.WithCancel(context.Background())
+	repository := &restoreRepositoryStub{tarStream: func(_ context.Context, _ string, writer io.Writer) error {
+		if _, err := writer.Write(payload); err != nil {
+			return err
+		}
+		select {
+		case <-target.reached:
+		case <-time.After(3 * time.Second):
+			return stderrors.New("compressed output did not cross preflight boundary")
+		}
+		cancel()
+		return nil
+	}}
+	backup := newRestoreBackupForTest(repository)
+
+	err = backup.StreamDownloadTarGz(ctx, target)
+	require.ErrorIs(t, err, context.Canceled)
+	compressed := target.Bytes()
+	require.Greater(t, len(compressed), experimentalEquivalentPreflightBytes)
+	gzipReader, gzipErr := gzip.NewReader(bytes.NewReader(compressed))
+	require.NoError(t, gzipErr)
+	_, readErr := io.ReadAll(gzipReader)
+	require.Error(t, readErr, "canceled stream must not receive a clean gzip footer")
+}
+
+func TestBackupCompressionOutputGateNormalizesShortWrites(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	gate := &backupCompressionOutputGate{ctx: ctx, cancel: cancel, target: shortRusticGateWriter{}}
+	written, err := gate.Write([]byte("gzip trailer"))
+	require.Equal(t, len("gzip trailer"), written, "pgzip must be allowed to drain")
+	require.NoError(t, err, "pgzip must not observe downstream failures")
+	require.ErrorIs(t, gate.Error(), io.ErrShortWrite)
+	require.True(t, gate.discard)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	written, err = gate.Write([]byte("suppressed footer"))
+	require.Equal(t, len("suppressed footer"), written)
+	require.NoError(t, err)
+}
+
+func TestBackupCompressionOutputGateDiscardWaitsForInflightWriteAndSuppressesLaterWrites(t *testing.T) {
+	target := &blockingRusticGateWriter{started: make(chan struct{}), release: make(chan struct{})}
+	gate := &backupCompressionOutputGate{target: target}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := gate.Write([]byte("in-flight"))
+		writeDone <- err
+	}()
+	<-target.started
+
+	discardDone := make(chan struct{})
+	go func() {
+		gate.Discard()
+		close(discardDone)
+	}()
+	select {
+	case <-discardDone:
+		t.Fatal("Discard returned while a target write was still in flight")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(target.release)
+	require.NoError(t, <-writeDone)
+	select {
+	case <-discardDone:
+	case <-time.After(time.Second):
+		t.Fatal("Discard did not finish after the in-flight write")
+	}
+
+	written, err := gate.Write([]byte("suppressed"))
+	require.NoError(t, err)
+	require.Equal(t, len("suppressed"), written)
+	require.Equal(t, 1, target.WriteCount(), "discarded output reached the target")
+}
+
+func TestStreamDownloadTarGzWriterFailureCancelsAndReapsRusticWithoutBlockingPgzipClose(t *testing.T) {
+	setDownloadTempDirectory(t)
+	pidFile := filepath.Join(t.TempDir(), "rustic-writer-failure.pid")
+	writeErr := stderrors.New("client disconnected after stream commit")
+	target := &failOnWriteCallWriter{failOn: 3, writeErr: writeErr}
+	repository := &restoreRepositoryStub{tarStream: func(ctx context.Context, _ string, writer io.Writer) error {
+		cmd := downloadCommand(ctx, `
+			echo $$ > "$PID_FILE"
+			dd if=/dev/urandom bs=1048576 count=32 2>/dev/null
+			exec sleep 30
+		`, "PID_FILE="+pidFile)
+		return streamRusticCommand(ctx, cmd, writer)
+	}}
+	backup := newRestoreBackupForTest(repository)
+	done := make(chan error, 1)
+	go func() { done <- backup.StreamDownloadTarGz(context.Background(), target) }()
+
+	var pid int
+	require.Eventually(t, func() bool {
+		value, err := os.ReadFile(pidFile)
+		if err != nil {
+			return false
+		}
+		pid, err = strconv.Atoi(strings.TrimSpace(string(value)))
+		return err == nil && pid > 0
+	}, 2*time.Second, 10*time.Millisecond)
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, writeErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("downstream failure did not cancel Rustic and drain pgzip workers")
+	}
+	require.Greater(t, target.Written(), experimentalEquivalentPreflightBytes,
+		"fixture failed before the HTTP stream would be committed")
+	require.Eventually(t, func() bool { return syscall.Kill(pid, 0) == syscall.ESRCH }, 2*time.Second, 10*time.Millisecond,
+		"Rustic process was not killed and reaped after client disconnect")
+}
+
+func TestStreamDownloadTarGzValidatesBeforeRepositoryAccess(t *testing.T) {
+	setDownloadTempDirectory(t)
+	tests := []struct {
+		name  string
+		id    string
+		paths []string
+	}{
+		{name: "invalid snapshot id", id: "not-a-snapshot", paths: []string{"/srv/server-1"}},
+		{name: "relative source", id: strings.Repeat("a", 64), paths: []string{"srv/server-1"}},
+		{name: "parent traversal", id: strings.Repeat("a", 64), paths: []string{"/srv/../server-1"}},
+		{name: "multiple sources", id: strings.Repeat("a", 64), paths: []string{"/srv/server-1", "/srv/server-2"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repository := &restoreRepositoryStub{}
+			backup := newRestoreBackupForTest(repository)
+			backup.snapshot.ID = tt.id
+			backup.snapshot.Paths = tt.paths
+			require.Error(t, backup.StreamDownloadTarGz(context.Background(), io.Discard))
+			require.False(t, repository.tarStreamCalled)
+			require.False(t, repository.restoreCalled)
+		})
+	}
+
+	repository := &restoreRepositoryStub{}
+	backup := newRestoreBackupForTest(repository)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, backup.StreamDownloadTarGz(ctx, io.Discard), context.Canceled)
+	require.False(t, repository.tarStreamCalled)
 }
 
 func TestStreamRusticCommandCancellationKillsRustic(t *testing.T) {
@@ -298,6 +718,30 @@ func TestDownloadTarGzPropagatesWriterFailure(t *testing.T) {
 	assertNoOwnedDownloadStages(t, downloadTemp)
 }
 
+func TestDownloadTarGzLargeWriterFailureDrainsCompressionAndCleansStaging(t *testing.T) {
+	downloadTemp := setDownloadTempDirectory(t)
+	payload := make([]byte, 16*1024*1024)
+	_, err := rand.New(rand.NewSource(4)).Read(payload)
+	require.NoError(t, err)
+	repository := &restoreRepositoryStub{restore: func(_ context.Context, _, target, _ string) error {
+		return os.WriteFile(filepath.Join(target, "large.bin"), payload, 0o600)
+	}}
+	backup := newRestoreBackupForTest(repository)
+	writeErr := stderrors.New("staged client disconnected")
+	target := &failOnWriteCallWriter{failOn: 3, writeErr: writeErr}
+	done := make(chan error, 1)
+	go func() { done <- backup.DownloadTarGz(context.Background(), target) }()
+
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, writeErr)
+	case <-time.After(5 * time.Second):
+		t.Fatal("stable download did not drain pgzip after downstream failure")
+	}
+	require.Greater(t, target.Written(), experimentalEquivalentPreflightBytes)
+	assertNoOwnedDownloadStages(t, downloadTemp)
+}
+
 func TestStreamRusticCommandPropagatesRedactedCommandFailure(t *testing.T) {
 	const secret = "s3-secret-that-must-not-escape"
 	cmd := downloadCommand(context.Background(), `
@@ -311,9 +755,31 @@ func TestStreamRusticCommandPropagatesRedactedCommandFailure(t *testing.T) {
 	`, "DOWNLOAD_SECRET="+secret)
 	err := streamRusticCommand(context.Background(), cmd, io.Discard)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "rustic archive stream failed")
+	require.Contains(t, err.Error(), "rustic archive stream exit error")
 	require.NotContains(t, err.Error(), secret)
 	require.Less(t, len(err.Error()), 512, "bounded stderr must not be returned in the error")
+}
+
+func TestStreamRusticCommandReturnsActionableSanitizedFailure(t *testing.T) {
+	const secret = "credential-that-must-stay-private"
+	tests := []struct {
+		name       string
+		diagnostic string
+		want       string
+	}{
+		{name: "authorization", diagnostic: "AccessDenied " + secret, want: "repository authentication or authorization failed"},
+		{name: "transport", diagnostic: "connection reset by peer " + secret, want: "repository transport failed or timed out"},
+		{name: "missing pack", diagnostic: "pack abcdef01 not found " + secret, want: "missing pack file referenced by index"},
+		{name: "integrity", diagnostic: "pack abcdef01 verification failed " + secret, want: "repository data pack failed integrity verification"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := downloadCommand(context.Background(), `printf '%s' "$DIAGNOSTIC" >&2; exit 1`, "DIAGNOSTIC="+tc.diagnostic)
+			err := streamRusticCommand(context.Background(), cmd, io.Discard)
+			require.ErrorContains(t, err, tc.want)
+			require.NotContains(t, err.Error(), secret)
+		})
+	}
 }
 
 func TestDownloadTarGzValidatesSnapshotTargetBeforeRestoring(t *testing.T) {
@@ -488,6 +954,11 @@ func assertDiskBackedTarGzContents(t *testing.T, archive []byte) {
 func TestRusticDumpArgsUseNativeTarGzArchive(t *testing.T) {
 	target := fmt.Sprintf("%s:/srv/server-1", strings.Repeat("a", 64))
 	require.Equal(t, []string{"--no-progress", "dump", "--archive", "targz", target}, rusticDumpArgs(target))
+}
+
+func TestRusticDumpTarArgsUseNativeRawTarArchive(t *testing.T) {
+	target := fmt.Sprintf("%s:/srv/server-1", strings.Repeat("a", 64))
+	require.Equal(t, []string{"--no-progress", "dump", "--archive", "tar", target}, rusticDumpTarArgs(target))
 }
 
 func TestBoundedStderrCapsCapturedDiagnostics(t *testing.T) {

@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
 	stderrors "errors"
 	"io"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
@@ -397,6 +399,11 @@ func TestS3RepositoryMinIODiskBackedDownload(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(source, "nested", "data.bin"), []byte{0x00, 0x01, 0xfe, 0xff}, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Keep this larger than the production failure boundary that originally
+	// motivated the experimental path. Incompressible data forces a multi-pack
+	// S3 snapshot and prevents a tiny, highly-compressible fixture from giving a
+	// false sense of safety around streaming and gzip finalization.
+	largeProof := writeDeterministicS3Proof(t, filepath.Join(source, "large-random.bin"), 40<<20)
 	if err := os.Symlink("proof.txt", filepath.Join(source, "proof-link")); err != nil {
 		t.Fatal(err)
 	}
@@ -452,13 +459,18 @@ func TestS3RepositoryMinIODiskBackedDownload(t *testing.T) {
 	if err := backup.DownloadTarGz(ctx, &archive); err != nil {
 		t.Fatalf("failed to download disk-backed S3 snapshot as tar.gz: %v", err)
 	}
-	assertTarGzContents(t, archive.Bytes())
+	assertTarGzContents(t, archive.Bytes(), largeProof)
+	archive.Reset()
+	if err := backup.StreamDownloadTarGz(ctx, &archive); err != nil {
+		t.Fatalf("failed to download experimental S3 stream as tar.gz: %v", err)
+	}
+	assertTarGzContents(t, archive.Bytes(), largeProof)
 
 	// Exercise the production restore path against the same real S3/Rustic
 	// stream. This proves the safe extractor understands Rustic's exact tar
 	// layout rather than only synthetic test archives.
 	restoreTarget := t.TempDir()
-	budget, err := serverfs.NewRestoreBudget(restoreTarget, 1024*1024)
+	budget, err := serverfs.NewRestoreBudget(restoreTarget, 64<<20)
 	if err != nil {
 		t.Fatalf("failed to create restore budget: %v", err)
 	}
@@ -472,6 +484,7 @@ func TestS3RepositoryMinIODiskBackedDownload(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(restoreTarget, "excluded.tmp")); !os.IsNotExist(err) {
 		t.Fatalf("safely restored snapshot contains excluded.tmp: %v", err)
 	}
+	assertFileSHA256(t, filepath.Join(restoreTarget, "large-random.bin"), largeProof)
 	// Ensure hardlinked source data remains readable regardless of whether the
 	// selected Rustic release flattens it or emits a tar hardlink record. The
 	// safe extractor separately covers genuine tar TypeLink records.
@@ -495,7 +508,7 @@ func TestS3RepositoryMinIODiskBackedDownload(t *testing.T) {
 	}
 }
 
-func assertTarGzContents(t *testing.T, archive []byte) {
+func assertTarGzContents(t *testing.T, archive []byte, largeProof [sha256.Size]byte) {
 	t.Helper()
 	gz, err := gzip.NewReader(bytes.NewReader(archive))
 	if err != nil {
@@ -509,6 +522,7 @@ func assertTarGzContents(t *testing.T, archive []byte) {
 		nestedFound  bool
 		emptyFound   bool
 		symlinkFound bool
+		largeFound   bool
 	)
 	for {
 		header, err := tarReader.Next()
@@ -538,6 +552,12 @@ func assertTarGzContents(t *testing.T, archive []byte) {
 			if bytes.Equal(content, []byte{0x00, 0x01, 0xfe, 0xff}) {
 				nestedFound = true
 			}
+		case strings.HasSuffix(name, "/large-random.bin") || name == "large-random.bin":
+			hash := sha256.New()
+			if _, err := io.Copy(hash, tarReader); err != nil {
+				t.Fatal(err)
+			}
+			largeFound = bytes.Equal(hash.Sum(nil), largeProof[:])
 		case (strings.HasSuffix(name, "/empty") || name == "empty") && header.Typeflag == tar.TypeDir:
 			emptyFound = true
 		case (strings.HasSuffix(name, "/proof-link") || name == "proof-link") && header.Typeflag == tar.TypeSymlink:
@@ -550,8 +570,47 @@ func assertTarGzContents(t *testing.T, archive []byte) {
 		t.Fatalf("gzip stream did not close cleanly: %v", err)
 	}
 
-	if !proofFound || !nestedFound || !emptyFound || !symlinkFound {
-		t.Fatalf("archive contents incomplete: proof=%t nested=%t empty=%t symlink=%t", proofFound, nestedFound, emptyFound, symlinkFound)
+	if !proofFound || !nestedFound || !emptyFound || !symlinkFound || !largeFound {
+		t.Fatalf("archive contents incomplete: proof=%t nested=%t empty=%t symlink=%t large=%t", proofFound, nestedFound, emptyFound, symlinkFound, largeFound)
+	}
+}
+
+func writeDeterministicS3Proof(t *testing.T, path string, size int64) [sha256.Size]byte {
+	t.Helper()
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := sha256.New()
+	written, copyErr := io.CopyN(io.MultiWriter(file, hash), rand.New(rand.NewSource(42)), size)
+	closeErr := file.Close()
+	if copyErr != nil {
+		t.Fatal(copyErr)
+	}
+	if closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if written != size {
+		t.Fatalf("large S3 proof wrote %d bytes, want %d", written, size)
+	}
+	var sum [sha256.Size]byte
+	copy(sum[:], hash.Sum(nil))
+	return sum
+}
+
+func assertFileSHA256(t *testing.T, path string, want [sha256.Size]byte) {
+	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(hash, file); err != nil {
+		t.Fatal(err)
+	}
+	if got := hash.Sum(nil); !bytes.Equal(got, want[:]) {
+		t.Fatalf("SHA-256 mismatch for %s", path)
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -216,12 +217,84 @@ type PreparedRusticDownload struct {
 	cleanupErr          error
 }
 
+// backupCompressionOutputGate isolates pgzip from downstream writer failures
+// for both staged and direct backup downloads. pgzip must still be closed to
+// drain its workers; switching this gate to discard prevents Close from
+// publishing buffered bytes or a clean gzip footer after a known failure.
+type backupCompressionOutputGate struct {
+	mu        sync.Mutex
+	ctx       context.Context
+	cancel    context.CancelFunc
+	target    io.Writer
+	discard   bool
+	outputErr error
+}
+
+func (g *backupCompressionOutputGate) Write(p []byte) (int, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.discard {
+		return len(p), nil
+	}
+	if g.ctx != nil {
+		if err := g.ctx.Err(); err != nil {
+			g.failLocked(err)
+			return len(p), nil
+		}
+	}
+	written, err := g.target.Write(p)
+	if written < 0 || written > len(p) {
+		written = 0
+		err = io.ErrShortWrite
+	}
+	if written != len(p) && err == nil {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		g.failLocked(err)
+	}
+	// pgzip v1.2.6 can leave its result-listener goroutine blocked when its
+	// destination returns an error. Record the real transport failure, cancel
+	// Rustic, and report successful consumption to pgzip so Close can drain all
+	// workers into this gate's discard mode and close its results channel.
+	return len(p), nil
+}
+
+func (g *backupCompressionOutputGate) Discard() {
+	g.mu.Lock()
+	g.discard = true
+	g.mu.Unlock()
+}
+
+func (g *backupCompressionOutputGate) Error() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.outputErr
+}
+
+func (g *backupCompressionOutputGate) failLocked(err error) {
+	if g.outputErr == nil {
+		g.outputErr = err
+	}
+	g.discard = true
+	if g.cancel != nil {
+		g.cancel()
+	}
+}
+
 // rusticArchiveStreamer is implemented by rustic repositories that can dump a
 // snapshot directly to a tar.gz stream. It deliberately remains separate from
 // Repository: maintenance-only repository users do not need to implement a
 // download operation, while RusticBackup can still require it at runtime.
 type rusticArchiveStreamer interface {
 	streamSnapshotTarGz(context.Context, string, io.Writer) error
+}
+
+// rusticTarStreamer is used only by the opt-in download path. Rustic's native
+// targz encoder is single-threaded; requesting raw tar lets Elytra apply its
+// existing bounded parallel gzip configuration without staging the snapshot.
+type rusticTarStreamer interface {
+	streamSnapshotTar(context.Context, string, io.Writer) error
 }
 
 // rusticRestoreMetadataReader is implemented by Rustic repositories that can
@@ -782,6 +855,83 @@ func (r *RusticBackup) DownloadTarGz(ctx context.Context, writer io.Writer) erro
 	return prepared.WriteTarGz(ctx, writer)
 }
 
+// StreamDownloadTarGz is the opt-in direct-download path. Rustic reconstructs
+// the selected snapshot as raw tar and Elytra applies bounded parallel gzip
+// while forwarding it, without materializing a restore tree or archive on
+// local disk.
+//
+// Unlike DownloadTarGz, this method needs the repository for the entire write.
+// The HTTP caller must therefore retain the server's backup repository lease
+// and keep this RusticBackup open until the method returns.
+func (r *RusticBackup) StreamDownloadTarGz(ctx context.Context, writer io.Writer) error {
+	if !r.CanDownload() {
+		return errors.New("backup cannot be downloaded")
+	}
+	if ctx == nil {
+		return errors.New("download context is required")
+	}
+	if writer == nil {
+		return errors.New("download writer is required")
+	}
+	if r.repository == nil {
+		return errors.New("backup repository is closed")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(r.snapshot.Paths) != 1 {
+		return errors.New("snapshot does not contain exactly one source path")
+	}
+
+	target, err := rusticDumpTarget(r.snapshot.ID, r.snapshot.Paths[0])
+	if err != nil {
+		return err
+	}
+	streamer, ok := r.repository.(rusticTarStreamer)
+	if !ok {
+		return errors.New("backup repository does not support streaming downloads")
+	}
+
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
+	outputGate := &backupCompressionOutputGate{ctx: streamCtx, cancel: cancelStream, target: writer}
+	gzipWriter, err := pgzip.NewWriterLevel(outputGate, backupDownloadCompressionLevel(config.Get().System.Backups.CompressionLevel))
+	if err != nil {
+		return errors.Wrap(err, "failed to initialize streaming backup compression")
+	}
+	if err := gzipWriter.SetConcurrency(1<<20, backupDownloadCompressionConcurrency(runtime.GOMAXPROCS(0))); err != nil {
+		outputGate.Discard()
+		closeErr := gzipWriter.Close()
+		return stderrors.Join(
+			errors.Wrap(err, "failed to configure streaming backup compression"),
+			errors.Wrap(closeErr, "failed to close streaming backup compression"),
+			outputGate.Error(),
+		)
+	}
+
+	streamErr := streamer.streamSnapshotTar(streamCtx, target, gzipWriter)
+	if streamErr == nil {
+		streamErr = streamCtx.Err()
+	}
+	gateErr := outputGate.Error()
+	if gateErr != nil && ctx.Err() == nil && errors.Is(streamErr, context.Canceled) {
+		// The gate canceled only the child process after a downstream write
+		// failed. Return that actionable write/deadline error rather than also
+		// classifying it as a harmless request cancellation.
+		streamErr = nil
+	}
+	if streamErr != nil || gateErr != nil {
+		outputGate.Discard()
+	}
+	closeErr := gzipWriter.Close()
+	return stderrors.Join(
+		streamErr,
+		outputGate.Error(),
+		errors.Wrap(closeErr, "failed to finalize streaming backup compression"),
+		ctx.Err(),
+	)
+}
+
 // Close cleans up resources
 func (r *RusticBackup) Close() error {
 	var err error
@@ -939,13 +1089,21 @@ func createTarGzArchive(ctx context.Context, sourceDir string, writer io.Writer)
 		return errors.New("backup restore source must be a real directory")
 	}
 
-	gzipWriter, err := pgzip.NewWriterLevel(writer, backupDownloadCompressionLevel(config.Get().System.Backups.CompressionLevel))
+	archiveCtx, cancelArchive := context.WithCancel(ctx)
+	defer cancelArchive()
+	outputGate := &backupCompressionOutputGate{ctx: archiveCtx, cancel: cancelArchive, target: writer}
+	gzipWriter, err := pgzip.NewWriterLevel(outputGate, backupDownloadCompressionLevel(config.Get().System.Backups.CompressionLevel))
 	if err != nil {
 		return errors.Wrap(err, "failed to initialize backup archive compression")
 	}
 	if err := gzipWriter.SetConcurrency(1<<20, backupDownloadCompressionConcurrency(runtime.GOMAXPROCS(0))); err != nil {
-		_ = gzipWriter.Close()
-		return errors.Wrap(err, "failed to configure backup archive compression")
+		outputGate.Discard()
+		closeErr := gzipWriter.Close()
+		return stderrors.Join(
+			errors.Wrap(err, "failed to configure backup archive compression"),
+			errors.Wrap(closeErr, "failed to close backup archive compression"),
+			outputGate.Error(),
+		)
 	}
 	tarWriter := tar.NewWriter(gzipWriter)
 	copyBuffer := make([]byte, 128*1024)
@@ -953,7 +1111,7 @@ func createTarGzArchive(ctx context.Context, sourceDir string, writer io.Writer)
 		if walkErr != nil {
 			return walkErr
 		}
-		if err := ctx.Err(); err != nil {
+		if err := archiveCtx.Err(); err != nil {
 			return err
 		}
 
@@ -997,7 +1155,7 @@ func createTarGzArchive(ctx context.Context, sourceDir string, writer io.Writer)
 		if err != nil {
 			return errors.Wrap(err, "failed to open restored backup file")
 		}
-		copyErr := copyArchiveFile(ctx, tarWriter, file, copyBuffer)
+		copyErr := copyArchiveFile(archiveCtx, tarWriter, file, copyBuffer)
 		closeErr := file.Close()
 		if copyErr != nil {
 			return errors.Wrap(copyErr, "failed to write restored backup file")
@@ -1007,19 +1165,28 @@ func createTarGzArchive(ctx context.Context, sourceDir string, writer io.Writer)
 		}
 		return nil
 	})
+	gateErr := outputGate.Error()
+	if gateErr != nil && ctx.Err() == nil && errors.Is(walkErr, context.Canceled) {
+		// The child archive context was canceled by the compression output gate,
+		// not by the request. Preserve the original writer/deadline error as the
+		// failure classification returned to the HTTP layer.
+		walkErr = nil
+	}
 	if walkErr != nil {
-		_ = tarWriter.Close()
-		_ = gzipWriter.Close()
-		return walkErr
+		outputGate.Discard()
 	}
-	if err := tarWriter.Close(); err != nil {
-		_ = gzipWriter.Close()
-		return errors.Wrap(err, "failed to finalize backup tar archive")
+	tarCloseErr := tarWriter.Close()
+	if tarCloseErr != nil {
+		outputGate.Discard()
 	}
-	if err := gzipWriter.Close(); err != nil {
-		return errors.Wrap(err, "failed to finalize compressed backup archive")
-	}
-	return nil
+	gzipCloseErr := gzipWriter.Close()
+	return stderrors.Join(
+		walkErr,
+		errors.Wrap(tarCloseErr, "failed to finalize backup tar archive"),
+		errors.Wrap(gzipCloseErr, "failed to finalize compressed backup archive"),
+		outputGate.Error(),
+		ctx.Err(),
+	)
 }
 
 func copyArchiveFile(ctx context.Context, writer io.Writer, reader io.Reader, buffer []byte) error {
@@ -1389,6 +1556,10 @@ func rusticDumpArgs(target string) []string {
 	return []string{"--no-progress", "dump", "--archive", "targz", target}
 }
 
+func rusticDumpTarArgs(target string) []string {
+	return []string{"--no-progress", "dump", "--archive", "tar", target}
+}
+
 func rusticSnapshotSummaryArgs(target string) []string {
 	return []string{"--no-progress", "ls", "--summary", "--recursive", target}
 }
@@ -1494,20 +1665,6 @@ func (b *boundedStderr) Write(p []byte) (int, error) {
 	return written, nil
 }
 
-func summarizeRusticDumpFailure(stderr string) string {
-	lower := strings.ToLower(stderr)
-	switch {
-	case strings.Contains(lower, "mac check failed"), strings.Contains(lower, "data decryption failed"), strings.Contains(lower, "no suitable key found"):
-		return "rustic archive stream failed because repository decryption failed"
-	case strings.Contains(lower, "snapshot") && strings.Contains(lower, "not found"):
-		return "rustic archive stream failed because the snapshot was not found"
-	case strings.Contains(lower, "no repository config file found"):
-		return "rustic archive stream failed because the repository is unavailable"
-	default:
-		return "rustic archive stream failed"
-	}
-}
-
 // streamRusticCommand copies stdout to the HTTP writer while rustic is still
 // running. A writer failure terminates rustic immediately so it cannot keep
 // downloading S3 packs after the client has disconnected. CommandContext kills
@@ -1551,7 +1708,7 @@ func streamRusticCommand(ctx context.Context, cmd *exec.Cmd, writer io.Writer) e
 		return errors.Wrap(copyErr, "failed to copy rustic archive stream")
 	}
 	if waitErr != nil {
-		return errors.Wrap(waitErr, summarizeRusticDumpFailure(string(stderr.data)))
+		return errors.Wrap(waitErr, summarizeRusticFailure("archive stream", string(stderr.data), waitErr))
 	}
 	return nil
 }

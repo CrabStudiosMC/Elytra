@@ -755,6 +755,16 @@ func (r *S3Repository) streamSnapshotTarGz(ctx context.Context, target string, w
 	return streamRusticCommand(ctx, cmd, writer)
 }
 
+// streamSnapshotTar emits Rustic's raw S3-backed tar stream. The experimental
+// HTTP path compresses it with Elytra's bounded parallel gzip encoder.
+func (r *S3Repository) streamSnapshotTar(ctx context.Context, target string, writer io.Writer) error {
+	cmd, err := r.buildCommand(ctx, rusticDumpTarArgs(target)...)
+	if err != nil {
+		return errors.Wrap(err, "failed to build rustic tar command")
+	}
+	return streamRusticCommand(ctx, cmd, writer)
+}
+
 func (r *S3Repository) snapshotRestoreMetadata(ctx context.Context, snapshotID, sourcePath string) (int64, int64, error) {
 	target, err := rusticDumpTarget(snapshotID, sourcePath)
 	if err != nil {

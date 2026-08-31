@@ -16,11 +16,14 @@ import (
 )
 
 type restoreRepositoryStub struct {
-	restoreCalled bool
-	restore       func(context.Context, string, string, string) error
-	streamCalled  bool
-	streamTarget  string
-	stream        func(context.Context, string, io.Writer) error
+	restoreCalled   bool
+	restore         func(context.Context, string, string, string) error
+	streamCalled    bool
+	streamTarget    string
+	stream          func(context.Context, string, io.Writer) error
+	tarStreamCalled bool
+	tarStreamTarget string
+	tarStream       func(context.Context, string, io.Writer) error
 }
 
 func (r *restoreRepositoryStub) Initialize(context.Context) error { return nil }
@@ -55,6 +58,14 @@ func (r *restoreRepositoryStub) streamSnapshotTarGz(ctx context.Context, target 
 	r.streamTarget = target
 	if r.stream != nil {
 		return r.stream(ctx, target, writer)
+	}
+	return nil
+}
+func (r *restoreRepositoryStub) streamSnapshotTar(ctx context.Context, target string, writer io.Writer) error {
+	r.tarStreamCalled = true
+	r.tarStreamTarget = target
+	if r.tarStream != nil {
+		return r.tarStream(ctx, target, writer)
 	}
 	return nil
 }

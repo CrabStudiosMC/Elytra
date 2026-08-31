@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -16,6 +17,41 @@ type backupDownloadResponseWriter struct {
 	target           io.Writer
 	setWriteDeadline func(time.Time) error
 	idleTimeout      time.Duration
+}
+
+// backupDownloadObservingWriter records the first successful response write
+// without buffering or changing backpressure. It is used only for safe timing
+// telemetry; archive data and signed URL details are never logged.
+type backupDownloadObservingWriter struct {
+	target io.Writer
+	start  time.Time
+	mu     sync.Mutex
+	first  time.Time
+}
+
+func newBackupDownloadObservingWriter(target io.Writer, start time.Time) *backupDownloadObservingWriter {
+	return &backupDownloadObservingWriter{target: target, start: start}
+}
+
+func (w *backupDownloadObservingWriter) Write(p []byte) (int, error) {
+	written, err := w.target.Write(p)
+	if written > 0 {
+		w.mu.Lock()
+		if w.first.IsZero() {
+			w.first = time.Now()
+		}
+		w.mu.Unlock()
+	}
+	return written, err
+}
+
+func (w *backupDownloadObservingWriter) timeToFirstWrite() time.Duration {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.first.IsZero() {
+		return 0
+	}
+	return w.first.Sub(w.start)
 }
 
 func newBackupDownloadResponseWriter(target io.Writer, response http.ResponseWriter, idleTimeout time.Duration) *backupDownloadResponseWriter {

@@ -308,6 +308,12 @@ type Backups struct {
 	// S3 bandwidth, CPU, and a Rustic process, so this must remain bounded.
 	DownloadConcurrency int `default:"2" json:"-" yaml:"download_concurrency"`
 
+	// ExperimentalStreamConcurrency limits the number of direct Rustic dump
+	// streams running at once. Experimental streams also consume a normal
+	// DownloadConcurrency slot; this additional guard prevents them from taking
+	// every download slot on nodes that allow more than one concurrent download.
+	ExperimentalStreamConcurrency int `default:"1" json:"-" yaml:"experimental_stream_concurrency"`
+
 	// DownloadAdmissionTimeout is the maximum number of seconds a signed backup
 	// request may wait for the server's repository lease before Elytra asks the
 	// user to retry with a fresh signed URL.

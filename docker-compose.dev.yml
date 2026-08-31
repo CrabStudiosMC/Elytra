@@ -35,6 +35,7 @@ services:
             ELYTRA_SYSTEM_DATA: "/var/lib/elytra/volumes"
             ELYTRA_SYSTEM_LOG_DIRECTORY: "/var/log/elytra"
             ELYTRA_SYSTEM_TMP_DIRECTORY: "/var/lib/elytra/tmp"
+            ELYTRA_SYSTEM_BACKUPS_EXPERIMENTAL_STREAM_CONCURRENCY: "1"
             ELYTRA_SYSTEM_BACKUPS_RUSTIC_LOCAL_REPOSITORY_PATH: "/var/lib/pterodactyl/rustic-repos"
             ELYTRA_SYSTEM_BACKUPS_RUSTIC_PRUNE_TIMEOUT: "21600"
             ELYTRA_SYSTEM_BACKUPS_RUSTIC_PRUNE_CLEANUP_TIMEOUT: "3600"

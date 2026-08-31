@@ -15,7 +15,11 @@ const (
 	FileUpload     = JwtScope("file-upload")
 	FileDownload   = JwtScope("file-download")
 	BackupDownload = JwtScope("backup-download")
-	ServerTransfer = JwtScope("transfer")
+	// BackupDownloadStream is deliberately distinct from BackupDownload. A URL
+	// minted for the stable, disk-backed path must never be replayable against
+	// the experimental direct Rustic stream (or vice versa).
+	BackupDownloadStream = JwtScope("backup-download-stream")
+	ServerTransfer       = JwtScope("transfer")
 )
 
 // Scoped is embedded into JWT payloads that participate in scope validation. The
