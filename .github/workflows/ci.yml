@@ -9,6 +9,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 env:
   RUSTIC_VERSION: v0.11.4
   RUSTIC_DIGEST: sha256:bb8e60aef240ca54ea1091f42f07d48f552edf8474062e55b5c72e7cdf3a9949
@@ -28,7 +32,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-          check-latest: true
 
       - name: Download dependencies
         run: go mod download
@@ -36,13 +39,23 @@ jobs:
       - name: Run tests
         run: go test -race ./...
 
+      - name: Cache Rustic test binaries
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rustic-upgrade
+          key: rustic-test-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTIC_DIGEST }}-${{ env.RUSTIC_PREVIOUS_DIGEST }}-${{ env.RUSTIC_LEGACY_DIGEST }}
+
       - name: Test Rustic repository upgrade compatibility
         run: |
-          current_container=$(docker create "ghcr.io/rustic-rs/rustic:${RUSTIC_VERSION}@${RUSTIC_DIGEST}")
           mkdir -p "${RUNNER_TEMP}/rustic-upgrade"
-          docker cp "${current_container}:/rustic" "${RUNNER_TEMP}/rustic-upgrade/rustic-current"
-          docker rm "${current_container}"
-          sudo install -m 0755 "${RUNNER_TEMP}/rustic-upgrade/rustic-current" /usr/local/bin/rustic
+          current_binary="${RUNNER_TEMP}/rustic-upgrade/rustic-current"
+          if [ ! -x "${current_binary}" ]; then
+            current_container=$(docker create "ghcr.io/rustic-rs/rustic:${RUSTIC_VERSION}@${RUSTIC_DIGEST}")
+            docker cp "${current_container}:/rustic" "${current_binary}"
+            docker rm "${current_container}"
+            chmod 0755 "${current_binary}"
+          fi
+          sudo install -m 0755 "${current_binary}" /usr/local/bin/rustic
 
           for legacy_version in "${RUSTIC_LEGACY_VERSION}" "${RUSTIC_PREVIOUS_VERSION}"; do
             case "${legacy_version}" in
@@ -50,11 +63,13 @@ jobs:
               "${RUSTIC_PREVIOUS_VERSION}") legacy_digest="${RUSTIC_PREVIOUS_DIGEST}" ;;
               *) echo "missing pinned digest for ${legacy_version}"; exit 1 ;;
             esac
-            legacy_container=$(docker create "ghcr.io/rustic-rs/rustic:${legacy_version}@${legacy_digest}")
             legacy_binary="${RUNNER_TEMP}/rustic-upgrade/rustic-${legacy_version}"
-            docker cp "${legacy_container}:/rustic" "${legacy_binary}"
-            docker rm "${legacy_container}"
-            chmod 0755 "${legacy_binary}"
+            if [ ! -x "${legacy_binary}" ]; then
+              legacy_container=$(docker create "ghcr.io/rustic-rs/rustic:${legacy_version}@${legacy_digest}")
+              docker cp "${legacy_container}:/rustic" "${legacy_binary}"
+              docker rm "${legacy_container}"
+              chmod 0755 "${legacy_binary}"
+            fi
             ELYTRA_TEST_RUSTIC_LEGACY_BINARY="${legacy_binary}" \
               go test ./src/server/backup -run TestLocalRepositoryRusticUpgradeCompatibility -count=1 -v
           done
@@ -95,8 +110,31 @@ jobs:
               go test ./src/server/backup -run '^TestS3RepositoryMinIORusticUpgradeCompatibility$' -count=1 -v -timeout=10m
           done
 
-  docker:
+  docker-check:
     name: Docker Build & Push
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          build-args: |
+            VERSION=dev-${{ github.sha }}
+            RUSTIC_VERSION=${{ env.RUSTIC_VERSION }}
+            RUSTIC_DIGEST=${{ env.RUSTIC_DIGEST }}
+          provenance: false
+          sbom: false
+
+  docker-publish:
+    name: Docker Publish
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     needs: test
     permissions:
@@ -106,12 +144,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: docker/setup-qemu-action@v3
-
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -131,15 +166,13 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          platforms: linux/amd64
+          push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             VERSION=dev-${{ github.sha }}
             RUSTIC_VERSION=${{ env.RUSTIC_VERSION }}
             RUSTIC_DIGEST=${{ env.RUSTIC_DIGEST }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
           provenance: true
           sbom: true

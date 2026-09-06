@@ -23,7 +23,6 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-          check-latest: true
 
       - name: Download dependencies
         run: go mod download
@@ -35,16 +34,10 @@ jobs:
           VERSION=${GITHUB_REF#refs/tags/}
           mkdir -p dist
 
-          # Build for multiple platforms
-          for GOOS in linux; do
-            for GOARCH in amd64 arm64; do
-              echo "Building ${GOOS}/${GOARCH}..."
-              env GOOS=${GOOS} GOARCH=${GOARCH} go build -v -trimpath \
-                -ldflags="-s -w -X github.com/pyrohost/elytra/src/system.Version=${VERSION}" \
-                -o dist/elytra_${GOOS}_${GOARCH} \
-                ./src/cmd/elytra
-            done
-          done
+          env GOOS=linux GOARCH=amd64 go build -v -trimpath \
+            -ldflags="-s -w -X github.com/pyrohost/elytra/src/system.Version=${VERSION}" \
+            -o dist/elytra_linux_amd64 \
+            ./src/cmd/elytra
 
           # Make binaries executable
           chmod +x dist/*
@@ -82,8 +75,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: docker/setup-qemu-action@v3
-
       - uses: docker/setup-buildx-action@v3
 
       - uses: docker/login-action@v3
@@ -108,13 +99,11 @@ jobs:
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
+          platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: VERSION=${{ github.ref_name }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
           provenance: true
           sbom: true
 
