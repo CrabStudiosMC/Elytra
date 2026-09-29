@@ -150,6 +150,14 @@ func (fs *Filesystem) Writefile(p string, r io.Reader) error {
 }
 
 func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode ufs.FileMode) error {
+	return fs.WriteWithMode(p, r, newSize, mode, "upsert")
+}
+
+// WriteWithMode atomically enforces whether a write may create or update a file.
+func (fs *Filesystem) WriteWithMode(p string, r io.Reader, newSize int64, mode ufs.FileMode, operation string) error {
+	if operation != "create" && operation != "update" && operation != "upsert" {
+		return fmt.Errorf("unsupported file write operation: %q", operation)
+	}
 	var currentSize int64
 	st, err := fs.unixFS.Stat(p)
 	if err != nil && !errors.Is(err, ufs.ErrNotExist) {
@@ -169,14 +177,20 @@ func (fs *Filesystem) Write(p string, r io.Reader, newSize int64, mode ufs.FileM
 		return err
 	}
 
-	// Determine which parent directories don't exist yet so they can be chowned
-	// to the server user after Touch implicitly creates them.
-	pendingDirs := fs.pendingDirs(filepath.Dir(p))
-
-	// Touch the file and return the handle to it at this point. This will
-	// create or truncate the file, and create any necessary parent directories
-	// if they are missing.
-	file, err := fs.unixFS.Touch(p, ufs.O_RDWR|ufs.O_TRUNC, mode)
+	// Opening the file is the authoritative existence check, including when another
+	// process changes the target after Stat. Updates never create parent directories.
+	var pendingDirs []string
+	var file ufs.File
+	if operation == "update" {
+		file, err = fs.unixFS.OpenFile(p, ufs.O_RDWR|ufs.O_TRUNC, 0)
+	} else {
+		pendingDirs = fs.pendingDirs(filepath.Dir(p))
+		flags := ufs.O_RDWR | ufs.O_TRUNC
+		if operation == "create" {
+			flags = ufs.O_RDWR | ufs.O_CREATE | ufs.O_EXCL
+		}
+		file, err = fs.unixFS.Touch(p, flags, mode)
+	}
 	if err != nil {
 		return err
 	}

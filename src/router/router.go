@@ -158,6 +158,7 @@ func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manage
 			// NOTE: /write streams arbitrary file contents and is intentionally
 			// NOT body-size limited here (bounded instead by disk quota).
 			fileOperations.POST("/write", postServerWriteFile)
+			fileOperations.POST("/write/:mode", postServerWriteFile)
 			fileOperations.POST("/create-directory", limitControlBodySize(), postServerCreateDirectory)
 			fileOperations.POST("/delete", limitControlBodySize(), postServerDeleteFiles)
 			fileOperations.POST("/compress", limitControlBodySize(), postServerCompressFiles)

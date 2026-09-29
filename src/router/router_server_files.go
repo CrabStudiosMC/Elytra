@@ -254,6 +254,14 @@ func postServerDeleteFiles(c *gin.Context) {
 // Writes the contents of the request to a file on a server.
 func postServerWriteFile(c *gin.Context) {
 	s := ExtractServer(c)
+	mode := c.Param("mode")
+	if mode == "" {
+		mode = "upsert"
+	}
+	if mode != "create" && mode != "update" && mode != "upsert" {
+		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Unsupported file write operation."})
+		return
+	}
 
 	f := c.Query("file")
 	f = "/" + strings.TrimLeft(f, "/")
@@ -271,7 +279,15 @@ func postServerWriteFile(c *gin.Context) {
 		return
 	}
 
-	if err := s.Filesystem().Write(f, c.Request.Body, c.Request.ContentLength, 0o644); err != nil {
+	if err := s.Filesystem().WriteWithMode(f, c.Request.Body, c.Request.ContentLength, 0o644, mode); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "A file with this name already exists. Choose another name or open it for editing."})
+			return
+		}
+		if errors.Is(err, os.ErrNotExist) {
+			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": "This file no longer exists. Create a new file to save these contents."})
+			return
+		}
 		if filesystem.IsErrorCode(err, filesystem.ErrCodeIsDirectory) {
 			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
 				"error": "Cannot write file, name conflicts with an existing directory by the same name.",
