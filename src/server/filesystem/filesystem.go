@@ -169,6 +169,12 @@ func (fs *Filesystem) WriteWithMode(p string, r io.Reader, newSize int64, mode u
 		}
 		currentSize = st.Size()
 	}
+	if operation == "create" && err == nil {
+		return &ufs.PathError{Op: "create", Path: p, Err: ufs.ErrExist}
+	}
+	if operation == "update" && errors.Is(err, ufs.ErrNotExist) {
+		return err
+	}
 
 	// Check that the new size we're writing to the disk can fit. If there is currently
 	// a file we'll subtract that current file size from the size of the buffer to determine

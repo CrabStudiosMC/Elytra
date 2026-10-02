@@ -38,11 +38,12 @@ func TestFileWriteModeRoute(t *testing.T) {
 	defer srv.Filesystem().UnixFS().Close()
 	manager.Add(srv)
 	router := gin.New()
+	router.Use(middleware.AttachRequestID(), middleware.CaptureErrors())
 	router.Use(middleware.AttachServerManager(manager))
 	router.Use(func(c *gin.Context) { c.Set("server", srv) })
 	router.POST("/write", postServerWriteFile)
 	router.POST("/write/:mode", postServerWriteFile)
-	write := func(mode, file, contents string, status int) *httptest.ResponseRecorder {
+	write := func(t *testing.T, mode, file, contents string, status int) *httptest.ResponseRecorder {
 		t.Helper()
 		recorder := httptest.NewRecorder()
 		route := "/write"
@@ -54,8 +55,8 @@ func TestFileWriteModeRoute(t *testing.T) {
 		require.Equal(t, status, recorder.Code, recorder.Body.String())
 		return recorder
 	}
-	write("create", "config.txt", "original", http.StatusNoContent)
-	response := write("create", "config.txt", "overwrite", http.StatusConflict)
+	write(t, "create", "config.txt", "original", http.StatusNoContent)
+	response := write(t, "create", "config.txt", "overwrite", http.StatusConflict)
 	require.Contains(t, response.Body.String(), "already exists")
 	file, _, err := srv.Filesystem().File("config.txt")
 	require.NoError(t, err)
@@ -64,9 +65,33 @@ func TestFileWriteModeRoute(t *testing.T) {
 	require.NoError(t, err)
 	_ = file.Close()
 	require.Equal(t, "original", string(data))
-	write("update", "config.txt", "updated", http.StatusNoContent)
-	write("update", "missing.txt", "contents", http.StatusNotFound)
-	write("upsert", "legacy.txt", "first", http.StatusNoContent)
-	write("", "legacy.txt", "second", http.StatusNoContent)
-	write("invalid", "invalid.txt", "contents", http.StatusBadRequest)
+	write(t, "update", "config.txt", "updated", http.StatusNoContent)
+	write(t, "update", "missing.txt", "contents", http.StatusNotFound)
+	write(t, "upsert", "legacy.txt", "first", http.StatusNoContent)
+	write(t, "", "legacy.txt", "second", http.StatusNoContent)
+	write(t, "invalid", "invalid.txt", "contents", http.StatusBadRequest)
+	for _, test := range []struct {
+		name  string
+		limit int64
+	}{
+		{name: "writes disabled", limit: -1},
+		{name: "over quota", limit: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			srv.Filesystem().SetDiskLimit(test.limit)
+			write(t, "create", "config.txt", "overwrite", http.StatusConflict)
+			write(t, "update", "missing.txt", "contents", http.StatusNotFound)
+			write(t, "update", "absent/child.txt", "contents", http.StatusNotFound)
+			write(t, "create", "new.txt", "contents", http.StatusBadRequest)
+			write(t, "update", "config.txt", "longer contents", http.StatusBadRequest)
+			write(t, "upsert", "legacy.txt", "longer contents", http.StatusBadRequest)
+			contents, err := os.ReadFile(filepath.Join(srv.Filesystem().Path(), "config.txt"))
+			require.NoError(t, err)
+			require.Equal(t, "updated", string(contents))
+			_, err = os.Stat(filepath.Join(srv.Filesystem().Path(), "absent"))
+			require.ErrorIs(t, err, os.ErrNotExist)
+			_, err = os.Stat(filepath.Join(srv.Filesystem().Path(), "new.txt"))
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
 }
