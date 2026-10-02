@@ -74,30 +74,30 @@ jobs:
               go test ./src/server/backup -run TestLocalRepositoryRusticUpgradeCompatibility -count=1 -v
           done
 
-      - name: Start isolated MinIO for S3 lifecycle tests
+      - name: Start isolated SeaweedFS for S3 lifecycle tests
         run: |
-          docker run --detach --name elytra-ci-minio \
-            --publish 9000:9000 \
-            --env MINIO_ROOT_USER=elytra-ci-access \
-            --env MINIO_ROOT_PASSWORD=elytra-ci-secret-password \
-            minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e \
-            server /data
+          docker run --detach --name elytra-ci-s3 \
+            --publish 127.0.0.1:9000:8333 \
+            --env AWS_ACCESS_KEY_ID=elytra-ci-access \
+            --env AWS_SECRET_ACCESS_KEY=elytra-ci-secret-password \
+            --env S3_BUCKET=elytra-ci-backups \
+            chrislusf/seaweedfs:4.48@sha256:4e61d15fd35994cb1e43e1e553dff106794841fd9a99ade2fc8c8bfce4d7872d \
+            mini -dir=/data -master.telemetry=false
           for attempt in $(seq 1 30); do
-            if curl --fail --silent http://127.0.0.1:9000/minio/health/live >/dev/null; then
+            if curl --fail --silent --head \
+              --aws-sigv4 'aws:amz:us-east-1:s3' \
+              --user 'elytra-ci-access:elytra-ci-secret-password' \
+              http://127.0.0.1:9000/elytra-ci-backups >/dev/null; then
               break
             fi
             if [ "${attempt}" -eq 30 ]; then
-              docker logs elytra-ci-minio
+              docker logs elytra-ci-s3
               exit 1
             fi
             sleep 1
           done
-          docker run --rm --network host \
-            --entrypoint /bin/sh \
-            minio/mc@sha256:a7fe349ef4bd8521fb8497f55c6042871b2ae640607cf99d9bede5e9bdf11727 \
-            -c 'mc alias set ci http://127.0.0.1:9000 elytra-ci-access elytra-ci-secret-password && mc mb --ignore-existing ci/elytra-ci-backups'
 
-      - name: Test real Rustic S3 lifecycle against MinIO
+      - name: Test real Rustic S3 lifecycle against SeaweedFS
         env:
           ELYTRA_TEST_S3_ENDPOINT: http://127.0.0.1:9000
           ELYTRA_TEST_S3_BUCKET: elytra-ci-backups
