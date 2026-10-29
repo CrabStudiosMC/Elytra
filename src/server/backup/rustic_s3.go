@@ -25,6 +25,7 @@ type S3Repository struct {
 	s3Config          *S3Config
 	tempDir           string
 	configFile        string
+	readProxy         *rusticS3ReadProxy
 	configuredRoot    string
 	legacyRoot        string
 	configuredProfile string
@@ -65,8 +66,21 @@ func NewS3Repository(cfg Config) (*S3Repository, error) {
 		repo.rootResolved = true
 	}
 
+	// Route object reads independently while keeping the original configuration
+	// available to native S3 maintenance clients.
+	if strings.TrimSpace(cfg.S3Config.ReadEndpoint) != "" {
+		proxy, err := startRusticS3ReadProxy(cfg.S3Config, configuredRoot, legacyRoot)
+		if err != nil {
+			return nil, errors.Wrap(err, "failed to configure S3 read endpoint")
+		}
+		repo.readProxy = proxy
+	}
+
 	// Create config file immediately
 	if err := repo.createConfigFile(); err != nil {
+		if repo.readProxy != nil {
+			_ = repo.readProxy.Close()
+		}
 		return nil, errors.Wrap(err, "failed to create S3 config file")
 	}
 
@@ -821,6 +835,10 @@ func (r *S3Repository) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.readProxy != nil {
+		_ = r.readProxy.Close()
+	}
+
 	if r.tempDir != "" {
 		if err := os.RemoveAll(r.tempDir); err != nil {
 			r.logger.WithError(err).Error("failed to remove S3 temp directory")
@@ -896,6 +914,10 @@ func (r *S3Repository) createConfigFileAtPath(configPath, repoRoot string) error
 		return errors.Wrap(err, "invalid S3 endpoint")
 	}
 
+	if r.readProxy != nil {
+		endpoint = r.readProxy.endpoint
+	}
+
 	file, err := os.OpenFile(configPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, SecureFileMode)
 	if err != nil {
 		return errors.Wrap(err, "failed to create config file")
@@ -932,7 +954,7 @@ region = "%s"
 `, escapeTomlString(endpoint))
 	}
 
-	if r.s3Config.ForcePathStyle {
+	if r.s3Config.ForcePathStyle || r.readProxy != nil {
 		configContent += `enable_virtual_host_style = "false"
 `
 	}

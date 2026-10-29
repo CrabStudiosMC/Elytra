@@ -159,6 +159,7 @@ type S3Credentials struct {
 	SessionToken    string `json:"session_token,omitempty"`
 	Region          string `json:"region"`
 	Endpoint        string `json:"endpoint,omitempty"`
+	ReadEndpoint    string `json:"read_endpoint,omitempty"`
 	Bucket          string `json:"bucket"`
 	ForcePathStyle  bool   `json:"force_path_style,omitempty"`
 	DisableSSL      bool   `json:"disable_ssl,omitempty"`

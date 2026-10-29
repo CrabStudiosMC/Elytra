@@ -45,6 +45,7 @@ func TestCaptureServerBackupRepositoryConfigsCapturesCompleteS3Credentials(t *te
 				"bucket":"bucket",
 				"region":"eu-west-2",
 				"endpoint":"https://s3.example.test",
+				"read_endpoint":"https://reader.example.test",
 				"access_key_id":"key",
 				"secret_access_key":"secret",
 				"session_token":"session",
@@ -68,7 +69,7 @@ func TestCaptureServerBackupRepositoryConfigsCapturesCompleteS3Credentials(t *te
 	if captured.Type != "s3" || captured.Password != "password" || captured.LocalPath != "bucket/custom-prefix/server-id" {
 		t.Fatalf("unexpected captured repository: %#v", captured)
 	}
-	if captured.S3Config == nil || captured.S3Config.SessionToken != "session" || !captured.S3Config.ForcePathStyle || !captured.S3Config.DisableSSL || captured.S3Config.CACertPath != "/etc/elytra/s3-ca.pem" {
+	if captured.S3Config == nil || captured.S3Config.ReadEndpoint != "https://reader.example.test" || captured.S3Config.SessionToken != "session" || !captured.S3Config.ForcePathStyle || !captured.S3Config.DisableSSL || captured.S3Config.CACertPath != "/etc/elytra/s3-ca.pem" {
 		t.Fatalf("incomplete captured S3 credentials: %#v", captured.S3Config)
 	}
 }

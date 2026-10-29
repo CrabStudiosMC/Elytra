@@ -11,6 +11,7 @@ func TestS3ConfigFromRemotePreservesConnectionAndTLSSettings(t *testing.T) {
 		Bucket:          "backups",
 		Region:          "test-region",
 		Endpoint:        "http://minio.internal:9000",
+		ReadEndpoint:    "https://read.example.test",
 		AccessKeyID:     "access",
 		SecretAccessKey: "secret",
 		SessionToken:    "session",
@@ -26,6 +27,7 @@ func TestS3ConfigFromRemotePreservesConnectionAndTLSSettings(t *testing.T) {
 	if actual.Bucket != credentials.Bucket ||
 		actual.Region != credentials.Region ||
 		actual.Endpoint != credentials.Endpoint ||
+		actual.ReadEndpoint != credentials.ReadEndpoint ||
 		actual.AccessKeyID != credentials.AccessKeyID ||
 		actual.SecretAccessKey != credentials.SecretAccessKey ||
 		actual.SessionToken != credentials.SessionToken ||

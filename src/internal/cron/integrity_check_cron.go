@@ -162,6 +162,7 @@ func openRusticRepositories(ctx context.Context, client rusticConfigProvider, se
 				Bucket:          s3Config.S3Credentials.Bucket,
 				Region:          s3Config.S3Credentials.Region,
 				Endpoint:        s3Config.S3Credentials.Endpoint,
+				ReadEndpoint:    s3Config.S3Credentials.ReadEndpoint,
 				AccessKeyID:     s3Config.S3Credentials.AccessKeyID,
 				SecretAccessKey: s3Config.S3Credentials.SecretAccessKey,
 				SessionToken:    s3Config.S3Credentials.SessionToken,

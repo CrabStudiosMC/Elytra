@@ -264,6 +264,7 @@ func TestRepositoryRecoveryFingerprintExcludesRotatingSecrets(t *testing.T) {
 	credentials.AccessKeyID = "key-two"
 	credentials.SecretAccessKey = "secret-two"
 	credentials.SessionToken = "token-two"
+	credentials.ReadEndpoint = "https://different-reader.example"
 	second.S3Credentials = &credentials
 
 	require.Equal(t, repositoryRecoveryFingerprint("server-1", "s3", first), repositoryRecoveryFingerprint("server-1", "s3", second))

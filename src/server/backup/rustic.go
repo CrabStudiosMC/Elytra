@@ -116,6 +116,7 @@ type S3Config struct {
 	Bucket          string `json:"bucket"`
 	Region          string `json:"region"`
 	Endpoint        string `json:"endpoint,omitempty"`
+	ReadEndpoint    string `json:"read_endpoint,omitempty"`
 	AccessKeyID     string `json:"access_key_id"`
 	SecretAccessKey string `json:"secret_access_key"`
 	SessionToken    string `json:"session_token,omitempty"`

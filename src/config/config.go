@@ -410,6 +410,9 @@ type S3RepositoryConfig struct {
 	// S3 endpoint URL (leave empty for AWS S3)
 	Endpoint string `yaml:"endpoint"`
 
+	// Optional bucket-scoped HTTP endpoint for object reads.
+	ReadEndpoint string `yaml:"read_endpoint"`
+
 	// S3 region
 	Region string `default:"us-east-1" yaml:"region"`
 

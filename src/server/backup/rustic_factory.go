@@ -135,6 +135,7 @@ func s3ConfigFromRemote(credentials *remote.S3Credentials) *S3Config {
 		Bucket:          credentials.Bucket,
 		Region:          credentials.Region,
 		Endpoint:        credentials.Endpoint,
+		ReadEndpoint:    credentials.ReadEndpoint,
 		AccessKeyID:     credentials.AccessKeyID,
 		SecretAccessKey: credentials.SecretAccessKey,
 		SessionToken:    credentials.SessionToken,

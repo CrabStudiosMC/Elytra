@@ -405,6 +405,7 @@ func captureServerBackupRepositoryConfigs(ctx context.Context, client remote.Cli
 				Bucket:          creds.Bucket,
 				Region:          creds.Region,
 				Endpoint:        creds.Endpoint,
+				ReadEndpoint:    creds.ReadEndpoint,
 				AccessKeyID:     creds.AccessKeyID,
 				SecretAccessKey: creds.SecretAccessKey,
 				SessionToken:    creds.SessionToken,

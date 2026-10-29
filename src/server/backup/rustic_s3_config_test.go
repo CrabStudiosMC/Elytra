@@ -146,3 +146,45 @@ func readS3TestProfile(t *testing.T, name string) string {
 	}
 	return string(contents)
 }
+
+func TestS3ReadEndpointProfilesPreserveRepositoryIdentityAndOrigin(t *testing.T) {
+	const serverID = "5109824c-7d9e-456d-83c7-7c7b5c0b0822"
+	s3 := &S3Config{
+		Bucket: "backups", Region: "us-east-1",
+		Endpoint: "http://minio:9000", ReadEndpoint: "https://reader.example.test",
+		AccessKeyID: "access-key", SecretAccessKey: "secret-key",
+	}
+	repository, err := NewS3Repository(Config{
+		ServerUUID: serverID, Password: "repository-password", BackupType: "s3",
+		LocalPath: "backups/production/custom/" + serverID, S3Config: s3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repository.Close()
+	if repository.readProxy == nil {
+		t.Fatal("read endpoint did not start a local proxy")
+	}
+	for profile, root := range map[string]string{
+		repository.configuredProfile: "production/custom/" + serverID,
+		repository.legacyProfile:     "rustic-repos/" + serverID,
+	} {
+		contents := readS3TestProfile(t, filepath.Join(repository.tempDir, profile+".toml"))
+		for _, expected := range []string{
+			`endpoint = "` + repository.readProxy.endpoint + `"`,
+			`root = "` + root + `"`, `bucket = "backups"`,
+			`enable_virtual_host_style = "false"`,
+		} {
+			if !strings.Contains(contents, expected) {
+				t.Fatalf("missing %q from proxy profile", expected)
+			}
+		}
+	}
+	client, err := newRepositoryPurgeClient(s3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if client.EndpointURL().String() != "http://minio:9000" || s3.ForcePathStyle {
+		t.Fatal("read routing changed the native S3 origin configuration")
+	}
+}
