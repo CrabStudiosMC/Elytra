@@ -153,6 +153,7 @@ func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manage
 		{
 			fileOperations.GET("/contents", getServerFileContents)
 			fileOperations.GET("/list-directory", getServerListDirectory)
+			fileOperations.GET("/search", getServerSearchFiles)
 			fileOperations.PUT("/rename", limitControlBodySize(), putServerRenameFiles)
 			fileOperations.POST("/copy", limitControlBodySize(), postServerCopyFile)
 			// NOTE: /write streams arbitrary file contents and is intentionally

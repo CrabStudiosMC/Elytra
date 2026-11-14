@@ -30,6 +30,7 @@ type Filesystem struct {
 	mu                sync.RWMutex
 	lastLookupTime    *usageLookupTime
 	lookupInProgress  atomic.Bool
+	searchRunning     atomic.Bool
 	diskCheckInterval time.Duration
 	denylist          *ignore.GitIgnore
 

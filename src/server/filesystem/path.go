@@ -24,6 +24,10 @@ func (fs *Filesystem) IsIgnored(paths ...string) error {
 		if err != nil {
 			return errors.WithStack(&Error{code: ErrCodeDenylistFile, path: p, resolved: p})
 		}
+		// Keep directory suffixes: gitignore directory patterns require them.
+		if strings.HasSuffix(p, "/") && sp != "." {
+			sp += "/"
+		}
 		if fs.denylist.MatchesPath(sp) {
 			return errors.WithStack(&Error{code: ErrCodeDenylistFile, path: p, resolved: sp})
 		}
