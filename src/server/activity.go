@@ -51,16 +51,15 @@ func (s *Server) NewRequestActivity(user string, ip string) RequestActivity {
 	return RequestActivity{server: s.ID(), user: user, ip: ip}
 }
 
-// SaveActivity saves an activity entry to the database in a background routine. If an error is
-// encountered it is logged but not returned to the caller.
+// SaveActivity saves an activity entry before returning, so a busy database applies
+// backpressure instead of creating an unbounded number of background goroutines.
+// If an error is encountered it is logged but not returned to the caller.
 func (s *Server) SaveActivity(a RequestActivity, event models.Event, metadata models.ActivityMeta) {
 	ctx, cancel := context.WithTimeout(s.Context(), time.Second*3)
-	go func() {
-		defer cancel()
-		if tx := database.Instance().WithContext(ctx).Create(a.Event(event, metadata)); tx.Error != nil {
-			s.Log().WithField("error", errors.WithStack(tx.Error)).
-				WithField("event", event).
-				Error("activity: failed to save event")
-		}
-	}()
+	defer cancel()
+	if tx := database.Instance().WithContext(ctx).Create(a.Event(event, metadata)); tx.Error != nil {
+		s.Log().WithField("error", errors.WithStack(tx.Error)).
+			WithField("event", event).
+			Error("activity: failed to save event")
+	}
 }

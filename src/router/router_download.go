@@ -81,6 +81,8 @@ func serveDownloadBackup(c *gin.Context, policy *backupDownloadPolicy, method ba
 		return
 	}
 
+	middleware.ClearDeadlines(c)
+
 	// Validate that the BackupUuid field is actually a UUID and not some random characters or a
 	// file path.
 	if _, err := uuid.Parse(token.BackupUuid); err != nil {
@@ -388,6 +390,8 @@ func getDownloadFile(c *gin.Context) {
 		})
 		return
 	}
+	middleware.ClearDeadlines(c)
+
 	// Signed file downloads bypass the server files route group, so pin the
 	// generation manually until the response stream has consumed the file.
 	filesystemLease, err := s.AcquireFilesystemLeaseContext(c.Request.Context())

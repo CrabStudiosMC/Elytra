@@ -32,12 +32,16 @@ func NewManager() *Manager {
 	}
 }
 
-// Add adds a transfer to the manager.
-func (m *Manager) Add(transfer *Transfer) {
+// Add registers a transfer unless the server already has one in progress.
+func (m *Manager) Add(transfer *Transfer) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
+	if _, exists := m.transfers[transfer.Server.ID()]; exists {
+		return false
+	}
 	m.transfers[transfer.Server.ID()] = transfer
+	return true
 }
 
 // Remove removes a transfer from the manager.
@@ -45,7 +49,9 @@ func (m *Manager) Remove(transfer *Transfer) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	delete(m.transfers, transfer.Server.ID())
+	if m.transfers[transfer.Server.ID()] == transfer {
+		delete(m.transfers, transfer.Server.ID())
+	}
 }
 
 // Get gets a transfer from the manager using a server ID.

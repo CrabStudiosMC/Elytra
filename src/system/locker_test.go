@@ -128,20 +128,12 @@ func TestPower(t *testing.T) {
 		})
 
 		g.Describe("PowerLocker#Destroy", func() {
-			g.It("should unlock and close the channel", func() {
+			g.It("should unlock and prevent future acquisitions", func() {
 				l.Acquire()
 				g.Assert(l.IsLocked()).IsTrue()
 				l.Destroy()
 				g.Assert(l.IsLocked()).IsFalse()
-
-				defer func() {
-					r := recover()
-
-					g.Assert(r).IsNotNil()
-					g.Assert(r.(error).Error()).Equal("send on closed channel")
-				}()
-
-				l.Acquire()
+				g.Assert(errors.Is(l.Acquire(), ErrLockerDestroyed)).IsTrue()
 			})
 		})
 	})

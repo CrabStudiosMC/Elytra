@@ -19,10 +19,12 @@ import (
 // durable restore job immediately before its atomic directory exchange. The
 // repository password and S3 credentials are deliberately absent.
 type RusticRestoreOperation struct {
-	LivePath          string
-	StagePath         string
-	LiveIdentity      serverfs.DirectoryIdentity
-	StageIdentity     serverfs.DirectoryIdentity
+	LivePath      string
+	StagePath     string
+	LiveIdentity  serverfs.DirectoryIdentity
+	StageIdentity serverfs.DirectoryIdentity
+	// WasSuspended is retained for compatibility with existing checkpoints.
+	// Recovery uses the current configuration's administrative suspension.
 	WasSuspended      bool
 	TruncateDirectory bool
 }
@@ -116,18 +118,14 @@ func (s *Server) RecoverRusticRestore(ctx context.Context, operation RusticResto
 		return RusticRestoreRecoveryOutcome{}, err
 	}
 
-	// The durable value was captured before the restore's temporary suspension
-	// was applied. The current in-memory value may itself be that temporary guard
-	// when recovery runs without a process restart, so it cannot be ORed in.
-	adminSuspended := operation.WasSuspended
-	s.Config().SetSuspended(true)
+	// Restoring supplies the temporary suspension without changing the current
+	// administrative state, which may have changed since the checkpoint.
 	s.SetRestoring(true)
 	s.Sftp().CancelAll()
 	safeToResume := false
 	defer func() {
 		if safeToResume {
 			s.SetRestoring(false)
-			s.Config().SetSuspended(adminSuspended)
 		}
 	}()
 

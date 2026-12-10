@@ -159,70 +159,42 @@ func (t *Transfer) PushArchiveToTarget(url, token string) ([]byte, error) {
 
 	// Create a new multipart writer that writes the archive to the pipe.
 	mp := multipart.NewWriter(writer)
-	defer mp.Close()
 	req.Header.Set("Content-Type", mp.FormDataContentType())
 
 	// Create a new goroutine to write the archive to the pipe used by the
 	// multipart writer.
-	errChan := make(chan error)
+	errChan := make(chan error, 1)
+	streamDone := make(chan struct{})
+	defer func() {
+		cancel()
+		_ = body.Close()
+		// Keep the filesystem generation pinned until the archive producer has
+		// stopped, including when the destination rejects the request early.
+		<-streamDone
+	}()
 	go func() {
-		defer close(errChan)
-		defer writer.Close()
-		defer mp.Close()
-
-		src, pw := io.Pipe()
-		defer src.Close()
-		defer pw.Close()
-
-		h := sha256.New()
-		tee := io.TeeReader(src, h)
-
-		dest, err := mp.CreateFormFile("archive", "archive.tar.gz")
-		if err != nil {
-			errChan <- errors.New("failed to create form file")
-			return
-		}
-
-		ch := make(chan error)
-		go func() {
-			defer close(ch)
-
-			if _, err := io.Copy(dest, tee); err != nil {
-				ch <- fmt.Errorf("failed to stream archive to destination: %w", err)
-				return
+		defer close(streamDone)
+		defer cancel2()
+		err := func() error {
+			dest, err := mp.CreateFormFile("archive", "archive.tar.gz")
+			if err != nil {
+				return fmt.Errorf("failed to create form file: %w", err)
 			}
-
-			t.Log().Debug("finished copying dest to tee")
+			h := sha256.New()
+			if err := a.Stream(ctx, io.MultiWriter(dest, h)); err != nil {
+				return fmt.Errorf("failed to stream archive to destination: %w", err)
+			}
+			if err := mp.WriteField("checksum", hex.EncodeToString(h.Sum(nil))); err != nil {
+				return fmt.Errorf("failed to stream checksum: %w", err)
+			}
+			if err := mp.Close(); err != nil {
+				return fmt.Errorf("failed to close multipart writer: %w", err)
+			}
+			t.SendMessage("Finished streaming archive to destination.")
+			return nil
 		}()
-
-		if err := a.Stream(ctx, pw); err != nil {
-			errChan <- errors.New("failed to stream archive to pipe")
-			return
-		}
-		t.Log().Debug("finished streaming archive to pipe")
-
-		// Close the pipe writer early to release resources and ensure that the data gets flushed.
-		_ = pw.Close()
-
-		// Wait for the copy to finish before we continue.
-		t.Log().Debug("waiting on copy to finish")
-		if err := <-ch; err != nil {
-			errChan <- err
-			return
-		}
-
-		if err := mp.WriteField("checksum", hex.EncodeToString(h.Sum(nil))); err != nil {
-			errChan <- errors.New("failed to stream checksum")
-			return
-		}
-
-		cancel2()
-		t.SendMessage("Finished streaming archive to destination.")
-
-		if err := mp.Close(); err != nil {
-			t.Log().WithError(err).Error("error while closing multipart writer")
-		}
-		t.Log().Debug("closed multipart writer")
+		_ = writer.CloseWithError(err)
+		errChan <- err
 	}()
 
 	t.Log().Debug("sending archive to destination")
@@ -240,25 +212,16 @@ func (t *Transfer) PushArchiveToTarget(url, token string) ([]byte, error) {
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case err2 := <-errChan:
+	case streamErr := <-errChan:
 		t.Log().Debug("stream completed")
-		if err != nil || err2 != nil {
-			if err == context.Canceled {
-				return nil, err
-			}
-
-			t.Log().WithError(err).Debug("failed to send archive to destination")
-			return nil, fmt.Errorf("http error: %w, multipart error: %v", err, err2)
+		if streamErr != nil {
+			return nil, streamErr
 		}
 		t.Log().Debug("received response from destination")
 
 		v, err := io.ReadAll(io.LimitReader(res.Body, 64<<10))
 		if err != nil {
 			return nil, fmt.Errorf("failed to read response body: %w", err)
-		}
-
-		if res.StatusCode != http.StatusOK {
-			return nil, errors.New(string(v))
 		}
 
 		return v, nil

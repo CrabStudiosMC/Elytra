@@ -1,8 +1,10 @@
 package router
 
 import (
+	"crypto/tls"
 	"net/http"
 	"regexp"
+	"time"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
@@ -33,7 +35,7 @@ const (
 	// delete, chmod, hash, etc.). These payloads are tiny lists of paths and
 	// flags, so a modest cap mitigates memory-exhaustion DoS without affecting
 	// legitimate use. It is deliberately NOT applied to any data-plane route
-	// that streams file contents (file write, upload, pull, decompress,
+	// that streams file contents (file write, upload,
 	// downloads, transfer ingest).
 	maxControlBodySize = 1 << 20 // 1 MiB
 )
@@ -49,6 +51,44 @@ func limitControlBodySize() gin.HandlerFunc {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxControlBodySize)
 		c.Next()
 	}
+}
+
+// Timeouts for the HTTP server.
+var (
+	// ReadHeaderTimeout is the time a client has to send the request headers.
+	ReadHeaderTimeout = 10 * time.Second
+	// IdleTimeout is the time an idle keep-alive connection is kept open.
+	IdleTimeout = 2 * time.Minute
+	// unauthenticatedTimeout is the time a client has to send the rest of its
+	// request, and to read the response, if it has not authenticated.
+	unauthenticatedTimeout = 30 * time.Second
+)
+
+// NewServer returns an HTTP server for the handler with the timeouts used by
+// Elytra.
+func NewServer(addr string, handler http.Handler, tlsConfig *tls.Config) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           limitUnauthenticated(handler, unauthenticatedTimeout),
+		TLSConfig:         tlsConfig,
+		ReadHeaderTimeout: ReadHeaderTimeout,
+		IdleTimeout:       IdleTimeout,
+		// Pass "OPTIONS *" requests to the handler like any other request.
+		DisableGeneralOptionsHandler: true,
+	}
+}
+
+// limitUnauthenticated sets a deadline for reading the request and writing the
+// response before any other code handles the request. middleware.ClearDeadlines
+// removes the deadline once a request is authenticated.
+func limitUnauthenticated(next http.Handler, timeout time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		deadline := time.Now().Add(timeout)
+		_ = rc.SetReadDeadline(deadline)
+		_ = rc.SetWriteDeadline(deadline)
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Configure configures the routing infrastructure for this daemon instance.
@@ -100,7 +140,7 @@ func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manage
 	// This route is special it sits above all the other requests because we are
 	// using a JWT to authorize access to it, therefore it needs to be publicly
 	// accessible.
-	router.GET("/api/servers/:server/ws", middleware.ServerExists(), getServerWebsocket)
+	router.GET("/api/servers/:server/ws", middleware.ServerExists(), getServerWebsocket(maxWebsocketConnections, websocketAuthenticationTimeout))
 
 	// This request is called by another daemon when a server is going to be transferred out.
 	// This request does not need the AuthorizationMiddleware as the panel should never call it
@@ -163,19 +203,18 @@ func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manage
 			fileOperations.POST("/create-directory", limitControlBodySize(), postServerCreateDirectory)
 			fileOperations.POST("/delete", limitControlBodySize(), postServerDeleteFiles)
 			fileOperations.POST("/compress", limitControlBodySize(), postServerCompressFiles)
-			// NOTE: /decompress is treated as a data-plane route and is left
-			// uncapped to avoid any risk to large archive operations.
-			fileOperations.POST("/decompress", postServerDecompressFiles)
+			// Decompression accepts a JSON description; the archive stays on disk.
+			fileOperations.POST("/decompress", limitControlBodySize(), postServerDecompressFiles)
 			fileOperations.POST("/chmod", limitControlBodySize(), postServerChmodFile)
 			fileOperations.POST("/hash", limitControlBodySize(), postServerHashFiles)
 
-			// NOTE: /pull endpoints are part of the remote-download data plane
-			// and are intentionally left uncapped. They deliberately sit outside
+			// Pull requests contain bounded JSON, while the transfer runs asynchronously.
+			// These routes deliberately sit outside
 			// the request lease: the Downloader owns a lease for the asynchronous
 			// streamed write, avoiding a nested RWMutex acquisition in foreground
 			// mode while restore is waiting for the request to drain.
 			files.GET("/pull", middleware.RemoteDownloadEnabled(), getServerPullingFiles)
-			files.POST("/pull", middleware.RemoteDownloadEnabled(), postServerPullRemoteFile)
+			files.POST("/pull", middleware.RemoteDownloadEnabled(), limitControlBodySize(), postServerPullRemoteFile)
 			files.DELETE("/pull/:download", middleware.RemoteDownloadEnabled(), deleteServerPullRemoteFile)
 		}
 

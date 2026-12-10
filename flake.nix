@@ -26,6 +26,14 @@
         ...
       }: let
         pkgs = import inputs.nixpkgs {inherit system;};
+        go = pkgs.go_1_26.overrideAttrs (finalAttrs: _: {
+          version = "1.26.9";
+          src = pkgs.fetchurl {
+            url = "https://go.dev/dl/go${finalAttrs.version}.src.tar.gz";
+            hash = "sha256-lzXX3Ntls10/pXfwQGRzfAO4nPGitx5uaf4vPG+f1Mo=";
+          };
+        });
+        buildGoModule = pkgs.buildGo126Module.override {inherit go;};
       in {
         devShells.default = pkgs.mkShell {
           buildInputs = with pkgs; [
@@ -36,11 +44,11 @@
           ];
         };
 
-        packages.elytra = pkgs.buildGoModule rec {
+        packages.elytra = buildGoModule rec {
           pname = "elytra";
           version = inputs.self.rev or "dirty";
           src = inputs.self;
-          vendorHash = "sha256-scQQP9hRezE0pB6zh36IEqETktWwE8PH4gBCel8L3hQ=";
+          vendorHash = "sha256-rnUbSQsgmJsN5DSXox3lqeuqIslU0vTGZFoFWp579YI=";
           ldflags = [
             "-s"
             "-w"

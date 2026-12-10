@@ -221,8 +221,12 @@ func (cfr *ConfigurationFileReplacement) SetAtPathway(c *gabs.Container, path st
 		}
 
 		v := strings.Trim(c.Path(path).String(), "\"")
-		if r.Match([]byte(v)) {
-			return setValueAtPath(c, path, r.ReplaceAllString(v, value))
+		if r.MatchString(v) {
+			replaced, err := replaceRegexpBounded(r, v, value)
+			if err != nil {
+				return err
+			}
+			return setValueAtPath(c, path, replaced)
 		}
 		return nil
 	}

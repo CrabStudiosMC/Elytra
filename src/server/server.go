@@ -13,6 +13,7 @@ import (
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
+	"github.com/asaskevich/govalidator"
 	"github.com/creasty/defaults"
 
 	"github.com/pyrohost/elytra/src/config"
@@ -254,6 +255,13 @@ func (s *Server) SyncWithConfiguration(cfg remote.ServerConfigurationResponse) e
 	s.cfg.mu.Lock()
 	defer s.cfg.mu.Unlock()
 
+	if !govalidator.IsUUID(c.Uuid) {
+		return errors.New("server: configuration returned by the Panel contains an invalid server uuid")
+	}
+	if s.cfg.Uuid != "" && s.cfg.Uuid != c.Uuid {
+		return errors.New("server: configuration returned by the Panel is for a different server")
+	}
+
 	// Copy configuration data field-by-field while retaining the one mutex whose
 	// address all concurrent readers already use. Replacing the whole struct
 	// copied an active sync.RWMutex, which is undefined once the lock has been used.
@@ -325,7 +333,9 @@ func (s *Server) ensureMachineIDExists() error {
 
 // Checks if the server is marked as being suspended or not on the system.
 func (s *Server) IsSuspended() bool {
-	return s.Config().Suspended
+	s.cfg.mu.RLock()
+	defer s.cfg.mu.RUnlock()
+	return s.cfg.Suspended || s.IsRestoring()
 }
 
 func (s *Server) ProcessConfiguration() *remote.ProcessConfiguration {
@@ -433,6 +443,6 @@ func (s *Server) ToAPIResponse() APIResponse {
 		State:         s.Environment.State(),
 		IsSuspended:   s.IsSuspended(),
 		Utilization:   s.Proc(),
-		Configuration: *s.Config(),
+		Configuration: s.cfg.snapshot(),
 	}
 }

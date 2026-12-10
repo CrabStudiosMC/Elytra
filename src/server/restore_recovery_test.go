@@ -128,6 +128,7 @@ func TestRecoverRusticRestoreAfterProcessCrashCompletesCommittedExchange(t *test
 
 	// Constructing a fresh Server and Filesystem simulates daemon bootstrap
 	// after the process stopped between exchange and terminal job persistence.
+	// The Panel has since lifted the checkpoint's administrative suspension.
 	operation.WasSuspended = true
 	s := newRestoreRecoveryTestServer(t, live, 0, false, &restoreRecoveryClient{})
 	outcome, err := s.RecoverRusticRestore(context.Background(), operation)
@@ -138,7 +139,7 @@ func TestRecoverRusticRestoreAfterProcessCrashCompletesCommittedExchange(t *test
 	require.NoError(t, err)
 	require.NotZero(t, restoredInfo.Mode()&os.ModeSetuid, "recovery verification must not mutate committed metadata")
 	require.NoFileExists(t, stage)
-	require.True(t, s.IsSuspended(), "the original administrative suspension must be preserved")
+	require.False(t, s.IsSuspended(), "the current administrative suspension must be preserved")
 	require.False(t, s.IsRestoring())
 
 	lease, err := s.AcquireFilesystemLease()
@@ -146,6 +147,110 @@ func TestRecoverRusticRestoreAfterProcessCrashCompletesCommittedExchange(t *test
 	require.Equal(t, uint64(2), lease.Generation())
 	require.Equal(t, live, lease.Filesystem().Path())
 	lease.Release()
+}
+
+func TestRecoverRusticRestorePreservesCurrentAdministrativeSuspension(t *testing.T) {
+	for _, committed := range []bool{false, true} {
+		for _, suspended := range []bool{false, true} {
+			name := "before_exchange"
+			if committed {
+				name = "after_exchange"
+			}
+			if suspended {
+				name += "/suspended"
+			} else {
+				name += "/unsuspended"
+			}
+			t.Run(name, func(t *testing.T) {
+				live, stage, operation := createRestoreRoots(t)
+				operation.WasSuspended = !suspended
+				disposition := RusticRestoreRecoveryRetrySafe
+				if committed {
+					require.NoError(t, serverfs.AtomicExchangeDirectories(live, stage))
+					require.NoError(t, serverfs.FsyncDirectory(filepath.Dir(live)))
+					disposition = RusticRestoreRecoveryCompleted
+				}
+				s := newRestoreRecoveryTestServer(t, live, 0, suspended, &restoreRecoveryClient{})
+
+				outcome, err := s.RecoverRusticRestore(context.Background(), operation)
+				require.NoError(t, err)
+				require.Equal(t, disposition, outcome.Disposition)
+				require.Equal(t, suspended, s.IsSuspended(), "a stale checkpoint must not override the current administrative suspension")
+				require.False(t, s.IsRestoring())
+			})
+		}
+	}
+}
+
+type suspensionUpdateRecoveryEnvironment struct {
+	offlineRestoreEnvironment
+	entered chan struct{}
+	resume  chan struct{}
+}
+
+func (e *suspensionUpdateRecoveryEnvironment) IsRunning(ctx context.Context) (bool, error) {
+	close(e.entered)
+	select {
+	case <-e.resume:
+		return false, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+func TestRecoverRusticRestorePreservesConcurrentAdministrativeSuspensionUpdate(t *testing.T) {
+	for _, suspended := range []bool{false, true} {
+		name := "unsuspend"
+		if suspended {
+			name = "suspend"
+		}
+		t.Run(name, func(t *testing.T) {
+			live, _, operation := createRestoreRoots(t)
+			operation.WasSuspended = !suspended
+			s := newRestoreRecoveryTestServer(t, live, 0, !suspended, &restoreRecoveryClient{})
+			env := &suspensionUpdateRecoveryEnvironment{entered: make(chan struct{}), resume: make(chan struct{})}
+			s.Environment = env
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			type result struct {
+				outcome RusticRestoreRecoveryOutcome
+				err     error
+			}
+			done := make(chan result, 1)
+			finished := make(chan struct{})
+			go func() {
+				defer close(finished)
+				outcome, err := s.RecoverRusticRestore(ctx, operation)
+				done <- result{outcome: outcome, err: err}
+			}()
+			defer func() {
+				cancel()
+				<-finished
+			}()
+			select {
+			case <-env.entered:
+			case <-ctx.Done():
+				t.Fatal("recovery did not reach the container check")
+			}
+
+			s.cfg.mu.RLock()
+			adminSuspended := s.cfg.Suspended
+			s.cfg.mu.RUnlock()
+			require.Equal(t, !suspended, adminSuspended, "temporary restore suspension must not alter administrative configuration")
+			s.Config().SetSuspended(suspended)
+			require.True(t, s.IsSuspended(), "recovery must remain effectively suspended during administrative updates")
+			close(env.resume)
+
+			select {
+			case recovered := <-done:
+				require.NoError(t, recovered.err)
+				require.Equal(t, RusticRestoreRecoveryRetrySafe, recovered.outcome.Disposition)
+			case <-ctx.Done():
+				t.Fatal("recovery did not finish")
+			}
+			require.Equal(t, suspended, s.IsSuspended(), "recovery completion must preserve the concurrent administrative update")
+			require.False(t, s.IsRestoring())
+		})
+	}
 }
 
 func TestRecoverRusticRestoreStopsActuallyRunningContainerBeforeReconciliation(t *testing.T) {
@@ -210,6 +315,7 @@ func TestRecoverRusticRestoreForeignIdentityStaysSuspended(t *testing.T) {
 	require.FileExists(t, filepath.Join(stage, "foreign.txt"))
 	require.True(t, s.IsSuspended())
 	require.True(t, s.IsRestoring())
+	require.False(t, s.Config().Suspended, "unresolved recovery must not alter administrative suspension")
 	_, err = s.AcquireFilesystemLease()
 	require.ErrorIs(t, err, ErrFilesystemQuarantined)
 }
@@ -226,6 +332,7 @@ func TestRecoverRusticRestoreMissingStageEvidenceStaysSuspended(t *testing.T) {
 	require.NoFileExists(t, stage)
 	require.True(t, s.IsSuspended())
 	require.True(t, s.IsRestoring())
+	require.False(t, s.Config().Suspended, "unresolved recovery must not alter administrative suspension")
 	_, err = s.AcquireFilesystemLease()
 	require.ErrorIs(t, err, ErrFilesystemQuarantined)
 }

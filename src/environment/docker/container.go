@@ -12,11 +12,11 @@ import (
 	"emperror.dev/errors"
 	"github.com/apex/log"
 	"github.com/buger/jsonparser"
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/docker/docker/api/types/container"
 	"github.com/docker/docker/api/types/image"
 	"github.com/docker/docker/api/types/mount"
 	"github.com/docker/docker/api/types/network"
-	"github.com/docker/docker/client"
 
 	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/environment"
@@ -24,6 +24,9 @@ import (
 )
 
 var ErrNotAttached = errors.Sentinel("not attached to instance")
+
+// commandWriteTimeout bounds writes when the server process does not read input.
+var commandWriteTimeout = time.Second * 10
 
 // A custom console writer that allows us to keep a function blocked until the
 // given stream is properly closed. This does nothing special, only exists to
@@ -57,12 +60,18 @@ func (e *Environment) Attach(ctx context.Context) error {
 		Stream: true,
 	}
 
-	// Set the stream again with the container.
-	if st, err := e.client.ContainerAttach(ctx, e.Id, opts); err != nil {
+	st, err := e.client.ContainerAttach(ctx, e.Id, opts)
+	if err != nil {
 		return errors.WrapIf(err, "environment/docker: error while attaching to container")
-	} else {
-		e.SetStream(&st)
 	}
+	e.mu.Lock()
+	if e.stream != nil {
+		e.mu.Unlock()
+		st.Close()
+		return nil
+	}
+	e.stream = &st
+	e.mu.Unlock()
 
 	// Create a channel to signal when the reader goroutine has started.
 	// This prevents a race condition where the container starts producing output
@@ -83,11 +92,20 @@ func (e *Environment) Attach(ctx context.Context) error {
 		// exit unexpectedly. We want a custom context for this, the one passed to the
 		// function is to avoid a hang situation when trying to attach to a container.
 		pollCtx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		defer e.stream.Close()
 		defer func() {
-			e.SetState(environment.ProcessOfflineState)
-			e.SetStream(nil)
+			cancel()
+			st.Close()
+			e.mu.Lock()
+			if e.stream != &st {
+				e.mu.Unlock()
+				return
+			}
+			e.stream = nil
+			e.mu.Unlock()
+			// Losing the stream does not mean the container has stopped.
+			if !e.reattach() {
+				e.SetState(environment.ProcessOfflineState)
+			}
 		}()
 
 		go func() {
@@ -104,7 +122,7 @@ func (e *Environment) Attach(ctx context.Context) error {
 		// This must be done before ScanReader is called to ensure proper synchronization.
 		close(readerStarted)
 
-		if err := system.ScanReader(e.stream.Reader, func(v []byte) {
+		if err := system.ScanReader(st.Reader, func(v []byte) {
 			e.logCallbackMx.Lock()
 			defer e.logCallbackMx.Unlock()
 			// A line may arrive before SetLogCallback has been called, in which case
@@ -131,6 +149,53 @@ func (e *Environment) Attach(ctx context.Context) error {
 	}
 }
 
+// reattach is called when the attached stream ends, and attaches to the
+// container again if it is still running, returning true if the container is
+// still running. If that keeps happening, or attaching fails, the container is
+// terminated rather than left running without being managed.
+func (e *Environment) reattach() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second*30)
+	defer cancel()
+
+	c, err := e.ContainerInspect(ctx)
+	if err != nil || c.State == nil || !c.State.Running {
+		return false
+	}
+
+	e.mu.Lock()
+	if time.Since(e.reattachedAt) > time.Minute*5 {
+		e.reattachedAt = time.Now()
+		e.reattachedCount = 0
+	}
+	e.reattachedCount++
+	count := e.reattachedCount
+	e.mu.Unlock()
+
+	if count <= 3 {
+		e.log().Warn("lost the attached stream for a running container, attaching again")
+		err := e.Attach(ctx)
+		if err == nil {
+			return true
+		}
+		// The container may have only just stopped, in which case it is handled like
+		// any other stop so that crash detection still applies.
+		if c, ierr := e.ContainerInspect(ctx); ierr == nil && c.State != nil && !c.State.Running {
+			return false
+		}
+		e.log().WithField("error", err).Error("failed to attach to running container")
+	}
+
+	e.log().Error("unable to stay attached to running container, terminating it")
+	// Attaching may have used up the time allowed by ctx, which would leave the
+	// container running without being managed.
+	tctx, tcancel := context.WithTimeout(context.Background(), time.Second*30)
+	defer tcancel()
+	if err := e.Terminate(tctx, "SIGKILL"); err != nil {
+		e.log().WithField("error", err).Error("failed to terminate container")
+	}
+	return true
+}
+
 // InSituUpdate performs an in-place update of the Docker container's resource
 // limits without actually making any changes to the operational state of the
 // container. This allows memory, cpu, and IO limitations to be adjusted on the
@@ -146,7 +211,7 @@ func (e *Environment) InSituUpdate() error {
 		// to the disk.
 		//
 		// We'll let a boot process make modifications to the container if needed at this point.
-		if client.IsErrNotFound(err) {
+		if cerrdefs.IsNotFound(err) {
 			return nil
 		}
 		return errors.Wrap(err, "environment/docker: could not inspect container")
@@ -175,7 +240,7 @@ func (e *Environment) Create() error {
 	// container anyways.
 	if _, err := e.ContainerInspect(ctx); err == nil {
 		return nil
-	} else if !client.IsErrNotFound(err) {
+	} else if !cerrdefs.IsNotFound(err) {
 		return errors.WrapIf(err, "environment/docker: failed to inspect container")
 	}
 
@@ -233,7 +298,7 @@ func (e *Environment) Create() error {
 		networkMode = container.NetworkMode(networkName)
 
 		if _, err := e.client.NetworkInspect(ctx, networkName, network.InspectOptions{}); err != nil {
-			if !client.IsErrNotFound(err) {
+			if !cerrdefs.IsNotFound(err) {
 				return err
 			}
 
@@ -316,7 +381,7 @@ func (e *Environment) Destroy() error {
 	// exist on the system. We're just a step ahead of ourselves in that case.
 	//
 	// @see https://github.com/pterodactyl/panel/issues/2001
-	if err != nil && client.IsErrNotFound(err) {
+	if err != nil && cerrdefs.IsNotFound(err) {
 		return nil
 	}
 
@@ -327,21 +392,52 @@ func (e *Environment) Destroy() error {
 // instance. There is no confirmation that this data is sent successfully, only
 // that it gets pushed into the stdin.
 func (e *Environment) SendCommand(c string) error {
-	if !e.IsAttached() {
+	// Reject terminal control sequences while preserving tabs and line endings.
+	if strings.ContainsFunc(c, func(r rune) bool {
+		return (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7f
+	}) {
+		return errors.New("environment/docker: command contains control characters")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), commandWriteTimeout)
+	defer cancel()
+
+	e.mu.Lock()
+	stream := e.stream
+	stop := e.meta.Stop
+	if e.commandWriteGate == nil {
+		e.commandWriteGate = make(chan struct{}, 1)
+	}
+	gate := e.commandWriteGate
+	e.mu.Unlock()
+	if stream == nil {
 		return errors.Wrap(ErrNotAttached, "environment/docker: cannot send command to container")
 	}
 
-	e.mu.RLock()
-	defer e.mu.RUnlock()
+	// A connection's deadline is shared by all writers. Admit one writer at a
+	// time and count time spent waiting against this command's original budget.
+	select {
+	case gate <- struct{}{}:
+		defer func() { <-gate }()
+	case <-ctx.Done():
+		return errors.Wrap(ctx.Err(), "environment/docker: timed out waiting to write command")
+	}
+	if err := ctx.Err(); err != nil {
+		return errors.Wrap(err, "environment/docker: timed out waiting to write command")
+	}
 
 	// If the command being processed is the same as the process stop command then we
 	// want to mark the server as entering the stopping state otherwise the process will
 	// stop and Elytra will think it has crashed and attempt to restart it.
-	if e.meta.Stop.Type == "command" && c == e.meta.Stop.Value {
+	if stop.Type == "command" && c == stop.Value {
 		e.SetState(environment.ProcessStoppingState)
 	}
 
-	_, err := e.stream.Conn.Write([]byte(c + "\n"))
+	// The process may never read its input, so don't wait forever for there to be
+	// room for the command.
+	deadline, _ := ctx.Deadline()
+	_ = stream.Conn.SetWriteDeadline(deadline)
+	_, err := stream.Conn.Write([]byte(c + "\n"))
 
 	return errors.Wrap(err, "environment/docker: could not write to container stream")
 }
@@ -392,16 +488,9 @@ func (e *Environment) ensureImageExists(img string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
-	// Get a registry auth configuration from the config.
-	var registryAuth *config.RegistryConfiguration
-	for registry, c := range config.Get().Docker.Registries {
-		if !strings.HasPrefix(img, registry) {
-			continue
-		}
-
+	registry, registryAuth := config.Get().Docker.RegistryCredentialsForImage(img)
+	if registryAuth != nil {
 		log.WithField("registry", registry).Debug("using authentication for registry")
-		registryAuth = &c
-		break
 	}
 
 	// Get the ImagePullOptions.

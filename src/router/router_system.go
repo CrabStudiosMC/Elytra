@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"strings"
+	"sync"
 
 	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
@@ -14,6 +14,7 @@ import (
 	"github.com/pyrohost/elytra/src/router/tokens"
 	"github.com/pyrohost/elytra/src/server"
 	"github.com/pyrohost/elytra/src/server/installer"
+	"github.com/pyrohost/elytra/src/server/transfer"
 	"github.com/pyrohost/elytra/src/system"
 )
 
@@ -66,6 +67,19 @@ func postCreateServer(c *gin.Context) {
 		return
 	}
 
+	// Reserve the identifier before initialising its filesystem. Transfers use
+	// the same reservation so a losing request cannot open or retire its files.
+	release, acquired := manager.ReserveServerID(details.UUID)
+	if !acquired {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "A server with this identifier already exists on this instance."})
+		return
+	}
+	defer release()
+	if transfer.Incoming().Get(details.UUID) != nil {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "A server with this identifier already exists on this instance."})
+		return
+	}
+
 	install, err := installer.New(c.Request.Context(), manager, details)
 	if err != nil {
 		if installer.IsValidationError(err) {
@@ -79,7 +93,7 @@ func postCreateServer(c *gin.Context) {
 		return
 	}
 	if err := reactivateDeletedServerForAdd(c, manager, install.Server().ID()); err != nil {
-		install.Server().CleanupForDestroy()
+		install.Server().CtxCancel()
 		_ = install.Server().Filesystem().UnixFS().Close()
 		middleware.CaptureAndAbort(c, err)
 		return
@@ -87,7 +101,12 @@ func postCreateServer(c *gin.Context) {
 
 	// Plop that server instance onto the request so that it can be referenced in
 	// requests from here-on out.
-	manager.Add(install.Server())
+	if !manager.AddIfMissing(install.Server()) {
+		install.Server().CtxCancel()
+		_ = install.Server().Filesystem().UnixFS().Close()
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "A server with this identifier already exists on this instance."})
+		return
+	}
 
 	// Begin the installation process in the background to not block the request
 	// cycle. If there are any errors they will be logged and communicated back
@@ -150,8 +169,15 @@ type postUpdateConfigurationResponse struct {
 	Applied bool `json:"applied"`
 }
 
+// Keep the persisted configuration, live token and outbound credentials in the
+// same order when multiple configuration requests arrive together.
+var configurationUpdateMu sync.Mutex
+
 // Updates the running configuration for this Elytra instance.
 func postUpdateConfiguration(c *gin.Context) {
+	configurationUpdateMu.Lock()
+	defer configurationUpdateMu.Unlock()
+
 	cfg := config.Get()
 
 	if cfg.IgnorePanelConfigUpdates {
@@ -161,21 +187,28 @@ func postUpdateConfiguration(c *gin.Context) {
 		return
 	}
 
-	// Bind JSON directly to the existing config
-	// This preserves the path field automatically and handles most cases correctly
-	// There's some busted ass logic in here that I can't figure out so this is the best I can do - ellie
-	if err := c.BindJSON(cfg); err != nil {
+	// Values missing from the request retain their current value.
+	update := cfg.PanelConfiguration()
+	if err := c.BindJSON(&update); err != nil {
+		return
+	}
+	// Keep the certificate paths chosen by the node operator.
+	update.Api.Ssl.CertificateFile = cfg.Api.Ssl.CertificateFile
+	update.Api.Ssl.KeyFile = cfg.Api.Ssl.KeyFile
+	cfg.ApplyPanelConfiguration(update)
+	if err := cfg.ResolveToken(true); err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+	if cfg.Token.ID == "" || cfg.Token.Token == "" {
+		middleware.CaptureAndAbort(c, errors.New("config: refusing to apply an update with an empty authentication token"))
 		return
 	}
 
-	// Keep the SSL certificates the same since the Panel will send through Lets Encrypt
-	// default locations. However, if we picked a different location manually we don't
-	// want to override that.
-	//
-	// If you pass through manual locations in the API call this logic will be skipped.
-	if strings.HasPrefix(cfg.Api.Ssl.KeyFile, "/etc/letsencrypt/live/") {
-		cfg.Api.Ssl.KeyFile = config.Get().Api.Ssl.KeyFile
-		cfg.Api.Ssl.CertificateFile = config.Get().Api.Ssl.CertificateFile
+	credentials, canRotate := middleware.ExtractManager(c).Client().(interface{ SetCredentials(string, string) })
+	if current := config.Get().Token; !canRotate && (current.ID != cfg.Token.ID || current.Token != cfg.Token.Token) {
+		middleware.CaptureAndAbort(c, errors.New("config: remote client does not support credential rotation"))
+		return
 	}
 
 	// Try to write this new configuration to the disk before updating our global
@@ -187,6 +220,9 @@ func postUpdateConfiguration(c *gin.Context) {
 	// Since we wrote it to the disk successfully now update the global configuration
 	// state to use this new configuration struct.
 	config.Set(cfg)
+	if canRotate {
+		credentials.SetCredentials(cfg.Token.ID, cfg.Token.Token)
+	}
 	c.JSON(http.StatusOK, postUpdateConfigurationResponse{
 		Applied: true,
 	})
@@ -208,14 +244,14 @@ func postDeauthorizeUser(c *gin.Context) {
 		for _, uuid := range data.Servers {
 			if s, ok := m.Get(uuid); ok {
 				tokens.DenyForServer(s.ID(), data.User)
-				s.Websockets().CancelAll()
+				s.Websockets().CancelUser(data.User)
 				s.Sftp().Cancel(data.User)
 			}
 		}
 	} else {
 		for _, s := range m.All() {
 			tokens.DenyForServer(s.ID(), data.User)
-			s.Websockets().CancelAll()
+			s.Websockets().CancelUser(data.User)
 			s.Sftp().Cancel(data.User)
 		}
 	}

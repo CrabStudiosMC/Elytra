@@ -12,7 +12,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"emperror.dev/errors"
 	"github.com/gabriel-vasile/mimetype"
@@ -27,7 +30,14 @@ import (
 type Filesystem struct {
 	unixFS *ufs.Quota
 
-	mu                sync.RWMutex
+	// mu protects quota reservations and adjustments made during a disk walk.
+	mu           sync.RWMutex
+	reserved     int64
+	walking      bool
+	walkReserved int64
+	walkMutation bool
+	lookupMu     sync.Mutex
+
 	lastLookupTime    *usageLookupTime
 	lookupInProgress  atomic.Bool
 	searchRunning     atomic.Bool
@@ -97,7 +107,56 @@ func (fs *Filesystem) UnixFS() *ufs.UnixFS {
 // already. If  it is present, the file is opened using the defaults which will truncate
 // the contents. The opened file is then returned to the caller.
 func (fs *Filesystem) Touch(p string, flag int) (ufs.File, error) {
-	return fs.unixFS.Touch(p, flag, 0o644)
+	file, _, err := fs.openForWrite(p, flag&^ufs.O_TRUNC, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	qf := newQuotaFile(fs, file)
+	qf.append = flag&ufs.O_APPEND != 0
+	if flag&ufs.O_TRUNC != 0 {
+		if err := qf.Truncate(0); err != nil {
+			_ = qf.Close()
+			return nil, err
+		}
+	}
+	return qf, nil
+}
+
+// openForWrite opens p with the given flags, creating it if it does not exist,
+// and returns it along with the size it had when it was opened. The size is read
+// from the opened file rather than from the path, since the path can be changed,
+// for example to a symlink, between being checked and being opened. If flag
+// includes O_TRUNC the file is truncated after its size is read.
+func (fs *Filesystem) openForWrite(p string, flag int, mode ufs.FileMode) (ufs.File, int64, error) {
+	file, err := fs.unixFS.Touch(p, flag&^ufs.O_TRUNC, mode)
+	if err != nil {
+		return nil, 0, err
+	}
+	st, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+		return nil, 0, err
+	}
+	var size int64
+	if st.Mode().IsRegular() {
+		size = st.Size()
+	}
+	if flag&ufs.O_TRUNC != 0 {
+		if err := file.Truncate(0); err != nil {
+			_ = file.Close()
+			return nil, 0, err
+		}
+	}
+	return file, size, nil
+}
+
+// checkNotDirectory returns an error if p is a directory.
+func (fs *Filesystem) checkNotDirectory(p string) error {
+	if st, err := fs.unixFS.Lstat(p); err == nil && st.IsDir() {
+		// TODO: resolved
+		return errors.WithStack(&Error{code: ErrCodeIsDirectory, resolved: ""})
+	}
+	return nil
 }
 
 // Writefile writes a file to the system. If the file does not already exist one
@@ -106,47 +165,7 @@ func (fs *Filesystem) Touch(p string, flag int) (ufs.File, error) {
 //
 // DEPRECATED: use `Write` instead.
 func (fs *Filesystem) Writefile(p string, r io.Reader) error {
-	var currentSize int64
-	st, err := fs.unixFS.Stat(p)
-	if err != nil && !errors.Is(err, ufs.ErrNotExist) {
-		return errors.Wrap(err, "server/filesystem: writefile: failed to stat file")
-	} else if err == nil {
-		if st.IsDir() {
-			// TODO: resolved
-			return errors.WithStack(&Error{code: ErrCodeIsDirectory, resolved: ""})
-		}
-		currentSize = st.Size()
-	}
-
-	// Determine which parent directories don't exist yet so they can be chowned
-	// to the server user after Touch implicitly creates them.
-	pendingDirs := fs.pendingDirs(filepath.Dir(p))
-
-	// Touch the file and return the handle to it at this point. This will
-	// create or truncate the file, and create any necessary parent directories
-	// if they are missing.
-	file, err := fs.unixFS.Touch(p, ufs.O_RDWR|ufs.O_TRUNC, 0o644)
-	if err != nil {
-		return fmt.Errorf("error touching file: %w", err)
-	}
-	defer file.Close()
-
-	// Do not use CopyBuffer here, it is wasteful as the file implements
-	// io.ReaderFrom, which causes it to not use the buffer anyways.
-	n, err := io.Copy(file, r)
-
-	// Adjust the disk usage to account for the old size and the new size of the file.
-	fs.unixFS.Add(n - currentSize)
-
-	if err := fs.chownFile(p); err != nil {
-		return fmt.Errorf("error chowning file: %w", err)
-	}
-	for _, dir := range pendingDirs {
-		if err := fs.chownFile(dir); err != nil {
-			return fmt.Errorf("error chowning directory: %w", err)
-		}
-	}
-	// Return the error from io.Copy.
+	_, err := fs.WriteFrom(p, r)
 	return err
 }
 
@@ -159,62 +178,65 @@ func (fs *Filesystem) WriteWithMode(p string, r io.Reader, newSize int64, mode u
 	if operation != "create" && operation != "update" && operation != "upsert" {
 		return fmt.Errorf("unsupported file write operation: %q", operation)
 	}
-	var currentSize int64
-	st, err := fs.unixFS.Stat(p)
-	if err != nil && !errors.Is(err, ufs.ErrNotExist) {
-		return errors.Wrap(err, "server/filesystem: writefile: failed to stat file")
-	} else if err == nil {
-		if st.IsDir() {
-			// TODO: resolved
-			return errors.WithStack(&Error{code: ErrCodeIsDirectory, resolved: ""})
+	if newSize < 0 {
+		return newFilesystemError(ErrCodeDiskSpace, nil)
+	}
+	if err := fs.checkNotDirectory(p); err != nil {
+		return err
+	}
+	if operation == "create" {
+		// Report an existing target before checking quota. Exclusive creation
+		// below remains the authoritative check if the path changes meanwhile.
+		if _, err := fs.unixFS.Lstat(p); err == nil {
+			return &ufs.PathError{Op: "create", Path: p, Err: ufs.ErrExist}
+		} else if !errors.Is(err, ufs.ErrNotExist) {
+			return err
 		}
-		currentSize = st.Size()
-	}
-	if operation == "create" && err == nil {
-		return &ufs.PathError{Op: "create", Path: p, Err: ufs.ErrExist}
-	}
-	if operation == "update" && errors.Is(err, ufs.ErrNotExist) {
-		return err
 	}
 
-	// Check that the new size we're writing to the disk can fit. If there is currently
-	// a file we'll subtract that current file size from the size of the buffer to determine
-	// the amount of new data we're writing (or amount we're removing if smaller).
-	if err := fs.HasSpaceFor(newSize - currentSize); err != nil {
-		return err
-	}
-
-	// Opening the file is the authoritative existence check, including when another
-	// process changes the target after Stat. Updates never create parent directories.
+	// Existing targets are opened without truncation. New targets reserve their
+	// complete size before exclusive creation, so quota refusal never needs to
+	// remove a path that may now belong to another request.
 	var pendingDirs []string
 	var file ufs.File
-	if operation == "update" {
-		file, err = fs.unixFS.OpenFile(p, ufs.O_RDWR|ufs.O_TRUNC, 0)
-	} else {
-		pendingDirs = fs.pendingDirs(filepath.Dir(p))
-		flags := ufs.O_RDWR | ufs.O_TRUNC
-		if operation == "create" {
-			flags = ufs.O_RDWR | ufs.O_CREATE | ufs.O_EXCL
+	var err error
+	if operation != "create" {
+		file, err = fs.unixFS.OpenFile(p, ufs.O_RDWR, 0)
+		if err != nil && (operation == "update" || !errors.Is(err, ufs.ErrNotExist)) {
+			return err
 		}
-		file, err = fs.unixFS.Touch(p, flags, mode)
 	}
-	if err != nil {
-		return err
+	var qf *quotaFile
+	if file == nil {
+		if err := fs.reserveDisk(newSize); err != nil {
+			return err
+		}
+		pendingDirs = fs.pendingDirs(filepath.Dir(p))
+		file, err = fs.unixFS.Touch(p, ufs.O_RDWR|ufs.O_CREATE|ufs.O_EXCL, mode)
+		if err != nil {
+			fs.releaseDisk(newSize, 0)
+			if operation != "upsert" || !errors.Is(err, ufs.ErrExist) {
+				return err
+			}
+			file, err = fs.unixFS.OpenFile(p, ufs.O_RDWR, 0)
+			if err != nil {
+				return err
+			}
+		} else {
+			qf = newQuotaFile(fs, file)
+			qf.reserved = newSize
+		}
 	}
-	defer file.Close()
+	if qf == nil {
+		qf = newQuotaFile(fs, file)
+		if err := qf.prepareRewrite(newSize); err != nil {
+			_ = qf.Close()
+			return err
+		}
+	}
+	defer qf.Close()
 
-	if newSize == 0 {
-		// Subtract the previous size of the file if the new size is 0.
-		fs.unixFS.Add(-currentSize)
-	} else {
-		// Do not use CopyBuffer here, it is wasteful as the file implements
-		// io.ReaderFrom, which causes it to not use the buffer anyways.
-		var n int64
-		n, err = io.Copy(file, io.LimitReader(r, newSize))
-
-		// Adjust the disk usage to account for the old size and the new size of the file.
-		fs.unixFS.Add(n - currentSize)
-	}
+	_, err = io.Copy(qf, io.LimitReader(r, newSize))
 
 	if err := fs.chownFile(p); err != nil {
 		return err
@@ -224,8 +246,37 @@ func (fs *Filesystem) WriteWithMode(p string, r io.Reader, newSize int64, mode u
 			return err
 		}
 	}
-	// Return any remaining error.
 	return err
+}
+
+// WriteFrom writes the contents of r to p, creating the file or truncating it
+// if it exists, and returns the number of bytes written. Unlike Write, the size
+// of the contents does not need to be known ahead of time: each write is counted
+// against the disk limit as it happens. If writing fails the file is removed.
+func (fs *Filesystem) WriteFrom(p string, r io.Reader) (int64, error) {
+	if err := fs.checkNotDirectory(p); err != nil {
+		return 0, err
+	}
+
+	if err := fs.mkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return 0, err
+	}
+
+	file, err := fs.Touch(p, ufs.O_RDWR|ufs.O_TRUNC)
+	if err != nil {
+		return 0, err
+	}
+	n, err := io.Copy(file, r)
+	if err == nil {
+		err = fs.chownFile(p)
+	}
+	if err != nil {
+		_ = fs.removeFile(p, file)
+	}
+	if cerr := file.Close(); err == nil {
+		err = cerr
+	}
+	return n, err
 }
 
 // CreateDirectory creates a new directory (name) at a specified path (p) for
@@ -282,6 +333,11 @@ func (fs *Filesystem) mkdirAll(p string, mode ufs.FileMode) error {
 }
 
 func (fs *Filesystem) Rename(oldpath, newpath string) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.walking {
+		fs.walkMutation = true
+	}
 	return fs.unixFS.Rename(oldpath, newpath)
 }
 
@@ -410,10 +466,14 @@ func (fs *Filesystem) Copy(p string) error {
 	}
 	currentSize := info.Size()
 
-	// Check that copying this file wouldn't put the server over its limit.
-	if err := fs.HasSpaceFor(currentSize); err != nil {
+	// Check that copying this file wouldn't put the server over its limit, and reserve
+	// the space so that copies happening at the same time cannot each use it.
+	if err := fs.reserveDisk(currentSize); err != nil {
 		return err
 	}
+	// Transfer this reservation to the opened file, releasing it on open errors.
+	reserved := currentSize
+	defer func() { fs.releaseDisk(reserved, 0) }()
 
 	base := info.Name()
 	extension := filepath.Ext(base)
@@ -427,19 +487,30 @@ func (fs *Filesystem) Copy(p string) error {
 		baseName = strings.TrimSuffix(baseName, ".tar")
 	}
 
-	newName, err := fs.findCopySuffix(dirfd, baseName, extension)
-	if err != nil {
-		return err
+	// Never write into an existing file, such as a copy made by another request
+	// at the same time.
+	var (
+		newName string
+		dst     ufs.File
+	)
+	for i := 0; ; i++ {
+		newName, err = fs.findCopySuffix(dirfd, baseName, extension)
+		if err == nil {
+			dst, err = fs.unixFS.OpenFileat(dirfd, newName, ufs.O_WRONLY|ufs.O_CREATE|ufs.O_EXCL, info.Mode())
+		}
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, ufs.ErrExist) || i >= 10 {
+			return err
+		}
 	}
-	dst, err := fs.unixFS.OpenFileat(dirfd, newName, ufs.O_WRONLY|ufs.O_CREATE, info.Mode())
-	if err != nil {
-		return err
-	}
+	qf := newQuotaFile(fs, dst)
+	qf.reserved = reserved
+	reserved = 0
+	defer qf.Close()
 
-	// Do not use CopyBuffer here, it is wasteful as the file implements
-	// io.ReaderFrom, which causes it to not use the buffer anyways.
-	n, err := io.Copy(dst, io.LimitReader(source, currentSize))
-	fs.unixFS.Add(n)
+	_, err = io.Copy(qf, io.LimitReader(source, currentSize))
 
 	if !fs.isTest {
 		if err := fs.unixFS.Lchownat(dirfd, newName, config.Get().System.User.Uid, config.Get().System.User.Gid); err != nil {
@@ -451,32 +522,52 @@ func (fs *Filesystem) Copy(p string) error {
 }
 
 // TruncateRootDirectory removes _all_ files and directories from a server's
-// data directory and resets the used disk space to zero.
+// data directory and resets the used disk space to zero. The directory itself
+// is kept, since it is mounted into the server's container.
 func (fs *Filesystem) TruncateRootDirectory() error {
-	if err := os.RemoveAll(fs.Path()); err != nil {
+	if err := fs.unixFS.RemoveContents("."); err != nil {
 		return err
 	}
-	if err := os.Mkdir(fs.Path(), 0o755); err != nil {
-		return err
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	// Space reserved by writes that are still in progress remains in use.
+	fs.unixFS.SetUsage(fs.reserved)
+	if fs.isTest {
+		fs.unixFS.SetLimit(0)
 	}
-	_ = fs.unixFS.Close()
-	unixFS, err := ufs.NewUnixFS(fs.Path(), config.UseOpenat2())
+	return nil
+}
+
+// removeFile serialises failed-output cleanup with quota-counted mutations.
+func (fs *Filesystem) removeFile(p string, file ufs.File) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	opened, err := file.Stat()
 	if err != nil {
 		return err
 	}
-	var limit int64
-	if fs.isTest {
-		limit = 0
-	} else {
-		limit = fs.unixFS.Limit()
+	current, err := fs.unixFS.Lstat(p)
+	if err != nil {
+		return err
 	}
-	fs.unixFS = ufs.NewQuota(unixFS, limit)
-	return nil
+	a, b := opened.Sys().(*syscall.Stat_t), current.Sys().(*unix.Stat_t)
+	if a.Dev != b.Dev || a.Ino != b.Ino {
+		return nil
+	}
+	if fs.walking {
+		fs.walkMutation = true
+	}
+	return fs.unixFS.Remove(p)
 }
 
 // Delete removes a file or folder from the system. Prevents the user from
 // accidentally (or maliciously) removing their root server data directory.
 func (fs *Filesystem) Delete(p string) error {
+	fs.mu.Lock()
+	defer fs.mu.Unlock()
+	if fs.walking {
+		fs.walkMutation = true
+	}
 	return fs.unixFS.RemoveAll(p)
 }
 

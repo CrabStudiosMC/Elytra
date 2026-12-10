@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pyrohost/elytra/src/internal/models"
@@ -40,11 +41,12 @@ type Client interface {
 }
 
 type client struct {
-	httpClient  *http.Client
-	baseUrl     string
-	tokenId     string
-	token       string
-	maxAttempts int
+	credentialsMu sync.RWMutex
+	httpClient    *http.Client
+	baseUrl       string
+	tokenId       string
+	token         string
+	maxAttempts   int
 }
 
 // New returns a new HTTP request client that is used for making authenticated
@@ -70,6 +72,22 @@ func WithCredentials(id, token string) ClientOption {
 		c.tokenId = id
 		c.token = token
 	}
+}
+
+// SetCredentials replaces the credentials used when making requests to the
+// remote API endpoint.
+func (c *client) SetCredentials(id, token string) {
+	c.credentialsMu.Lock()
+	defer c.credentialsMu.Unlock()
+	c.tokenId = id
+	c.token = token
+}
+
+// credentials returns the credentials currently in use by this client.
+func (c *client) credentials() (string, string) {
+	c.credentialsMu.RLock()
+	defer c.credentialsMu.RUnlock()
+	return c.tokenId, c.token
 }
 
 // WithHttpClient sets the underlying HTTP client instance to use when making
@@ -118,10 +136,11 @@ func (c *client) requestOnce(ctx context.Context, method, path string, body io.R
 		return nil, err
 	}
 
-	req.Header.Set("User-Agent", fmt.Sprintf("Elytra/v%s (id:%s)", system.Version, c.tokenId))
+	tokenId, token := c.credentials()
+	req.Header.Set("User-Agent", fmt.Sprintf("Elytra/v%s (id:%s)", system.Version, tokenId))
 	req.Header.Set("Accept", "application/vnd.pterodactyl.v1+json")
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s.%s", c.tokenId, c.token))
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s.%s", tokenId, token))
 
 	// Call all opts functions to allow modifying the request
 	for _, o := range opts {

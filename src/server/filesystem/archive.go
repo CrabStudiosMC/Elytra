@@ -9,12 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
 	"github.com/juju/ratelimit"
-	"github.com/klauspost/pgzip"
-	ignore "github.com/sabhiram/go-gitignore"
+	"github.com/klauspost/compress/gzip"
 
 	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/internal/progress"
@@ -108,7 +108,7 @@ func (a *Archive) Create(ctx context.Context, dst string) error {
 type walkFunc func(dirfd int, name, relative string, d ufs.DirEntry) error
 
 // Stream streams the creation of the archive to the given writer.
-func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
+func (a *Archive) Stream(ctx context.Context, w io.Writer) (err error) {
 	if a.Filesystem == nil {
 		return errors.New("filesystem: archive.Filesystem is unset")
 	}
@@ -129,38 +129,26 @@ func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
 		a.Files = files
 	}
 
-	// Choose which compression level to use based on the compression_level configuration option
-	var compressionLevel int
-	switch config.Get().System.Backups.CompressionLevel {
-	case "none":
-		compressionLevel = pgzip.NoCompression
-	case "best_compression":
-		compressionLevel = pgzip.BestCompression
-	default:
-		compressionLevel = pgzip.BestSpeed
-	}
-
-	// Create a new gzip writer around the file.
-	gw, _ := pgzip.NewWriterLevel(w, compressionLevel)
-	_ = gw.SetConcurrency(1<<20, 1)
-	defer gw.Close()
-
-	// Create a new tar writer around the gzip writer.
-	tw := tar.NewWriter(gw)
-	defer tw.Close()
-
-	a.w = NewTarProgress(tw, a.Progress)
-
-	fs := a.Filesystem.unixFS
-
 	// If we're specifically looking for only certain files, or have requested
 	// that certain files be ignored we'll update the callback function to reflect
-	// that request.
+	// that request. Ignore patterns are compiled before anything is written so that
+	// an invalid list does not leave an empty archive behind.
 	var callback walkFunc
 	if len(a.Files) == 0 && len(a.Ignore) > 0 {
-		i := ignore.CompileIgnoreLines(strings.Split(a.Ignore, "\n")...)
+		i, err := compileIgnore(a.Ignore)
+		if err != nil {
+			return errors.WrapIf(err, "filesystem: unable to compile archive ignore patterns")
+		}
+		// Time each evaluation and abort if the patterns prove disproportionately
+		// expensive for this server's file tree.
+		budget := newIgnoreMatchBudget(ignorePatternCount(a.Ignore))
 		callback = a.callback(func(_ int, _, relative string, _ ufs.DirEntry) error {
-			if i.MatchesPath(relative) {
+			start := time.Now()
+			skip := i.MatchesPath(relative)
+			if err := budget.track(time.Since(start)); err != nil {
+				return err
+			}
+			if skip {
 				return SkipThis
 			}
 			return nil
@@ -170,6 +158,37 @@ func (a *Archive) Stream(ctx context.Context, w io.Writer) error {
 	} else {
 		callback = a.callback()
 	}
+
+	// Choose which compression level to use based on the compression_level configuration option
+	var compressionLevel int
+	switch config.Get().System.Backups.CompressionLevel {
+	case "none":
+		compressionLevel = gzip.NoCompression
+	case "best_compression":
+		compressionLevel = gzip.BestCompression
+	default:
+		compressionLevel = gzip.BestSpeed
+	}
+
+	// Create a new gzip writer around the file.
+	gw, _ := gzip.NewWriterLevel(w, compressionLevel)
+	defer func() {
+		if closeErr := gw.Close(); err == nil {
+			err = closeErr
+		}
+	}()
+
+	// Create a new tar writer around the gzip writer.
+	tw := tar.NewWriter(gw)
+	defer func() {
+		if closeErr := tw.Close(); err == nil {
+			err = closeErr
+		}
+	}()
+
+	a.w = NewTarProgress(tw, a.Progress)
+
+	fs := a.Filesystem.unixFS
 
 	// Open the base directory we were provided.
 	dirfd, name, closeFd, err := fs.SafePath(a.BaseDirectory)
@@ -304,10 +323,8 @@ func (a *Archive) addToArchive(dirfd int, name, relative string, entry ufs.DirEn
 		return errors.WrapIff(err, "failed to get tar#FileInfoHeader for '%s'", name)
 	}
 
-	// Fix the header name if the file is not a symlink.
-	if s.Mode()&fs.ModeSymlink == 0 {
-		header.Name = relative
-	}
+	// Keep the full path for symlinks as well as regular files.
+	header.Name = relative
 
 	// Write the tar FileInfoHeader to the archive.
 	if err := a.w.WriteHeader(header); err != nil {

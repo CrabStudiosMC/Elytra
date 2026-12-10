@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
@@ -106,7 +107,7 @@ func SetAccessControlHeaders() gin.HandlerFunc {
 		// CORS for Private Networks (RFC1918)
 		// @see https://developer.chrome.com/blog/private-network-access-update/?utm_source=devtools
 		if allowPrivateNetwork {
-			c.Header("Access-Control-Request-Private-Network", "true")
+			c.Header("Access-Control-Allow-Private-Network", "true")
 		}
 
 		// Maximum age allowable under Chromium v76 is 2 hours, so just use that since
@@ -200,8 +201,17 @@ func RequireAuthorization() gin.HandlerFunc {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "You are not authorized to access this endpoint."})
 			return
 		}
+		ClearDeadlines(c)
 		c.Next()
 	}
+}
+
+// ClearDeadlines removes the initial deadlines once a request is authenticated,
+// allowing authorised uploads, downloads and transfers to stream large bodies.
+func ClearDeadlines(c *gin.Context) {
+	rc := http.NewResponseController(c.Writer)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
 }
 
 // RemoteDownloadEnabled checks if remote downloads are enabled for this instance

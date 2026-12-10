@@ -553,17 +553,46 @@ func (fs *UnixFS) Rename(oldpath, newpath string) error {
 	return nil
 }
 
-// Stat returns a FileInfo describing the named file.
+// Stat returns a FileInfo describing the named file. If the file is a symbolic
+// link, the file it refers to is described, as long as that file is inside the
+// filesystem.
 //
 // If there is an error, it will be of type *PathError.
 func (fs *UnixFS) Stat(name string) (FileInfo, error) {
-	return fs._fstat("stat", name, 0)
+	info, err := fs.Lstat(name)
+	if err != nil || info.Mode()&ModeSymlink == 0 {
+		return info, err
+	}
+	return fs.statFollow(name)
 }
 
-// Statat is like Stat but allows passing an existing directory file
-// descriptor rather than needing to resolve one.
-func (fs *UnixFS) Statat(dirfd int, name string) (FileInfo, error) {
-	return fs._fstatat("statat", dirfd, name, 0)
+// statFollow describes the file the symbolic link name refers to, resolving the
+// link from the root of the filesystem so that it cannot lead outside of it.
+func (fs *UnixFS) statFollow(name string) (FileInfo, error) {
+	rel, err := fs.unsafePath(name)
+	if err != nil {
+		return nil, err
+	}
+	rootfd, err := fs._openat(AT_EMPTY_PATH, fs.basePath, O_DIRECTORY|O_RDONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(rootfd)
+
+	fd, err := fs.openatResolved(rootfd, rel, unix.O_PATH, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer unix.Close(fd)
+
+	var s fileStat
+	if err := ignoringEINTR(func() error {
+		return unix.Fstat(fd, &s.sys)
+	}); err != nil {
+		return nil, ensurePathError(err, "stat", name)
+	}
+	fillFileStatFromSys(&s, filepath.Base(rel))
+	return &s, nil
 }
 
 // Lstat returns a FileInfo describing the named file.
@@ -582,10 +611,6 @@ func (fs *UnixFS) Lstatat(dirfd int, name string) (FileInfo, error) {
 	return fs._fstatat("lstatat", dirfd, name, AT_SYMLINK_NOFOLLOW)
 }
 
-func (fs *UnixFS) fstat(name string, flags int) (FileInfo, error) {
-	return fs._fstat("fstat", name, flags)
-}
-
 func (fs *UnixFS) _fstat(op string, name string, flags int) (FileInfo, error) {
 	dirfd, name, closeFd, err := fs.safePath(name)
 	defer closeFd()
@@ -593,10 +618,6 @@ func (fs *UnixFS) _fstat(op string, name string, flags int) (FileInfo, error) {
 		return nil, err
 	}
 	return fs._fstatat(op, dirfd, name, flags)
-}
-
-func (fs *UnixFS) fstatat(dirfd int, name string, flags int) (FileInfo, error) {
-	return fs._fstatat("fstatat", dirfd, name, flags)
 }
 
 func (fs *UnixFS) _fstatat(op string, dirfd int, name string, flags int) (FileInfo, error) {
@@ -731,6 +752,19 @@ func (fs *UnixFS) openat(dirfd int, name string, flag int, mode FileMode) (int, 
 	if flag&O_NOFOLLOW == 0 {
 		flag |= O_NOFOLLOW
 	}
+	return fs.openatResolved(dirfd, name, flag, mode)
+}
+
+// openatResolved is openat without O_NOFOLLOW being added, so that a symbolic
+// link as the last element of name is followed. Any symbolic link must still
+// resolve to a path beneath dirfd.
+func (fs *UnixFS) openatResolved(dirfd int, name string, flag int, mode FileMode) (int, error) {
+	// Open everything without blocking and refuse anything that is not a regular
+	// file or a directory. Paths opened with O_PATH are never read or written.
+	checkType := flag&unix.O_PATH == 0
+	if checkType {
+		flag |= unix.O_NONBLOCK
+	}
 
 	var fd int
 	for {
@@ -750,6 +784,13 @@ func (fs *UnixFS) openat(dirfd int, name string, flag int, mode FileMode) (int, 
 		return 0, err
 	}
 
+	if checkType {
+		if err := checkOpenedType(fd, name); err != nil {
+			_ = unix.Close(fd)
+			return 0, err
+		}
+	}
+
 	// If we are using openat2, we don't need the additional security checks.
 	if fs.useOpenat2 {
 		return fd, nil
@@ -757,12 +798,23 @@ func (fs *UnixFS) openat(dirfd int, name string, flag int, mode FileMode) (int, 
 
 	// If we are not using openat2, do additional path checking. This assumes
 	// that openat2 is using `RESOLVE_BENEATH` to avoid the same security
-	// issue.
+	// issue. The file is closed if the check fails, since callers only use the
+	// file descriptor when there is no error.
+	if err := fs.checkOpenedPath(fd, name); err != nil {
+		_ = unix.Close(fd)
+		return 0, err
+	}
+	return fd, nil
+}
+
+// checkOpenedPath returns an error if the file opened as fd, without the
+// protection of openat2, resolved to a path outside of the filesystem.
+func (fs *UnixFS) checkOpenedPath(fd int, name string) error {
 	var finalPath string
 	finalPath, err := filepath.EvalSymlinks(filepath.Join("/proc/self/fd/", strconv.Itoa(fd)))
 	if err != nil {
 		if !errors.Is(err, ErrNotExist) {
-			return fd, fmt.Errorf("failed to evaluate symlink: %w", convertErrorType(err))
+			return fmt.Errorf("failed to evaluate symlink: %w", convertErrorType(err))
 		}
 
 		// The target of one of the symlinks (EvalSymlinks is recursive)
@@ -770,7 +822,7 @@ func (fs *UnixFS) openat(dirfd int, name string, flag int, mode FileMode) (int, 
 		// that for further validation instead.
 		var pErr *PathError
 		if !errors.As(err, &pErr) {
-			return fd, fmt.Errorf("failed to evaluate symlink: %w", convertErrorType(err))
+			return fmt.Errorf("failed to evaluate symlink: %w", convertErrorType(err))
 		}
 
 		// Update the final path to whatever directory or path didn't exist while
@@ -786,15 +838,31 @@ func (fs *UnixFS) openat(dirfd int, name string, flag int, mode FileMode) (int, 
 		if fs.useOpenat2 {
 			op = "openat2"
 		}
-		return fd, &PathError{
+		return &PathError{
 			Op:   op,
 			Path: name,
 			Err:  ErrBadPathResolution,
 		}
 	}
 
-	// Return the file descriptor and any potential error.
-	return fd, err
+	return err
+}
+
+// checkOpenedType returns an error if the file descriptor opened without
+// blocking is not a regular file or a directory, and otherwise switches it back
+// to blocking mode.
+func checkOpenedType(fd int, name string) error {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return convertErrorType(&PathError{Op: "fstat", Path: name, Err: err})
+	}
+	if t := st.Mode & unix.S_IFMT; t != unix.S_IFREG && t != unix.S_IFDIR {
+		return &PathError{Op: "openat", Path: name, Err: ErrNotRegular}
+	}
+	if err := unix.SetNonblock(fd, false); err != nil {
+		return convertErrorType(&PathError{Op: "fcntl", Path: name, Err: err})
+	}
+	return nil
 }
 
 // _openat is a wrapper around unix.Openat. This method should never be directly

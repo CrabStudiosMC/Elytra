@@ -10,6 +10,8 @@
 
 package ufs
 
+import "errors"
+
 // mkdirAll is a recursive Mkdir implementation that properly handles symlinks.
 func (fs *UnixFS) mkdirAll(name string, mode FileMode) error {
 	// Fast path: if we can tell whether path is a directory or file, stop with success or error.
@@ -19,6 +21,9 @@ func (fs *UnixFS) mkdirAll(name string, mode FileMode) error {
 			// If the final path is a symlink, resolve its target and use that
 			// to check instead.
 			dir, err = fs.Stat(name)
+			if errors.Is(err, ErrBadPathResolution) {
+				return &PathError{Op: "mkdir", Path: name, Err: ErrNotDirectory}
+			}
 			if err != nil {
 				return err
 			}

@@ -67,6 +67,27 @@ func (s *Server) Config() *Configuration {
 	return &s.cfg
 }
 
+// snapshot copies configuration values under the lock without copying the mutex.
+func (c *Configuration) snapshot() Configuration {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return Configuration{
+		Uuid:                  c.Uuid,
+		Meta:                  c.Meta,
+		Suspended:             c.Suspended,
+		Invocation:            c.Invocation,
+		SkipEggScripts:        c.SkipEggScripts,
+		EnvVars:               c.EnvVars,
+		Labels:                c.Labels,
+		Allocations:           c.Allocations,
+		Build:                 c.Build,
+		CrashDetectionEnabled: c.CrashDetectionEnabled,
+		Mounts:                c.Mounts,
+		Egg:                   c.Egg,
+		Container:             c.Container,
+	}
+}
+
 // DiskSpace returns the amount of disk space available to a server in bytes.
 func (s *Server) DiskSpace() int64 {
 	s.cfg.mu.RLock()

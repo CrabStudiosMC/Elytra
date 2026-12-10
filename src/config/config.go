@@ -70,6 +70,14 @@ type SftpConfiguration struct {
 	Port int `default:"2022" json:"bind_port" yaml:"bind_port"`
 	// If set to true, no write actions will be allowed on the SFTP server.
 	ReadOnly bool `default:"false" yaml:"read_only"`
+	// The maximum number of connections a single user may have open at once, or
+	// zero to use the default of 32.
+	MaxConnectionsPerUser int `json:"-" yaml:"max_connections_per_user"`
+	// The maximum number of connections from a single IP address, or IPv6 /64
+	// network, that may be authenticating at once, or zero to use the default of
+	// 16. Raise this if clients connect through a proxy, since they then all
+	// appear to come from the address of the proxy.
+	MaxAuthenticatingConnectionsPerIP int `json:"-" yaml:"max_authenticating_connections_per_ip"`
 }
 
 // ApiConfiguration defines the configuration for the internal API that is
@@ -92,6 +100,10 @@ type ApiConfiguration struct {
 	// is enabled on this instance. If set to "true" remote downloads will not be possible for
 	// servers.
 	DisableRemoteDownload bool `json:"-" yaml:"disable_remote_download"`
+
+	// RemoteDownloadAllowlist permits remote downloads from otherwise blocked internal destinations.
+	// Entries may be hostnames, IP addresses, or CIDR ranges.
+	RemoteDownloadAllowlist []string `json:"-" yaml:"remote_download_allowlist"`
 
 	// The maximum size for files uploaded through the Panel in MB.
 	UploadLimit int64 `default:"100" json:"upload_limit" yaml:"upload_limit"`
@@ -567,6 +579,65 @@ type Configuration struct {
 	IgnorePanelConfigUpdates bool `json:"ignore_panel_config_updates" yaml:"ignore_panel_config_updates"`
 }
 
+// PanelConfiguration contains the only configuration values the Panel is allowed
+// to set on a node. Everything else in the configuration controls how Elytra itself
+// runs on the host and must only be changed by the node operator.
+type PanelConfiguration struct {
+	Debug   bool   `json:"debug"`
+	Uuid    string `json:"uuid"`
+	TokenId string `json:"token_id"`
+	Token   string `json:"token"`
+	Api     struct {
+		Host string `json:"host"`
+		Port int    `json:"port"`
+		Ssl  struct {
+			Enabled         bool   `json:"enabled"`
+			CertificateFile string `json:"cert"`
+			KeyFile         string `json:"key"`
+		} `json:"ssl"`
+		UploadLimit int64 `json:"upload_limit"`
+	} `json:"api"`
+	System struct {
+		Sftp struct {
+			Port int `json:"bind_port"`
+		} `json:"sftp"`
+	} `json:"system"`
+}
+
+// PanelConfiguration returns the values in the configuration that the Panel is
+// allowed to set.
+func (c *Configuration) PanelConfiguration() PanelConfiguration {
+	var p PanelConfiguration
+	p.Debug = c.Debug
+	p.Uuid = c.Uuid
+	p.TokenId = c.AuthenticationTokenId
+	p.Token = c.AuthenticationToken
+	p.Api.Host = c.Api.Host
+	p.Api.Port = c.Api.Port
+	p.Api.Ssl.Enabled = c.Api.Ssl.Enabled
+	p.Api.Ssl.CertificateFile = c.Api.Ssl.CertificateFile
+	p.Api.Ssl.KeyFile = c.Api.Ssl.KeyFile
+	p.Api.UploadLimit = c.Api.UploadLimit
+	p.System.Sftp.Port = c.System.Sftp.Port
+	return p
+}
+
+// ApplyPanelConfiguration sets the values in the configuration that the Panel is
+// allowed to set.
+func (c *Configuration) ApplyPanelConfiguration(p PanelConfiguration) {
+	c.Debug = p.Debug
+	c.Uuid = p.Uuid
+	c.AuthenticationTokenId = p.TokenId
+	c.AuthenticationToken = p.Token
+	c.Api.Host = p.Api.Host
+	c.Api.Port = p.Api.Port
+	c.Api.Ssl.Enabled = p.Api.Ssl.Enabled
+	c.Api.Ssl.CertificateFile = p.Api.Ssl.CertificateFile
+	c.Api.Ssl.KeyFile = p.Api.Ssl.KeyFile
+	c.Api.UploadLimit = p.Api.UploadLimit
+	c.System.Sftp.Port = p.System.Sftp.Port
+}
+
 // NewAtPath creates a new struct and set the path where it should be stored.
 // This function does not modify the currently stored global configuration.
 func NewAtPath(path string) (*Configuration, error) {
@@ -597,6 +668,45 @@ func Set(c *Configuration) {
 		_jwtAlgo = jwt.NewHS256([]byte(token))
 	}
 	_config = c
+}
+
+// ResolveToken populates the derived Token field, preferring values pinned
+// through the environment over those in the configuration itself.
+//
+// Set remote when the values came from the Panel. Local values may use
+// "file://" or "$VAR" indirection; expanding one sent over the network would
+// leak files and environment variables back out through the token we attach to
+// every request. Environment overrides must already match remote values so a
+// configuration update cannot leave Elytra and the Panel using different keys.
+func (c *Configuration) ResolveToken(remote bool) error {
+	resolve := func(name, env, local string) (string, error) {
+		if remote && (strings.Contains(local, "$") || strings.HasPrefix(local, "file://")) {
+			return "", fmt.Errorf("config: remote %s cannot use token indirection", name)
+		}
+		if env != "" {
+			value, err := Expand(env)
+			if err != nil {
+				return "", err
+			}
+			if remote && value != local {
+				return "", fmt.Errorf("config: remote %s does not match environment override", name)
+			}
+			return value, nil
+		}
+		if remote {
+			return local, nil
+		}
+		return Expand(local)
+	}
+
+	var err error
+	if c.Token.ID, err = resolve("token ID", os.Getenv("ELYTRA_TOKEN_ID"), c.AuthenticationTokenId); err != nil {
+		return err
+	}
+	if c.Token.Token, err = resolve("token", os.Getenv("ELYTRA_TOKEN"), c.AuthenticationToken); err != nil {
+		return err
+	}
+	return nil
 }
 
 // SetDebugViaFlag tracks if the application is running in debug mode because of
@@ -826,39 +936,32 @@ nobody:x:65534:65534::/var/empty:/bin/sh
 	return nil
 }
 
-// FromFile reads the configuration from the provided file and stores it in the
-// global singleton for this instance.
-func FromFile(path string) error {
-	b, err := os.ReadFile(path)
+// Load reads the configuration from the provided file without resolving its
+// token or storing it in the global singleton.
+func Load(path string) (*Configuration, error) {
+	b, err := os.ReadFile(path) //nolint:gosec // the configuration file chosen by the operator
 	if err != nil {
-		return err
+		return nil, err
 	}
 	c, err := NewAtPath(path)
 	if err != nil {
-		return err
+		return nil, err
 	}
-
 	if err := yaml.Unmarshal(b, c); err != nil {
-		return err
+		return nil, err
 	}
+	return c, nil
+}
 
-	c.Token = Token{
-		ID:    os.Getenv("ELYTRA_TOKEN_ID"),
-		Token: os.Getenv("ELYTRA_TOKEN"),
-	}
-	if c.Token.ID == "" {
-		c.Token.ID = c.AuthenticationTokenId
-	}
-	if c.Token.Token == "" {
-		c.Token.Token = c.AuthenticationToken
-	}
-
-	c.Token.ID, err = Expand(c.Token.ID)
+// FromFile reads the configuration from the provided file and stores it in the
+// global singleton for this instance.
+func FromFile(path string) error {
+	c, err := Load(path)
 	if err != nil {
 		return err
 	}
-	c.Token.Token, err = Expand(c.Token.Token)
-	if err != nil {
+
+	if err := c.ResolveToken(false); err != nil {
 		return err
 	}
 

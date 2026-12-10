@@ -26,6 +26,7 @@ type Manager struct {
 	mu                 sync.RWMutex
 	client             remote.Client
 	servers            []*Server
+	serverReservations map[string]struct{}
 	deletionCleanups   *DeletionCleanupManager
 	backupOperationsMu sync.Mutex
 	backupOperations   map[string]*backupOperationLock
@@ -87,8 +88,9 @@ func NewManager(ctx context.Context, client remote.Client) (*Manager, error) {
 // own servers into the collection as needed.
 func NewEmptyManager(client remote.Client) *Manager {
 	return &Manager{
-		client:           client,
-		backupOperations: make(map[string]*backupOperationLock),
+		client:             client,
+		serverReservations: make(map[string]struct{}),
+		backupOperations:   make(map[string]*backupOperationLock),
 	}
 }
 
@@ -146,11 +148,47 @@ func (m *Manager) All() []*Server {
 	return m.servers
 }
 
-// Add adds an item to the collection store.
+// Add adds an item to the collection store unless its identifier is registered.
 func (m *Manager) Add(s *Server) {
+	m.AddIfMissing(s)
+}
+
+// AddIfMissing atomically registers a server without replacing an existing one.
+func (m *Manager) AddIfMissing(s *Server) bool {
 	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, existing := range m.servers {
+		if existing.ID() == s.ID() {
+			return false
+		}
+	}
 	m.servers = append(m.servers, s)
-	m.mu.Unlock()
+	return true
+}
+
+// ReserveServerID excludes concurrent creation and transfer requests before
+// either can open the server's directory. The caller keeps the reservation
+// until registration or failed-receive cleanup has finished.
+func (m *Manager) ReserveServerID(id string) (release func(), acquired bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, existing := range m.servers {
+		if existing.ID() == id {
+			return nil, false
+		}
+	}
+	if _, reserved := m.serverReservations[id]; reserved {
+		return nil, false
+	}
+	m.serverReservations[id] = struct{}{}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			m.mu.Lock()
+			delete(m.serverReservations, id)
+			m.mu.Unlock()
+		})
+	}, true
 }
 
 // Get returns a single server instance and a boolean value indicating if it was
@@ -224,7 +262,7 @@ func (m *Manager) PersistStates() error {
 	if err != nil {
 		return errors.WithStack(err)
 	}
-	if err := os.WriteFile(config.Get().System.GetStatesPath(), data, 0o644); err != nil {
+	if err := os.WriteFile(config.Get().System.GetStatesPath(), data, 0o600); err != nil {
 		return errors.WithStack(err)
 	}
 	return nil
@@ -232,7 +270,7 @@ func (m *Manager) PersistStates() error {
 
 // ReadStates returns the state of the servers.
 func (m *Manager) ReadStates() (map[string]string, error) {
-	f, err := os.OpenFile(config.Get().System.GetStatesPath(), os.O_RDONLY|os.O_CREATE, 0o644)
+	f, err := os.OpenFile(config.Get().System.GetStatesPath(), os.O_RDONLY|os.O_CREATE, 0o600)
 	if err != nil {
 		return nil, errors.WithStack(err)
 	}
@@ -255,6 +293,19 @@ func (m *Manager) ReadStates() (map[string]string, error) {
 // marshaled into the given struct using a YAML marshaler. This will also
 // configure the given environment for a server.
 func (m *Manager) InitServer(data remote.ServerConfigurationResponse) (*Server, error) {
+	return m.initServer("", data)
+}
+
+// InitServerForID rejects a configuration for a different server before any
+// filesystem or environment is created.
+func (m *Manager) InitServerForID(id string, data remote.ServerConfigurationResponse) (*Server, error) {
+	if id == "" {
+		return nil, errors.New("requested server identifier is empty")
+	}
+	return m.initServer(id, data)
+}
+
+func (m *Manager) initServer(id string, data remote.ServerConfigurationResponse) (*Server, error) {
 	s, err := New(m.client)
 	if err != nil {
 		return nil, err
@@ -264,6 +315,10 @@ func (m *Manager) InitServer(data remote.ServerConfigurationResponse) (*Server, 
 	// remaining functionality in this call.
 	if err := s.SyncWithConfiguration(data); err != nil {
 		return nil, errors.WithStackIf(err)
+	}
+	if id != "" && s.ID() != id {
+		s.CleanupForDestroy()
+		return nil, errors.New("server configuration identifier does not match the requested server")
 	}
 
 	s.fs, err = filesystem.New(filepath.Join(config.Get().System.Data, s.ID()), s.DiskSpace(), s.Config().Egg.FileDenylist)
@@ -333,12 +388,15 @@ func (m *Manager) init(ctx context.Context) error {
 				log.WithField("server", data.Uuid).WithField("error", err).Error("failed to parse server configuration from API response, skipping...")
 				return
 			}
-			s, err := m.InitServer(d)
+			s, err := m.InitServerForID(data.Uuid, d)
 			if err != nil {
 				log.WithField("server", data.Uuid).WithField("error", err).Error("failed to load server, skipping...")
 				return
 			}
-			m.Add(s)
+			if !m.AddIfMissing(s) {
+				s.CleanupForDestroy()
+				_ = s.Filesystem().UnixFS().Close()
+			}
 		})
 	}
 

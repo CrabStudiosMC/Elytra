@@ -2,12 +2,13 @@ package router
 
 import (
 	"context"
-	"emperror.dev/errors"
 	"encoding/json"
 
 	"net/http"
 	"runtime/debug"
 	"time"
+
+	"emperror.dev/errors"
 
 	"github.com/gin-gonic/gin"
 	ws "github.com/gorilla/websocket"
@@ -19,6 +20,9 @@ import (
 	"golang.org/x/time/rate"
 )
 
+// Leave room for normal bursts while bounding work retained by a slow client.
+const maxWebsocketHandlers = 16
+
 var expectedCloseCodes = []int{
 	ws.CloseGoingAway,
 	ws.CloseAbnormalClosure,
@@ -27,12 +31,26 @@ var expectedCloseCodes = []int{
 	ws.CloseServiceRestart,
 }
 
-// Upgrades a connection to a websocket and passes events along between.
-func getServerWebsocket(c *gin.Context) {
+var (
+	// Only authenticated connections consume the server's shared allowance.
+	maxWebsocketConnections        = 30
+	websocketAuthenticationTimeout = 30 * time.Second
+	errTooManyWebsockets           = errors.New("too many open websocket connections")
+)
+
+// getServerWebsocket captures the authenticated connection limit and auth timeout.
+func getServerWebsocket(maxConnections int, authTimeout time.Duration) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		handleServerWebsocket(c, maxConnections, authTimeout)
+	}
+}
+
+// handleServerWebsocket upgrades a connection and passes events along it.
+func handleServerWebsocket(c *gin.Context, maxConnections int, authTimeout time.Duration) {
 	manager := middleware.ExtractManager(c)
 	s, _ := manager.Get(c.Param("server"))
 
-	// Limit the total number of websockets that can be opened at any one time for
+	// Limit the total number of authenticated websockets that can be open for
 	// a server instance. This applies across all users connected to the server, and
 	// is not applied on a per-user basis.
 	//
@@ -42,7 +60,7 @@ func getServerWebsocket(c *gin.Context) {
 	//  panel using a shared secret is likely the easiest option. The benefit of that
 	//  is that we can both scope things to the user before authentication, and also
 	//  verify that the JWT provided by the panel is assigned to the same user.
-	if s.Websockets().Len() >= 30 {
+	if s.Websockets().Len() >= maxConnections {
 		c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
 			"error": "Too many open websocket connections.",
 		})
@@ -66,9 +84,20 @@ func getServerWebsocket(c *gin.Context) {
 		return
 	}
 
-	// Track this open connection on the server so that we can close them all programmatically
-	// if the server is deleted.
-	s.Websockets().Push(handler.Uuid(), &cancel)
+	// Unauthenticated sockets cannot consume a slot indefinitely. The cancellation
+	// goroutine closes the socket even when a client is blocking a response write.
+	authTimer := time.AfterFunc(authTimeout, cancel)
+	defer authTimer.Stop()
+	handler.OnAuthenticated(func() error {
+		if ctx.Err() != nil || !authTimer.Stop() {
+			return context.Canceled
+		}
+		if !s.Websockets().TryPush(handler.Uuid(), &cancel, handler.User, maxConnections) {
+			cancel()
+			return errTooManyWebsockets
+		}
+		return nil
+	})
 	handler.Logger().Debug("opening connection to server websocket")
 	defer s.Websockets().Remove(handler.Uuid())
 
@@ -104,19 +133,39 @@ func getServerWebsocket(c *gin.Context) {
 	// the HTTP response in the websocket client, thus we connect and then
 	// immediately close with failure.
 	if s.IsSuspended() {
-		_ = handler.Connection.WriteMessage(ws.CloseMessage, ws.FormatCloseMessage(4409, "server is suspended"))
+		_ = handler.SendClose(4409, "server is suspended")
 
 		return
 	}
 
-	// There is a separate rate limiter that applies to individual message types
-	// within the actual websocket logic handler. _This_ rate limiter just exists
-	// to avoid enormous floods of data through the socket since we need to parse
-	// JSON each time. This rate limit realistically should never be hit since this
-	// would require sending 50+ messages a second over the websocket (no more than
-	// 10 per 200ms).
+	// Bound JSON parsing to a burst of ten messages and five messages per second
+	// thereafter, independently of the limit on concurrent actions.
 	var throttled bool
 	rl := rate.NewLimiter(rate.Every(time.Millisecond*200), 10)
+
+	// Authentication runs in the reader so refresh is not queued behind slow
+	// commands or power actions. Other actions have bounded concurrency, allowing
+	// terminate to interrupt a pending graceful stop.
+	slots := make(chan struct{}, maxWebsocketHandlers)
+	handleMessage := func(msg websocket.Message) {
+		// Retain explicit recovery for environment calls, logging the stack and
+		// closing this connection if its inbound handler panics.
+		defer func() {
+			if r := recover(); r != nil {
+				handler.Logger().WithField("panic", r).WithField("event", msg.Event).
+					Errorf("recovered from panic in websocket inbound handler:\n%s", debug.Stack())
+				cancel()
+			}
+		}()
+
+		if err := handler.HandleInbound(ctx, msg); err != nil {
+			if errors.Is(err, server.ErrSuspended) {
+				cancel()
+			} else {
+				_ = handler.SendErrorJson(msg, err)
+			}
+		}
+	}
 
 	for {
 		t, p, err := handler.Connection.ReadMessage()
@@ -130,7 +179,7 @@ func getServerWebsocket(c *gin.Context) {
 		if !rl.Allow() {
 			if !throttled {
 				throttled = true
-				_ = handler.Connection.WriteJSON(websocket.Message{Event: websocket.ThrottledEvent, Args: []string{"global"}})
+				_ = handler.SendThrottled("global")
 			}
 			continue
 		}
@@ -153,26 +202,25 @@ func getServerWebsocket(c *gin.Context) {
 			continue
 		}
 
-		go func(msg websocket.Message) {
-			// This goroutine is detached from the gin request handler, so gin.Recovery()
-			// does not cover it. Any panic inside HandleInbound (power actions, command
-			// send, JSON marshal, environment calls, etc.) would otherwise crash the
-			// entire daemon and take down every server on the host. Recover here, log the
-			// panic with a stack trace, and keep the daemon alive.
-			defer func() {
-				if r := recover(); r != nil {
-					handler.Logger().WithField("panic", r).WithField("event", msg.Event).
-						Errorf("recovered from panic in websocket inbound handler:\n%s", debug.Stack())
-				}
-			}()
-
-			if err := handler.HandleInbound(ctx, msg); err != nil {
-				if errors.Is(err, server.ErrSuspended) {
-					cancel()
-				} else {
-					_ = handler.SendErrorJson(msg, err)
+		if j.Event == websocket.AuthenticationEvent {
+			handleMessage(j)
+		} else {
+			select {
+			case <-ctx.Done():
+				return
+			case slots <- struct{}{}:
+				go func(msg websocket.Message) {
+					defer func() { <-slots }()
+					handleMessage(msg)
+				}(j)
+			default:
+				if err := handler.SendThrottled("inbound"); err != nil {
+					return
 				}
 			}
-		}(j)
+		}
+		if ctx.Err() != nil {
+			return
+		}
 	}
 }

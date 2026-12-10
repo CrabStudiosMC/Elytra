@@ -48,6 +48,7 @@ func postTransfers(c *gin.Context) {
 		})
 		return
 	}
+	middleware.ClearDeadlines(c)
 
 	manager := middleware.ExtractManager(c)
 	u, err := uuid.Parse(token.Subject)
@@ -56,97 +57,79 @@ func postTransfers(c *gin.Context) {
 		return
 	}
 
-	// Get or create a new transfer instance for this server.
-	var (
-		ctx    context.Context
-		cancel context.CancelFunc
-	)
-	trnsfr := transfer.Incoming().Get(u.String())
-	if trnsfr == nil {
-		// TODO: should this use the request context?
-		trnsfr = transfer.New(c, nil)
-
-		ctx, cancel = context.WithCancel(trnsfr.Context())
-		defer cancel()
-
-		i, err := installer.New(ctx, manager, installer.ServerDetails{
-			UUID:              u.String(),
-			StartOnCompletion: false,
-		})
-		if err != nil {
-			if err := manager.Client().SetTransferStatus(context.Background(), trnsfr.Server.ID(), false); err != nil {
-				trnsfr.Log().WithField("status", false).WithError(err).Error("failed to set transfer status")
-			}
-			middleware.CaptureAndAbort(c, err)
-			return
-		}
-
-		i.Server().SetTransferring(true)
-		if err := reactivateDeletedServerForAdd(c, manager, i.Server().ID()); err != nil {
-			i.Server().CleanupForDestroy()
-			_ = i.Server().Filesystem().UnixFS().Close()
-			middleware.CaptureAndAbort(c, err)
-			return
-		}
-		manager.Add(i.Server())
-
-		// We add the transfer to the list of transfers once we have a server instance to use.
-		trnsfr.Server = i.Server()
-		transfer.Incoming().Add(trnsfr)
-	} else {
-		ctx, cancel = context.WithCancel(trnsfr.Context())
-		defer cancel()
+	if transfer.Incoming().Get(u.String()) != nil {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "A transfer is already in progress for this server."})
+		return
 	}
+	releaseRegistration, reserved := manager.ReserveServerID(u.String())
+	if !reserved {
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "A server with this identifier already exists on this instance."})
+		return
+	}
+	defer releaseRegistration()
+
+	ctx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+	i, err := installer.New(ctx, manager, installer.ServerDetails{
+		UUID:              u.String(),
+		StartOnCompletion: false,
+	})
+	if err != nil {
+		if notifyErr := manager.Client().SetTransferStatus(context.Background(), u.String(), false); notifyErr != nil {
+			log.WithField("server", u.String()).WithField("status", false).WithError(notifyErr).Error("failed to set transfer status")
+		}
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+
+	i.Server().SetTransferring(true)
+	if err := reactivateDeletedServerForAdd(c, manager, i.Server().ID()); err != nil {
+		i.Server().CleanupForDestroy()
+		_ = i.Server().Filesystem().UnixFS().Close()
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+	if !manager.AddIfMissing(i.Server()) {
+		i.Server().CleanupForDestroy()
+		_ = i.Server().Filesystem().UnixFS().Close()
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "A server with this identifier already exists on this instance."})
+		return
+	}
+	trnsfr := transfer.New(ctx, i.Server())
+	if !transfer.Incoming().Add(trnsfr) {
+		manager.Remove(func(match *server.Server) bool { return match == i.Server() })
+		i.Server().CleanupForDestroy()
+		_ = i.Server().Filesystem().UnixFS().Close()
+		c.AbortWithStatusJSON(http.StatusConflict, gin.H{"error": "A transfer is already in progress for this server."})
+		return
+	}
+	ctx = trnsfr.Context()
+	requestBody := c.Request.Body
+	responseController := http.NewResponseController(c.Writer)
+	bodyClosed := make(chan struct{})
+	stopClosingBody := context.AfterFunc(ctx, func() {
+		defer close(bodyClosed)
+		// HTTP/1 body.Close waits for an active Read. Expire the socket read
+		// first so cancellation also interrupts a sender that has stalled.
+		_ = responseController.SetReadDeadline(time.Now())
+		_ = requestBody.Close()
+	})
+	defer func() {
+		if !stopClosingBody() {
+			<-bodyClosed
+		}
+	}()
+
+	successful := false
+	defer func() { completeIncomingTransfer(manager, trnsfr, successful) }()
+
 	filesystemLease, err := trnsfr.Server.AcquireFilesystemLeaseContext(ctx)
 	if err != nil {
 		middleware.CaptureAndAbort(c, err)
 		return
 	}
-	defer func() {
-		if filesystemLease != nil {
-			filesystemLease.Release()
-		}
-	}()
+	defer filesystemLease.Release()
 	fsys := filesystemLease.Filesystem()
-
-	// Any errors past this point (until the transfer is complete) will abort
-	// the transfer.
-
-	successful := false
-	defer func(ctx context.Context, trnsfr *transfer.Transfer) {
-		// Remove the transfer from the list of incoming transfers.
-		transfer.Incoming().Remove(trnsfr)
-
-		if !successful {
-			trnsfr.Server.Events().Publish(server.TransferStatusEvent, "failure")
-			manager.Remove(func(match *server.Server) bool {
-				return match.ID() == trnsfr.Server.ID()
-			})
-		}
-
-		if err := manager.Client().SetTransferStatus(context.Background(), trnsfr.Server.ID(), successful); err != nil {
-			// Only delete the files if the transfer actually failed, otherwise we could have
-			// unrecoverable data-loss.
-			if !successful && err != nil {
-				// Release this request's shared lease before taking the exclusive
-				// teardown side of the same gate. Retirement rejects requests that
-				// authenticated while the temporary server was in the manager.
-				filesystemLease.Release()
-				filesystemLease = nil
-				cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 2*time.Minute)
-				defer cancelCleanup()
-				if cleanupErr := trnsfr.Server.RetireFilesystemAndRemove(cleanupCtx); cleanupErr != nil {
-					trnsfr.Log().WithError(cleanupErr).Warn("failed to retire and delete local server files")
-				}
-			}
-
-			trnsfr.Log().WithField("status", successful).WithError(err).Error("failed to set transfer status on panel")
-			return
-		}
-
-		trnsfr.Server.SetTransferring(false)
-		trnsfr.Server.Events().Publish(server.TransferStatusEvent, "success")
-	}(ctx, trnsfr)
 
 	mediaType, params, err := mime.ParseMediaType(c.GetHeader("Content-Type"))
 	if err != nil {
@@ -177,7 +160,8 @@ out:
 	for {
 		select {
 		case <-ctx.Done():
-			break out
+			middleware.CaptureAndAbort(c, ctx.Err())
+			return
 		default:
 			p, err := mr.NextPart()
 			if err == io.EOF {
@@ -191,6 +175,10 @@ out:
 			name := p.FormName()
 			switch name {
 			case "archive":
+				if hasArchive || hasChecksum {
+					middleware.CaptureAndAbort(c, errors.New("only one archive may be sent per transfer"))
+					return
+				}
 				trnsfr.Log().Debug("received archive")
 
 				if err := trnsfr.Server.EnsureDataDirectoryExists(); err != nil {
@@ -199,7 +187,7 @@ out:
 				}
 
 				tee := io.TeeReader(p, h)
-				if err := fsys.ExtractStreamUnsafe(ctx, "/", tee); err != nil {
+				if err := fsys.ExtractTransfer(ctx, tee); err != nil {
 					middleware.CaptureAndAbort(c, err)
 					return
 				}
@@ -208,7 +196,7 @@ out:
 			case "checksum":
 				trnsfr.Log().Debug("received checksum")
 
-				if !hasArchive {
+				if !hasArchive || hasChecksum {
 					middleware.CaptureAndAbort(c, errors.New("archive must be sent before the checksum"))
 					return
 				}
@@ -256,6 +244,10 @@ out:
 		middleware.CaptureAndAbort(c, errors.New("checksums don't match"))
 		return
 	}
+	if err := ctx.Err(); err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
 
 	// Transfer is almost complete, we just want to ensure the environment is
 	// configured correctly.  We might want to not fail the transfer at this
@@ -263,6 +255,10 @@ out:
 
 	// Ensure the server environment gets configured.
 	if err := trnsfr.Server.CreateEnvironment(); err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
+	if err := ctx.Err(); err != nil {
 		middleware.CaptureAndAbort(c, err)
 		return
 	}
@@ -276,18 +272,39 @@ out:
 	trnsfr.Log().Debug("done!")
 }
 
+// completeIncomingTransfer cleans up failed receives independently of the
+// Panel callback. Keep registration until cleanup ends so retries cannot reuse
+// the same directory while it is being retired.
+func completeIncomingTransfer(manager *server.Manager, trnsfr *transfer.Transfer, successful bool) {
+	defer transfer.Incoming().Remove(trnsfr)
+	s := trnsfr.Server
+	if !successful {
+		s.Events().Publish(server.TransferStatusEvent, "failure")
+		if current, exists := manager.Get(s.ID()); exists && current == s {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			s.CleanupForDestroy()
+			if err := s.Environment.Destroy(); err != nil {
+				trnsfr.Log().WithError(err).Warn("failed to remove server environment")
+			}
+			if err := s.RetireFilesystemAndRemove(cleanupCtx); err != nil {
+				trnsfr.Log().WithError(err).Warn("failed to retire and delete local server files")
+			}
+			manager.Remove(func(match *server.Server) bool { return match == s })
+		}
+	}
+	if err := manager.Client().SetTransferStatus(context.Background(), s.ID(), successful); err != nil {
+		trnsfr.Log().WithField("status", successful).WithError(err).Error("failed to set transfer status on panel")
+	}
+	if successful {
+		s.SetTransferring(false)
+		s.Events().Publish(server.TransferStatusEvent, "success")
+	}
+}
+
 // deleteTransfer cancels an incoming transfer for a server.
 func deleteTransfer(c *gin.Context) {
-	s := ExtractServer(c)
-
-	if !s.IsTransferring() {
-		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
-			"error": "Server is not currently being transferred.",
-		})
-		return
-	}
-
-	trnsfr := transfer.Incoming().Get(s.ID())
+	trnsfr := transfer.Incoming().Get(c.Param("server"))
 	if trnsfr == nil {
 		c.AbortWithStatusJSON(http.StatusConflict, gin.H{
 			"error": "Server is not currently being transferred.",

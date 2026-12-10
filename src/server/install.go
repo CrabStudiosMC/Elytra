@@ -3,12 +3,12 @@ package server
 import (
 	"bufio"
 	"context"
-	"html/template"
 	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"text/template"
 	"time"
 
 	"emperror.dev/errors"
@@ -143,12 +143,38 @@ func (s *Server) IsInstalling() bool {
 	return s.installing.Load()
 }
 
+// SetInstalling updates the installation state and closes active file sessions.
+func (s *Server) SetInstalling(state bool) {
+	s.installing.Store(state)
+	if state {
+		s.Sftp().CancelAll()
+	}
+}
+
 func (s *Server) IsTransferring() bool {
 	return s.transferring.Load()
 }
 
 func (s *Server) SetTransferring(state bool) {
 	s.transferring.Store(state)
+	if state {
+		s.Sftp().CancelAll()
+	}
+}
+
+// StartTransferring admits one transfer and rejects other protected operations.
+func (s *Server) StartTransferring() error {
+	if s.IsInstalling() {
+		return ErrServerIsInstalling
+	}
+	if s.IsRestoring() {
+		return ErrServerIsRestoring
+	}
+	if !s.transferring.SwapIf(true) {
+		return ErrServerIsTransferring
+	}
+	s.Sftp().CancelAll()
+	return nil
 }
 
 func (s *Server) IsRestoring() bool {
@@ -157,6 +183,14 @@ func (s *Server) IsRestoring() bool {
 
 func (s *Server) SetRestoring(state bool) {
 	s.restoring.Store(state)
+	if state {
+		s.Sftp().CancelAll()
+	}
+}
+
+// IsInProtectedState reports whether file access must be refused.
+func (s *Server) IsInProtectedState() bool {
+	return s.IsSuspended() || s.IsInstalling() || s.IsTransferring() || s.IsRestoring()
 }
 
 // RemoveContainer removes the installation container for the server.
@@ -180,6 +214,7 @@ func (ip *InstallationProcess) Run() error {
 	if !ip.Server.installing.SwapIf(true) {
 		return errors.New("install: cannot obtain installation lock")
 	}
+	ip.Server.Sftp().CancelAll()
 	// Installation containers bind-mount and mutate the server root directly,
 	// outside the Filesystem methods. Pin this generation from preflight (which
 	// terminates any stale installer container) until the new installer exits so
@@ -436,7 +471,7 @@ func (ip *InstallationProcess) Execute() (string, error) {
 				Target:   "/mnt/install",
 				Source:   ip.tempDir(),
 				Type:     mount.TypeBind,
-				ReadOnly: false,
+				ReadOnly: true,
 			},
 		},
 		Resources: ip.resourceLimits(),
@@ -447,6 +482,10 @@ func (ip *InstallationProcess) Execute() (string, error) {
 		LogConfig:   cfg.Docker.ContainerLogConfig(),
 		NetworkMode: container.NetworkMode(cfg.Docker.Network.Mode),
 		UsernsMode:  container.UsernsMode(cfg.Docker.UsernsMode),
+		SecurityOpt: []string{"no-new-privileges"},
+		CapDrop: []string{
+			"setpcap", "mknod", "audit_write", "net_raw", "sys_chroot",
+		},
 	}
 
 	// Ensure the root directory for the server exists properly before attempting
@@ -536,7 +575,7 @@ func (ip *InstallationProcess) resourceLimits() container.Resources {
 
 	// Create a copy of the configuration, so we're not accidentally making
 	// changes to the underlying server build data.
-	c := *ip.Server.Config()
+	c := ip.Server.cfg.snapshot()
 	cfg := c.Build
 	if cfg.MemoryLimit < limits.Memory {
 		cfg.MemoryLimit = limits.Memory
@@ -551,13 +590,14 @@ func (ip *InstallationProcess) resourceLimits() container.Resources {
 	}
 
 	resources := cfg.AsContainerResources()
-	// Explicitly remove the PID limits for the installation container. These scripts are
-	// defined at an administrative level and users can't manually execute things like a
-	// fork bomb during this process.
-	resources.PidsLimit = nil
+	// Installers may need more processes than the server, but must remain bounded.
+	pids := max(config.Get().Docker.ContainerPidLimit, installerPidLimit)
+	resources.PidsLimit = &pids
 
 	return resources
 }
+
+const installerPidLimit int64 = 4096
 
 // SyncInstallState makes an HTTP request to the Panel instance notifying it that
 // the server has completed the installation process, and what the state of the

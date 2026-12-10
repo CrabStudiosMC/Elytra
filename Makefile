@@ -13,7 +13,7 @@ help: ## Show this help message
 VERSION ?= $(shell git describe --tags --always --dirty)
 BINARY_NAME = elytra
 BUILD_DIR = build
-GO_VERSION = 1.24.1
+GO_VERSION = 1.26.9
 
 # Build configuration
 LDFLAGS = -s -w -X github.com/pyrohost/elytra/src/system.Version=$(VERSION)

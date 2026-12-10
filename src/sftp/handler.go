@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"emperror.dev/errors"
 	"github.com/apex/log"
@@ -26,6 +27,9 @@ const (
 	PermissionFileCreate      = "file.create"
 	PermissionFileUpdate      = "file.update"
 	PermissionFileDelete      = "file.delete"
+	sftpAttributeExtended     = 1 << 31
+	// maxOpenFiles bounds the file descriptors held by one SFTP session.
+	maxOpenFiles = 64
 )
 
 type Handler struct {
@@ -37,6 +41,7 @@ type Handler struct {
 	permissions       []string
 	logger            *log.Entry
 	ro                bool
+	open              atomic.Int32
 }
 
 type filesystemAccess interface {
@@ -50,6 +55,8 @@ type filesystemAccess interface {
 type leasedFileHandle struct {
 	ufs.File
 	access   filesystemAccess
+	slot     *openFile
+	server   *server.Server
 	once     sync.Once
 	closeErr error
 }
@@ -58,8 +65,40 @@ func (h *leasedFileHandle) Close() error {
 	h.once.Do(func() {
 		h.closeErr = h.File.Close()
 		h.access.Release()
+		h.slot.close()
 	})
 	return h.closeErr
+}
+
+func (h *leasedFileHandle) WriteAt(p []byte, off int64) (int, error) {
+	if h.server != nil && h.server.IsInProtectedState() {
+		return 0, sftp.ErrSSHFxPermissionDenied
+	}
+	n, err := h.File.WriteAt(p, off)
+	if filesystem.IsErrorCode(err, filesystem.ErrCodeDiskSpace) {
+		return n, ErrSSHQuotaExceeded
+	}
+	return n, err
+}
+
+// openFile reserves a handle before opening a file or waiting for its lease.
+func (h *Handler) openFile() *openFile {
+	if h.open.Add(1) > maxOpenFiles {
+		h.open.Add(-1)
+		return nil
+	}
+	return &openFile{release: func() { h.open.Add(-1) }}
+}
+
+type openFile struct {
+	once    sync.Once
+	release func()
+}
+
+func (f *openFile) close() {
+	if f != nil {
+		f.once.Do(f.release)
+	}
 }
 
 // NewHandler returns a new connection handler for the SFTP server. This allows a given user
@@ -111,6 +150,16 @@ func (h *Handler) Fileread(request *sftp.Request) (io.ReaderAt, error) {
 	if !h.can(PermissionFileReadContent) {
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
+	slot := h.openFile()
+	if slot == nil {
+		return nil, sftp.ErrSSHFxFailure
+	}
+	opened := false
+	defer func() {
+		if !opened {
+			slot.close()
+		}
+	}()
 	access, acquireErr := h.filesystem(request.Context())
 	if acquireErr != nil {
 		return nil, sftp.ErrSSHFxFailure
@@ -136,7 +185,8 @@ func (h *Handler) Fileread(request *sftp.Request) (io.ReaderAt, error) {
 		}
 		return nil, sftp.ErrSSHFxNoSuchFile
 	}
-	return &leasedFileHandle{File: f, access: access}, nil
+	opened = true
+	return &leasedFileHandle{File: f, access: access, slot: slot}, nil
 }
 
 // Filewrite handles the write actions for a file on the system.
@@ -144,6 +194,16 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 	if h.ro {
 		return nil, sftp.ErrSSHFxOpUnsupported
 	}
+	slot := h.openFile()
+	if slot == nil {
+		return nil, sftp.ErrSSHFxFailure
+	}
+	opened := false
+	defer func() {
+		if !opened {
+			slot.close()
+		}
+	}()
 	l := h.logger.WithField("source", request.Filepath)
 	access, acquireErr := h.filesystem(request.Context())
 	if acquireErr != nil {
@@ -162,7 +222,7 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 	fsys := access.Filesystem()
 	// If the user doesn't have enough space left on the server it should respond with an
 	// error since we won't be letting them write this file to the disk.
-	if !fsys.HasSpaceAvailable(true) {
+	if !fsys.HasSpaceAvailable(false) {
 		access.Release()
 		return nil, ErrSSHQuotaExceeded
 	}
@@ -202,7 +262,27 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 		event = server.ActivitySftpCreate
 	}
 	h.logEvent(event, FileAction{Entity: request.Filepath})
-	return &leasedFileHandle{File: f, access: access}, nil
+	opened = true
+	return &leasedFileHandle{File: f, access: access, slot: slot, server: h.server}, nil
+}
+
+func setstatMode(request *sftp.Request) (os.FileMode, error) {
+	// Reject extended attributes before pkg/sftp allocates the untrusted count.
+	if request.Flags&sftpAttributeExtended != 0 {
+		return 0, sftp.ErrSSHFxBadMessage
+	}
+	attrs := request.Attributes()
+	if attrs == nil {
+		return 0, sftp.ErrSSHFxBadMessage
+	}
+	mode := attrs.FileMode().Perm()
+	if mode == 0o000 {
+		mode = 0o644
+	}
+	if attrs.FileMode().IsDir() {
+		mode = 0o755
+	}
+	return mode, nil
 }
 
 // Filecmd hander for basic SFTP system calls related to files, but not anything to do with reading
@@ -238,14 +318,9 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 		if !h.can(PermissionFileUpdate) {
 			return sftp.ErrSSHFxPermissionDenied
 		}
-		mode := request.Attributes().FileMode().Perm()
-		// If the client passes an invalid FileMode just use the default 0644.
-		if mode == 0o000 {
-			mode = os.FileMode(0o644)
-		}
-		// Force directories to be 0755.
-		if request.Attributes().FileMode().IsDir() {
-			mode = 0o755
+		mode, err := setstatMode(request)
+		if err != nil {
+			return err
 		}
 		if err := fsys.Chmod(request.Filepath, mode); err != nil {
 			if errors.Is(err, os.ErrNotExist) {
@@ -387,7 +462,7 @@ func (h *Handler) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
 // Determines if a user has permission to perform a specific action on the SFTP server. These
 // permissions are defined and returned by the Panel API.
 func (h *Handler) can(permission string) bool {
-	if h.server.IsSuspended() {
+	if h.server.IsInProtectedState() {
 		return false
 	}
 	for _, p := range h.permissions {

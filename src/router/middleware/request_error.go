@@ -10,6 +10,8 @@ import (
 	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 
+	"github.com/pyrohost/elytra/src/internal/ufs"
+	"github.com/pyrohost/elytra/src/router/downloader"
 	"github.com/pyrohost/elytra/src/server"
 	"github.com/pyrohost/elytra/src/server/filesystem"
 )
@@ -135,6 +137,9 @@ func (re *RequestError) asFilesystemError() (int, string) {
 	if err == nil {
 		return 0, ""
 	}
+	if downloader.IsDownloadError(err) {
+		return http.StatusBadRequest, "The requested download is not permitted."
+	}
 	if filesystem.IsErrorCode(err, filesystem.ErrNotExist) ||
 		filesystem.IsErrorCode(err, filesystem.ErrCodePathResolution) ||
 		strings.Contains(err.Error(), "resolves to a location outside the server root") {
@@ -145,6 +150,9 @@ func (re *RequestError) asFilesystemError() (int, string) {
 	}
 	if filesystem.IsErrorCode(err, filesystem.ErrCodeIsDirectory) || strings.Contains(err.Error(), "filesystem: is a directory") {
 		return http.StatusBadRequest, "Cannot perform that action: file is a directory."
+	}
+	if errors.Is(err, ufs.ErrNotRegular) {
+		return http.StatusBadRequest, "Cannot perform that action: not a regular file."
 	}
 	if filesystem.IsErrorCode(err, filesystem.ErrCodeDiskSpace) || strings.Contains(err.Error(), "filesystem: not enough disk space") {
 		return http.StatusBadRequest, "There is not enough disk space available to perform that action."

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
-	"io"
 	"strconv"
 	"strings"
 
@@ -21,12 +20,11 @@ import (
 	"github.com/pyrohost/elytra/src/internal/ufs"
 )
 
-// maxConfigFileSize bounds how much of a server-controlled configuration file we
-// will slurp into memory while parsing. A malicious or buggy server could
-// otherwise hand us an arbitrarily large file and OOM the daemon. 64 MB is far
-// larger than any legitimate configuration file; io.LimitReader silently
-// truncates anything beyond this, which is the safe behavior here.
-const maxConfigFileSize = 64 * 1024 * 1024 // 64 MB
+// maxConfigFileSize bounds configuration input and output buffered by the daemon.
+const maxConfigFileSize = 64 * 1024 * 1024
+
+// maxXMLDepth bounds recursive XML formatting and serialisation.
+const maxXMLDepth = 512
 
 // The file parsing options that are available for a server configuration file.
 const (
@@ -130,6 +128,12 @@ func (f *ConfigurationFile) UnmarshalJSON(data []byte) error {
 		return err
 	}
 
+	for _, key := range []string{"file", "parser", "replace"} {
+		if m[key] == nil {
+			return errors.Errorf("parser: configuration file is missing the %q field", key)
+		}
+	}
+
 	if err := json.Unmarshal(*m["file"], &f.FileName); err != nil {
 		return err
 	}
@@ -217,7 +221,11 @@ func newTemplatableConfig(c *config.Configuration) templatableConfig {
 // Parse parses a given configuration file and updates all the values within
 // as defined in the API response from the Panel.
 func (f *ConfigurationFile) Parse(file ufs.File) error {
-	// log.WithField("path", path).WithField("parser", f.Parser.String()).Debug("parsing server configuration file")
+	if info, err := file.Stat(); err != nil {
+		return err
+	} else if info.Size() > maxConfigFileSize {
+		return errors.Errorf("parser: refusing to parse configuration file %q: size exceeds limit of %d bytes", file.Name(), maxConfigFileSize)
+	}
 
 	// Only expose a tightly-scoped view of the daemon configuration to the
 	// templating engine. Marshalling the entire configuration here previously
@@ -251,8 +259,15 @@ func (f *ConfigurationFile) Parse(file ufs.File) error {
 
 // Parses an xml file.
 func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
+	b, err := readConfigurationFile(file)
+	if err != nil {
+		return err
+	}
+	if err := checkXMLDepth(b); err != nil {
+		return err
+	}
 	doc := etree.NewDocument()
-	if _, err := doc.ReadFrom(io.LimitReader(file, maxConfigFileSize)); err != nil {
+	if _, err := doc.ReadFrom(bytes.NewReader(b)); err != nil {
 		return err
 	}
 
@@ -276,6 +291,9 @@ func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
 		}
 
 		path := "./" + strings.Replace(replacement.Match, ".", "/", -1)
+		if strings.Count(path, "/") > maxXMLDepth {
+			return errors.New("parser: XML replacement exceeds element depth limit")
+		}
 
 		// The match path is supplied by the Panel's egg configuration and is
 		// therefore attacker-influenced. etree's string-based FindElement and
@@ -367,27 +385,33 @@ func (f *ConfigurationFile) parseXmlFile(file ufs.File) error {
 		}
 	}
 
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
+	// Check the serialised tree and indentation growth before etree allocates
+	// whitespace for every node or recursively formats the document.
+	if err := checkXMLIndentBudget(&doc.Element, 0); err != nil {
 		return err
 	}
-	if err := file.Truncate(0); err != nil {
+	var buf configurationBuffer
+	if _, err := doc.WriteTo(&buf); err != nil {
 		return err
 	}
-
-	// Ensure the XML is indented properly.
+	if err := checkXMLIndentBudget(&doc.Element, buf.Len()); err != nil {
+		return err
+	}
 	doc.Indent(2)
-
-	// Write the XML to the file.
-	if _, err := doc.WriteTo(file); err != nil {
+	buf.Reset()
+	if _, err := doc.WriteTo(&buf); err != nil {
 		return err
 	}
-	return nil
+	return rewrite(file, buf.Bytes())
 }
 
 // Parses an ini file.
 func (f *ConfigurationFile) parseIniFile(file ufs.File) error {
-	// Wrap the file in a NopCloser so the ini package doesn't close the file.
-	cfg, err := ini.Load(io.NopCloser(file))
+	b, err := readConfigurationFile(file)
+	if err != nil {
+		return err
+	}
+	cfg, err := ini.Load(b)
 	if err != nil {
 		return err
 	}
@@ -450,24 +474,18 @@ func (f *ConfigurationFile) parseIniFile(file ufs.File) error {
 		}
 	}
 
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
+	var buf configurationBuffer
+	if _, err := cfg.WriteTo(&buf); err != nil {
 		return err
 	}
-	if err := file.Truncate(0); err != nil {
-		return err
-	}
-
-	if _, err := cfg.WriteTo(file); err != nil {
-		return err
-	}
-	return nil
+	return rewrite(file, buf.Bytes())
 }
 
 // Parses a json file updating any matching key/value pairs. If a match is not found, the
 // value is set regardless in the file. See the commentary in parseYamlFile for more details
 // about what is happening during this process.
 func (f *ConfigurationFile) parseJsonFile(file ufs.File) error {
-	b, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize))
+	b, err := readConfigurationFile(file)
 	if err != nil {
 		return err
 	}
@@ -477,24 +495,17 @@ func (f *ConfigurationFile) parseJsonFile(file ufs.File) error {
 		return err
 	}
 
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
+	size := 0
+	if err := checkJSONOutputBudget(data.Data(), 0, &size); err != nil {
 		return err
 	}
-	if err := file.Truncate(0); err != nil {
-		return err
-	}
-
-	// Write the data to the file.
-	if _, err := io.Copy(file, bytes.NewReader(data.BytesIndent("", "    "))); err != nil {
-		return errors.Wrap(err, "parser: failed to write properties file to disk")
-	}
-	return nil
+	return rewrite(file, data.BytesIndent("", "    "))
 }
 
 // Parses a yaml file and updates any matching key/value pairs before persisting
 // it back to the disk.
 func (f *ConfigurationFile) parseYamlFile(file ufs.File) error {
-	b, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize))
+	b, err := readConfigurationFile(file)
 	if err != nil {
 		return err
 	}
@@ -507,7 +518,12 @@ func (f *ConfigurationFile) parseYamlFile(file ufs.File) error {
 	// Unmarshal the yaml data into a JSON interface such that we can work with
 	// any arbitrary data structure. If we don't do this, I can't use gabs which
 	// makes working with unknown JSON significantly easier.
-	jsonBytes, err := json.Marshal(dyno.ConvertMapI2MapS(i))
+	converted := dyno.ConvertMapI2MapS(i)
+	size := 0
+	if err := checkJSONOutputBudget(converted, 0, &size); err != nil {
+		return err
+	}
+	jsonBytes, err := json.Marshal(converted)
 	if err != nil {
 		return err
 	}
@@ -519,32 +535,29 @@ func (f *ConfigurationFile) parseYamlFile(file ufs.File) error {
 		return err
 	}
 
-	// Remarshal the JSON into YAML format before saving it back to the disk.
-	marshaled, err := yaml.Marshal(data.Data())
-	if err != nil {
+	// Stream the YAML into a bounded buffer before changing the original file.
+	var buf configurationBuffer
+	encoder := yaml.NewEncoder(&buf)
+	if err := encoder.Encode(data.Data()); err != nil {
 		return err
 	}
-
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
+	if err := encoder.Close(); err != nil {
 		return err
 	}
-	if err := file.Truncate(0); err != nil {
-		return err
-	}
-
-	// Write the data to the file.
-	if _, err := io.Copy(file, bytes.NewReader(marshaled)); err != nil {
-		return errors.Wrap(err, "parser: failed to write properties file to disk")
-	}
-	return nil
+	return rewrite(file, buf.Bytes())
 }
 
 // Parses a text file using basic find and replace. This is a highly inefficient method of
 // scanning a file and performing a replacement. You should attempt to use anything other
 // than this function where possible.
 func (f *ConfigurationFile) parseTextFile(file ufs.File) error {
-	b := bytes.NewBuffer(nil)
-	s := bufio.NewScanner(file)
+	data, err := readConfigurationFile(file)
+	if err != nil {
+		return err
+	}
+	b := &configurationBuffer{}
+	s := bufio.NewScanner(bytes.NewReader(data))
+	s.Buffer(make([]byte, 64*1024), maxConfigFileSize+1)
 	var replaced bool
 	for s.Scan() {
 		line := s.Bytes()
@@ -562,20 +575,15 @@ func (f *ConfigurationFile) parseTextFile(file ufs.File) error {
 			b.Write(line)
 		}
 		b.WriteByte('\n')
+		if b.err != nil {
+			return b.err
+		}
+	}
+	if err := s.Err(); err != nil {
+		return errors.Wrap(err, "parser: failed to scan text configuration file")
 	}
 
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	if err := file.Truncate(0); err != nil {
-		return err
-	}
-
-	// Write the data to the file.
-	if _, err := io.Copy(file, b); err != nil {
-		return errors.Wrap(err, "parser: failed to write properties file to disk")
-	}
-	return nil
+	return rewrite(file, b.Bytes())
 }
 
 // parsePropertiesFile parses a properties file and updates the values within it
@@ -605,13 +613,14 @@ func (f *ConfigurationFile) parseTextFile(file ufs.File) error {
 // @see https://github.com/pterodactyl/panel/issues/2308 (original)
 // @see https://github.com/pterodactyl/panel/issues/3009 ("bug" introduced as result)
 func (f *ConfigurationFile) parsePropertiesFile(file ufs.File) error {
-	b, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize))
+	b, err := readConfigurationFile(file)
 	if err != nil {
 		return err
 	}
 
-	s := bytes.NewBuffer(nil)
+	s := &configurationBuffer{}
 	scanner := bufio.NewScanner(bytes.NewReader(b))
+	scanner.Buffer(make([]byte, 64*1024), maxConfigFileSize+1)
 	// Scan until we hit a line that is not a comment that actually has content
 	// on it. Keep appending the comments until that time.
 	for scanner.Scan() {
@@ -626,7 +635,10 @@ func (f *ConfigurationFile) parsePropertiesFile(file ufs.File) error {
 		return errors.WithStackIf(err)
 	}
 
-	p, err := properties.Load(b, properties.UTF8)
+	// Server-owned values are literals. The library's expansion engine can
+	// grow nested references exponentially and reads daemon environment values.
+	loader := properties.Loader{Encoding: properties.UTF8, DisableExpansion: true}
+	p, err := loader.LoadBytes(b)
 	if err != nil {
 		return errors.Wrap(err, "parser: could not load properties file for configuration update")
 	}
@@ -664,16 +676,8 @@ func (f *ConfigurationFile) parsePropertiesFile(file ufs.File) error {
 		s.WriteString(key + "=" + strings.Trim(strconv.QuoteToASCII(value), "\"") + "\n")
 	}
 
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return err
+	if s.err != nil {
+		return s.err
 	}
-	if err := file.Truncate(0); err != nil {
-		return err
-	}
-
-	// Write the data to the file.
-	if _, err := io.Copy(file, s); err != nil {
-		return errors.Wrap(err, "parser: failed to write properties file to disk")
-	}
-	return nil
+	return rewrite(file, s.Bytes())
 }

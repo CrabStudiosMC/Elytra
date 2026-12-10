@@ -124,8 +124,6 @@ func (s *Server) Backup(b backup.BackupInterface) error {
 // In addition to the websocket event an API call is triggered to notify the
 // Panel of the new state.
 func (s *Server) RestoreBackup(b backup.BackupInterface, reader io.ReadCloser) (err error) {
-	wasSuspended := s.IsSuspended()
-	s.Config().SetSuspended(true)
 	s.SetRestoring(true)
 	// Open SFTP handles pin their filesystem generation until Close. Terminate
 	// active sessions so idle handles cannot keep a restore waiting forever.
@@ -134,7 +132,6 @@ func (s *Server) RestoreBackup(b backup.BackupInterface, reader io.ReadCloser) (
 	// to make sure it is a valid reader before trying to close it.
 	defer func() {
 		s.SetRestoring(false)
-		s.Config().SetSuspended(wasSuspended)
 		if reader != nil {
 			_ = reader.Close()
 		}
@@ -301,7 +298,6 @@ func (s *Server) RestoreRusticBackup(ctx context.Context, b directoryRestoreBack
 	}
 
 	wasSuspended := s.IsSuspended()
-	s.Config().SetSuspended(true)
 	s.SetRestoring(true)
 	// An SFTP client can keep a file handle open without issuing more packets.
 	// Disconnect active sessions so those handles close and release their
@@ -311,7 +307,6 @@ func (s *Server) RestoreRusticBackup(ctx context.Context, b directoryRestoreBack
 	defer func() {
 		if safeToResume {
 			s.SetRestoring(false)
-			s.Config().SetSuspended(wasSuspended)
 		}
 	}()
 

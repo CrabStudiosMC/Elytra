@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"regexp"
 	"strconv"
 	"sync"
@@ -13,7 +12,6 @@ import (
 	"github.com/pyrohost/elytra/src/system"
 
 	"github.com/pyrohost/elytra/src/environment"
-	"github.com/pyrohost/elytra/src/remote"
 )
 
 var dockerEvents = []string{
@@ -59,10 +57,9 @@ func (dsl *diskSpaceLimiter) Trigger() {
 // output lines to determine if the server is started yet, and if the output is
 // not being throttled, will send the data over to the websocket.
 func (s *Server) processConsoleOutputEvent(v []byte) {
-	// Always process the console output, but do this in a seperate thread since we
-	// don't really care about side-effects from this call, and don't want it to block
-	// the console sending logic.
-	go s.onConsoleOutput(v)
+	// Process each line before reading the next one, so console spam cannot
+	// create an unbounded number of background goroutines.
+	s.onConsoleOutput(v)
 
 	// If the console is being throttled, do nothing else with it, we don't want
 	// to waste time. This code previously terminated server instances after violating
@@ -181,17 +178,6 @@ func (s *Server) onConsoleOutput(data []byte) {
 			// or stopping.
 			s.Environment.SetState(environment.ProcessRunningState)
 			break
-		}
-	}
-
-	// If the command sent to the server is one that should stop the server we will need to
-	// set the server to be in a stopping state, otherwise crash detection will kick in and
-	// cause the server to unexpectedly restart on the user.
-	if s.IsRunning() {
-		stop := processConfiguration.Stop
-
-		if stop.Type == remote.ProcessStopCommand && bytes.Equal(v, []byte(stop.Value)) {
-			s.Environment.SetState(environment.ProcessOfflineState)
 		}
 	}
 }

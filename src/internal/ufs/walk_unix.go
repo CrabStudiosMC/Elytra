@@ -48,6 +48,11 @@ func (fs *UnixFS) walkDir(b []byte, parentfd int, name, relative string, d DirEn
 		defer unix.Close(dirfd)
 	}
 	if err != nil {
+		// Report the error to the callback, as for a failed directory read.
+		err = walkDirFn(parentfd, name, relative, d, err)
+		if err == SkipDir && d.IsDir() {
+			err = nil
+		}
 		return err
 	}
 

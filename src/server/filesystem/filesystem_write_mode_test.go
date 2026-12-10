@@ -119,3 +119,35 @@ func TestFilesystemConcurrentCreateHasOneWinner(t *testing.T) {
 		t.Fatalf("winner was truncated: %q", data)
 	}
 }
+
+func TestFilesystemWriteModeErrorsPrecedeQuotaFailure(t *testing.T) {
+	for _, limit := range []int64{-1, 1} {
+		t.Run(fmt.Sprintf("limit-%d", limit), func(t *testing.T) {
+			fs, root := NewFs()
+			t.Cleanup(func() { _ = fs.UnixFS().Close(); _ = os.RemoveAll(root.root) })
+			if err := fs.Write("existing.txt", bytes.NewBufferString("original"), 8, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			fs.SetDiskLimit(limit)
+			for _, alias := range []string{"existing.txt", "/existing.txt", "nested/../existing.txt"} {
+				err := fs.WriteWithMode(alias, bytes.NewBufferString("replacement"), 11, 0o644, "create")
+				if !errors.Is(err, os.ErrExist) {
+					t.Fatalf("create existing %q: expected existence conflict before quota error, got %v", alias, err)
+				}
+			}
+			for _, missing := range []string{"missing.txt", "absent/child.txt"} {
+				err := fs.WriteWithMode(missing, bytes.NewBufferString("replacement"), 11, 0o644, "update")
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("update missing %q: expected missing-file error before quota error, got %v", missing, err)
+				}
+			}
+			data, err := os.ReadFile(filepath.Join(root.root, "server", "existing.txt"))
+			if err != nil || string(data) != "original" {
+				t.Fatalf("rejected create changed existing content: %q, %v", data, err)
+			}
+			if _, err := os.Stat(filepath.Join(root.root, "server", "absent")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("rejected update created its parent: %v", err)
+			}
+		})
+	}
+}

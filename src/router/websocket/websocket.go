@@ -45,13 +45,21 @@ const (
 // loop as defense in depth. See GHSA-8w7m-w749-rx98.
 const MaxMessageSize = 32768
 
+// writeTimeout bounds writes to clients that have stopped reading.
+const writeTimeout = 10 * time.Second
+
 type Handler struct {
 	sync.RWMutex `json:"-"`
-	Connection   *websocket.Conn `json:"-"`
-	jwt          *tokens.WebsocketPayload
-	server       *server.Server
-	ra           server.RequestActivity
-	uuid         uuid.UUID
+	// Gorilla permits one concurrent writer; token access must not wait for it.
+	writeMu sync.Mutex
+	// Authentication publication and first-time admission must be atomic.
+	authMu          sync.Mutex
+	Connection      *websocket.Conn `json:"-"`
+	jwt             *tokens.WebsocketPayload
+	server          *server.Server
+	ra              server.RequestActivity
+	uuid            uuid.UUID
+	onAuthenticated func() error
 }
 
 var (
@@ -121,6 +129,7 @@ func GetHandler(s *server.Server, w http.ResponseWriter, r *http.Request, c *gin
 
 	u, err := uuid.NewRandom()
 	if err != nil {
+		_ = conn.Close()
 		return nil, err
 	}
 
@@ -137,6 +146,13 @@ func (h *Handler) Uuid() uuid.UUID {
 	return h.uuid
 }
 
+// OnAuthenticated sets the admission check for the first successful authentication.
+func (h *Handler) OnAuthenticated(fn func() error) {
+	h.Lock()
+	defer h.Unlock()
+	h.onAuthenticated = fn
+}
+
 func (h *Handler) Logger() *log.Entry {
 	return log.WithField("subsystem", "websocket").
 		WithField("connection", h.Uuid().String()).
@@ -144,38 +160,23 @@ func (h *Handler) Logger() *log.Entry {
 }
 
 func (h *Handler) SendJson(v Message) error {
-	// Do not send JSON down the line if the JWT on the connection is not valid!
-	if err := h.TokenValid(); err != nil {
-		_ = h.unsafeSendJson(Message{
+	// Use the same validated token for every permission check on this event.
+	j, err := h.validJwt()
+	if err != nil {
+		return h.unsafeSendJson(Message{
 			Event: JwtErrorEvent,
 			Args:  []string{err.Error()},
 		})
-		return nil
 	}
 
-	if j := h.GetJwt(); j != nil {
-		// If we're sending installation output but the user does not have the required
-		// permissions to see the output, don't send it down the line.
-		if v.Event == server.InstallOutputEvent {
-			if !j.HasPermission(PermissionReceiveInstall) {
-				return nil
-			}
-		}
-
-		// If the user does not have permission to see backup events, do not emit
-		// them over the socket.
-		if strings.HasPrefix(string(v.Event), server.BackupCompletedEvent) {
-			if !j.HasPermission(PermissionReceiveBackups) {
-				return nil
-			}
-		}
-
-		// If we are sending transfer output, only send it to the user if they have the required permissions.
-		if v.Event == server.TransferLogsEvent {
-			if !j.HasPermission(PermissionReceiveTransfer) {
-				return nil
-			}
-		}
+	if v.Event == server.InstallOutputEvent && !j.HasPermission(PermissionReceiveInstall) {
+		return nil
+	}
+	if strings.HasPrefix(string(v.Event), server.BackupCompletedEvent) && !j.HasPermission(PermissionReceiveBackups) {
+		return nil
+	}
+	if v.Event == server.TransferLogsEvent && !j.HasPermission(PermissionReceiveTransfer) {
+		return nil
 	}
 
 	if err := h.unsafeSendJson(v); err != nil {
@@ -201,43 +202,61 @@ func (h *Handler) SendJson(v Message) error {
 // socket user. Do not call this directly unless you are positive a response should be
 // sent back to the client!
 func (h *Handler) unsafeSendJson(v interface{}) error {
-	h.Lock()
-	defer h.Unlock()
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
 
+	_ = h.Connection.SetWriteDeadline(time.Now().Add(writeTimeout))
 	return h.Connection.WriteJSON(v)
+}
+
+// SendThrottled reports dropped messages through the serialised socket writer.
+func (h *Handler) SendThrottled(scope string) error {
+	return h.unsafeSendJson(Message{Event: ThrottledEvent, Args: []string{scope}})
+}
+
+// SendClose sends a close frame through the serialised socket writer.
+func (h *Handler) SendClose(code int, reason string) error {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+
+	_ = h.Connection.SetWriteDeadline(time.Now().Add(writeTimeout))
+	return h.Connection.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(code, reason))
 }
 
 // TokenValid checks if the JWT is still valid.
 func (h *Handler) TokenValid() error {
+	_, err := h.validJwt()
+	return err
+}
+
+// validJwt returns the token that callers must use for all checks on an action.
+func (h *Handler) validJwt() (*tokens.WebsocketPayload, error) {
 	j := h.GetJwt()
 	if j == nil {
-		return ErrJwtNotPresent
+		return nil, ErrJwtNotPresent
 	}
 
 	if err := jwt.ExpirationTimeValidator(time.Now())(&j.Payload); err != nil {
-		return err
+		return nil, err
 	}
-
 	if j.Denylisted() {
-		return ErrJwtOnDenylist
+		return nil, ErrJwtOnDenylist
 	}
-
 	if !j.HasPermission(PermissionConnect) || !j.HasScope(tokens.Websocket) {
-		return ErrJwtNoConnectPerm
+		return nil, ErrJwtNoConnectPerm
 	}
-
 	if h.server.ID() != j.GetServerUuid() {
-		return ErrJwtUuidMismatch
+		return nil, ErrJwtUuidMismatch
 	}
 
-	return nil
+	return j, nil
 }
 
 // SendErrorJson sends an error back to the connected websocket instance by checking the permissions
 // of the token. If the user has the "receive-errors" grant we will send back the actual
 // error message, otherwise we just send back a standard error message.
 func (h *Handler) SendErrorJson(msg Message, err error, shouldLog ...bool) error {
-	j := h.GetJwt()
+	j, _ := h.validJwt()
 	isJWTError := IsJwtError(err)
 
 	wsm := Message{
@@ -273,6 +292,21 @@ func (h *Handler) GetErrorMessage(msg string) (string, uuid.UUID) {
 	return m, u
 }
 
+// User returns the currently authenticated user, or an empty string before authentication.
+func (h *Handler) User() string {
+	if j := h.GetJwt(); j != nil {
+		return j.UserUUID
+	}
+	return ""
+}
+
+// activity attributes an action to the token that authorised it, including after refresh.
+func (h *Handler) activity(j *tokens.WebsocketPayload) server.RequestActivity {
+	h.RLock()
+	defer h.RUnlock()
+	return h.ra.SetUser(j.UserUUID)
+}
+
 // GetJwt returns the JWT for the websocket in a race-safe manner.
 func (h *Handler) GetJwt() *tokens.WebsocketPayload {
 	h.RLock()
@@ -291,13 +325,14 @@ func (h *Handler) setJwt(token *tokens.WebsocketPayload) {
 
 // HandleInbound handles an inbound socket request and route it to the proper action.
 func (h *Handler) HandleInbound(ctx context.Context, m Message) error {
+	var j *tokens.WebsocketPayload
 	if m.Event != AuthenticationEvent {
-		if err := h.TokenValid(); err != nil {
-			h.unsafeSendJson(Message{
+		var err error
+		if j, err = h.validJwt(); err != nil {
+			return h.unsafeSendJson(Message{
 				Event: JwtErrorEvent,
 				Args:  []string{err.Error()},
 			})
-			return nil
 		}
 	}
 
@@ -308,13 +343,31 @@ func (h *Handler) HandleInbound(ctx context.Context, m Message) error {
 	switch m.Event {
 	case AuthenticationEvent:
 		{
+			h.authMu.Lock()
+			defer h.authMu.Unlock()
+
 			token, err := NewTokenPayload([]byte(strings.Join(m.Args, "")))
 			if err != nil {
 				return err
 			}
 
-			// Check if the user has previously authenticated successfully.
+			// Never publish a token belonging to another server, even during refresh.
+			if token.GetServerUuid() != h.server.ID() {
+				return ErrJwtUuidMismatch
+			}
+
+			// Reserve a connection slot before accepting the first authentication.
 			newConnection := h.GetJwt() == nil
+			if newConnection {
+				h.RLock()
+				fn := h.onAuthenticated
+				h.RUnlock()
+				if fn != nil {
+					if err := fn(); err != nil {
+						return err
+					}
+				}
+			}
 
 			// Previously there was a HasPermission(PermissionConnect) check around this,
 			// however NewTokenPayload will return an error if it doesn't have the connect
@@ -373,7 +426,7 @@ func (h *Handler) HandleInbound(ctx context.Context, m Message) error {
 
 			// Check that they have permission to perform this action if it is needed.
 			if permission, exists := actions[action]; exists {
-				if !h.GetJwt().HasPermission(permission) {
+				if !j.HasPermission(permission) {
 					return nil
 				}
 			}
@@ -391,7 +444,7 @@ func (h *Handler) HandleInbound(ctx context.Context, m Message) error {
 			}
 
 			if err == nil {
-				h.server.SaveActivity(h.ra, models.Event(server.ActivityPowerPrefix+action), nil)
+				h.server.SaveActivity(h.activity(j), models.Event(server.ActivityPowerPrefix+action), nil)
 			}
 
 			return err
@@ -430,7 +483,7 @@ func (h *Handler) HandleInbound(ctx context.Context, m Message) error {
 		}
 	case SendCommandEvent:
 		{
-			if !h.GetJwt().HasPermission(PermissionSendCommand) {
+			if !j.HasPermission(PermissionSendCommand) {
 				return nil
 			}
 
@@ -453,7 +506,7 @@ func (h *Handler) HandleInbound(ctx context.Context, m Message) error {
 			if err := h.server.Environment.SendCommand(strings.Join(m.Args, "")); err != nil {
 				return err
 			}
-			h.server.SaveActivity(h.ra, server.ActivityConsoleCommand, models.ActivityMeta{
+			h.server.SaveActivity(h.activity(j), server.ActivityConsoleCommand, models.ActivityMeta{
 				"command": strings.Join(m.Args, ""),
 			})
 			return nil
