@@ -4,7 +4,7 @@ ARG RUSTIC_DIGEST=sha256:bb8e60aef240ca54ea1091f42f07d48f552edf8474062e55b5c72e7
 FROM ghcr.io/rustic-rs/rustic:${RUSTIC_VERSION}@${RUSTIC_DIGEST} AS rustic
 
 # Stage 1 (Build)
-FROM --platform=$BUILDPLATFORM golang:1.26.9-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5-alpine AS builder
 
 ARG TARGETPLATFORM
 ARG BUILDPLATFORM
