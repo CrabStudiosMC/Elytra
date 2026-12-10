@@ -320,19 +320,34 @@ func (fs *UnixFS) OpenFileat(dirfd int, name string, flag int, mode FileMode) (F
 // If an error occurs reading the directory, ReadDir returns the entries it
 // was able to read before the error, along with the error.
 func (fs *UnixFS) ReadDir(path string) ([]DirEntry, error) {
-	dirfd, name, closeFd, err := fs.safePath(path)
+	var entries []DirEntry
+	err := fs.WithDirectoryEntries(path, false, func(_ int, result []DirEntry, readErr error) error {
+		entries = result
+		return readErr
+	})
+	return entries, err
+}
+
+// WithDirectoryEntries keeps the directory open while consume uses its entries.
+func (fs *UnixFS) WithDirectoryEntries(path string, noFollow bool, consume func(int, []DirEntry, error) error) error {
+	openPath := fs.safePath
+	if noFollow {
+		openPath = fs.SafePathNoFollow
+	}
+	dirfd, name, closeFd, err := openPath(path)
 	defer closeFd()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	fd, err := fs.openat(dirfd, name, O_DIRECTORY|O_RDONLY, 0)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() {
 		_ = unix.Close(fd)
 	}()
-	return fs.readDir(fd, name, ".", nil)
+	entries, readErr := fs.readDir(fd, name, ".", nil)
+	return consume(fd, entries, readErr)
 }
 
 // RemoveStat is a combination of Stat and Remove, it is used to more
@@ -472,18 +487,28 @@ func (fs *UnixFS) unlinkat(dirfd int, name string, flags int) error {
 
 // Rename renames (moves) oldpath to newpath.
 //
-// If newpath already exists and is not a directory, Rename replaces it.
+// If newpath already exists, Rename returns an error.
 // OS-specific restrictions may apply when oldpath and newpath are in different directories.
 // Even within the same directory, on non-Unix platforms Rename is not an atomic operation.
 //
 // If there is an error, it will be of type *LinkError.
 func (fs *UnixFS) Rename(oldpath, newpath string) error {
+	return fs.rename(oldpath, newpath, fs.safePath)
+}
+
+// RenameNoFollow renames an entry, refusing symlinks in its parent paths.
+// A symbolic link in the final path component is moved as an entry.
+func (fs *UnixFS) RenameNoFollow(oldpath, newpath string) error {
+	return fs.rename(oldpath, newpath, fs.SafePathNoFollow)
+}
+
+func (fs *UnixFS) rename(oldpath, newpath string, openPath func(string) (int, string, func(), error)) error {
 	// Simple case: both paths are the same.
 	if oldpath == newpath {
 		return nil
 	}
 
-	olddirfd, oldname, closeFd, err := fs.safePath(oldpath)
+	olddirfd, oldname, closeFd, err := openPath(oldpath)
 	defer closeFd()
 	if err != nil {
 		return err
@@ -503,7 +528,7 @@ func (fs *UnixFS) Rename(oldpath, newpath string) error {
 		return err
 	}
 
-	newdirfd, newname, closeFd2, err := fs.safePath(newpath)
+	newdirfd, newname, closeFd2, err := openPath(newpath)
 	if err != nil {
 		closeFd2()
 		if !errors.Is(err, ErrNotExist) {
@@ -516,7 +541,7 @@ func (fs *UnixFS) Rename(oldpath, newpath string) error {
 		if err := fs.MkdirAll(pathErr.Path, 0o755); err != nil {
 			return err
 		}
-		newdirfd, newname, closeFd2, err = fs.safePath(newpath)
+		newdirfd, newname, closeFd2, err = openPath(newpath)
 		defer closeFd2()
 		if err != nil {
 			return err
@@ -547,7 +572,11 @@ func (fs *UnixFS) Rename(oldpath, newpath string) error {
 	case !errors.Is(err, ErrNotExist):
 		return err
 	}
-	if err := unix.Renameat(olddirfd, oldname, newdirfd, newname); err != nil {
+	err = unix.Renameat2(olddirfd, oldname, newdirfd, newname, unix.RENAME_NOREPLACE)
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EINVAL) {
+		err = unix.Renameat(olddirfd, oldname, newdirfd, newname)
+	}
+	if err != nil {
 		return &LinkError{Op: "rename", Old: oldpath, New: newpath, Err: err}
 	}
 	return nil
@@ -688,10 +717,19 @@ func (fs *UnixFS) Readlinkat(dirfd int, name string) (string, error) {
 // also be created. The opened file may be truncated, only if `flag` has
 // O_TRUNC set.
 func (fs *UnixFS) Touch(path string, flag int, mode FileMode) (File, error) {
+	return fs.touch(path, flag, mode, fs.safePath)
+}
+
+// TouchNoFollow opens or creates a file without traversing symbolic links.
+func (fs *UnixFS) TouchNoFollow(path string, flag int, mode FileMode) (File, error) {
+	return fs.touch(path, flag, mode, fs.SafePathNoFollow)
+}
+
+func (fs *UnixFS) touch(path string, flag int, mode FileMode, openPath func(string) (int, string, func(), error)) (File, error) {
 	if flag&O_CREATE == 0 {
 		flag |= O_CREATE
 	}
-	dirfd, name, closeFd, err, _ := fs.TouchPath(path)
+	dirfd, name, closeFd, err, _ := fs.touchPath(path, openPath)
 	defer closeFd()
 	if err != nil {
 		return nil, err
@@ -704,7 +742,11 @@ func (fs *UnixFS) Touch(path string, flag int, mode FileMode) (File, error) {
 // indicates whether the parent directories already existed, this is intended to
 // be used as a way to know if the final destination could already exist.
 func (fs *UnixFS) TouchPath(path string) (int, string, func(), error, bool) {
-	dirfd, name, closeFd, err := fs.safePath(path)
+	return fs.touchPath(path, fs.safePath)
+}
+
+func (fs *UnixFS) touchPath(path string, openPath func(string) (int, string, func(), error)) (int, string, func(), error, bool) {
+	dirfd, name, closeFd, err := openPath(path)
 	switch {
 	case err == nil:
 		return dirfd, name, closeFd, nil, true
@@ -724,8 +766,8 @@ func (fs *UnixFS) TouchPath(path string) (int, string, func(), error, bool) {
 	// a new one.
 	closeFd()
 
-	// Run safe path again now that the parent directories have been created.
-	dirfd, name, closeFd, err = fs.safePath(path)
+	// Resolve the path again now that the parent directories have been created.
+	dirfd, name, closeFd, err = openPath(path)
 	return dirfd, name, closeFd, err, false
 }
 
@@ -931,7 +973,17 @@ func (fs *UnixFS) SafePath(path string) (int, string, func(), error) {
 	return fs.safePath(path)
 }
 
-func (fs *UnixFS) safePath(path string) (dirfd int, file string, closeFd func(), err error) {
+func (fs *UnixFS) safePath(path string) (int, string, func(), error) {
+	return fs.resolveParent(path, false)
+}
+
+// SafePathNoFollow opens the parent of path without traversing symlinks. The
+// parent descriptor and leaf can be used for policy checks and mutations.
+func (fs *UnixFS) SafePathNoFollow(path string) (int, string, func(), error) {
+	return fs.resolveParent(path, true)
+}
+
+func (fs *UnixFS) resolveParent(path string, noFollow bool) (dirfd int, file string, closeFd func(), err error) {
 	// Default closeFd to a NO-OP.
 	closeFd = func() {}
 
@@ -966,6 +1018,18 @@ func (fs *UnixFS) safePath(path string) (dirfd int, file string, closeFd func(),
 	// Dir will usually contain a trailing slash as filepath.Split doesn't
 	// trim slashes.
 	dir = strings.TrimSuffix(dir, "/")
+	if noFollow {
+		dirfd = fsDirfd
+		for component := range strings.SplitSeq(dir, "/") {
+			next, openErr := fs.openat(dirfd, component, O_DIRECTORY|O_RDONLY, 0)
+			_ = unix.Close(dirfd)
+			if openErr != nil {
+				return 0, file, closeFd, &PathError{Op: "openat", Path: dir, Err: openErr}
+			}
+			dirfd = next
+		}
+		return dirfd, file, func() { _ = unix.Close(dirfd) }, nil
+	}
 	dirfd, err = fs.openat(fsDirfd, dir, O_DIRECTORY|O_RDONLY, 0)
 	if err != nil {
 		// An error occurred while opening the directory, but we already opened

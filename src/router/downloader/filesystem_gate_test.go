@@ -138,7 +138,8 @@ func TestCancelBeforeExecuteIsStickyAndNeverWrites(t *testing.T) {
 		return nil, errors.New("request should not start after cancellation")
 	})}
 
-	dl := New(srv, DownloadRequest{URL: downloadURL, FileName: "must-not-exist.txt"})
+	dl, err := New(srv, DownloadRequest{URL: downloadURL, FileName: "must-not-exist.txt"})
+	require.NoError(t, err)
 	var filesystemAcquisitions atomic.Int32
 	dl.acquireFilesystem = func(context.Context) (*filesystem.Filesystem, func(), error) {
 		filesystemAcquisitions.Add(1)

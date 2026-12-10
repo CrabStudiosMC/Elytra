@@ -73,7 +73,11 @@ func TestDownloadDoesNotConnectToInternalAddresses(t *testing.T) {
 	for _, host := range []string{"127.0.0.1", "[::1]", "[::ffff:127.0.0.1]", "100.64.0.5", "198.18.0.5", "0.0.0.0"} {
 		t.Run(host, func(t *testing.T) {
 			u, _ := url.Parse("http://" + host + ":" + port + "/file")
-			err := New(s, DownloadRequest{Directory: "/", URL: u, FileName: "file"}).Execute()
+			dl, createErr := New(s, DownloadRequest{Directory: "/", URL: u, FileName: "file"})
+			if createErr != nil {
+				t.Fatal(createErr)
+			}
+			err := dl.Execute()
 			if !errors.Is(err, ErrInternalResolution) {
 				t.Fatalf("expected download from %s to be refused, got %v", host, err)
 			}
@@ -162,7 +166,11 @@ func TestDownloadRefusesUnresolvableHosts(t *testing.T) {
 		t.Fatal(err)
 	}
 	u, _ := url.Parse("http://does-not-exist.invalid/file")
-	if err := New(s, DownloadRequest{Directory: "/", URL: u, FileName: "file"}).Execute(); !IsDownloadError(err) {
+	dl, createErr := New(s, DownloadRequest{Directory: "/", URL: u, FileName: "file"})
+	if createErr != nil {
+		t.Fatal(createErr)
+	}
+	if err := dl.Execute(); !IsDownloadError(err) {
 		t.Fatalf("expected an unresolvable host to be refused, got %v", err)
 	}
 }
@@ -197,7 +205,11 @@ func TestDownloadsFromInternalPortsAreRefused(t *testing.T) {
 	var errs []error
 	for _, addr := range []string{open.Addr().String(), closedAddr} {
 		u, _ := url.Parse("http://" + addr + "/file")
-		errs = append(errs, New(s, DownloadRequest{Directory: "/", URL: u, FileName: "file"}).Execute())
+		dl, createErr := New(s, DownloadRequest{Directory: "/", URL: u, FileName: "file"})
+		if createErr != nil {
+			t.Fatal(createErr)
+		}
+		errs = append(errs, dl.Execute())
 	}
 	for _, err := range errs {
 		if !errors.Is(err, ErrInternalResolution) {

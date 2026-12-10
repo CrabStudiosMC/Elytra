@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/mholt/archives"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -28,6 +29,31 @@ func gzipBytes(t *testing.T, data []byte) []byte {
 	require.NoError(t, err)
 	require.NoError(t, zw.Close())
 	return buf.Bytes()
+}
+
+func TestDecompressRejectsLzip(t *testing.T) {
+	fs, rfs := NewFs()
+	t.Cleanup(func() { _ = os.RemoveAll(rfs.root) })
+	fs.SetDiskLimit(1 << 20)
+
+	var compressed bytes.Buffer
+	writer, err := (archives.Lzip{}).OpenWriter(&compressed)
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("test fixture"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+
+	const filename = "archive.bin"
+	require.NoError(t, rfs.CreateServerFile(filename, compressed.Bytes()))
+	ctx := context.Background()
+
+	for _, check := range []func(context.Context, string, string) error{
+		fs.SpaceAvailableForDecompression,
+		fs.DecompressFile,
+	} {
+		err := check(ctx, "/", filename)
+		require.True(t, IsErrorCode(err, ErrCodeUnknownArchive), "unexpected error: %v", err)
+	}
 }
 
 // A single compressed file decompressed over an existing, larger file leaves

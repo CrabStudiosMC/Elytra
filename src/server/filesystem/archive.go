@@ -74,7 +74,9 @@ type Archive struct {
 	// Progress wraps the writer of the archive to pass through the progress tracker.
 	Progress *progress.Progress
 
-	w *TarProgress
+	// File-manager archives omit protected paths; full server archives keep them.
+	skipDenylisted bool
+	w              *TarProgress
 }
 
 // Create creates an archive at dst with all the files defined in the
@@ -190,8 +192,13 @@ func (a *Archive) Stream(ctx context.Context, w io.Writer) (err error) {
 
 	fs := a.Filesystem.unixFS
 
-	// Open the base directory we were provided.
-	dirfd, name, closeFd, err := fs.SafePath(a.BaseDirectory)
+	// Keep the archive's pinned directory aligned with the egg policy path.
+	checkDenylist := a.skipDenylisted && a.Filesystem.hasDenylist
+	resolve := fs.SafePath
+	if checkDenylist {
+		resolve = fs.SafePathNoFollow
+	}
+	dirfd, name, closeFd, err := resolve(a.BaseDirectory)
 	defer closeFd()
 	if err != nil {
 		return err
@@ -206,8 +213,15 @@ func (a *Archive) Stream(ctx context.Context, w io.Writer) (err error) {
 		case <-ctx.Done():
 			return ctx.Err()
 		default:
-			return callback(dirfd, name, relative, d)
 		}
+		// Match the server path before callback adjusts the archive entry name.
+		if checkDenylist && a.Filesystem.checkIgnoredEntry(filepath.Join(a.BaseDirectory, relative), d.IsDir()) != nil {
+			if d.IsDir() {
+				return ufs.SkipDir
+			}
+			return nil
+		}
+		return callback(dirfd, name, relative, d)
 	})
 }
 

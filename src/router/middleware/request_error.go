@@ -3,6 +3,7 @@ package middleware
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 
@@ -19,9 +20,8 @@ import (
 // RequestError is a custom error type returned when something goes wrong with
 // any of the HTTP endpoints.
 type RequestError struct {
-	err    error
-	status int
-	msg    string
+	err error
+	msg string
 }
 
 // NewError returns a new RequestError for the provided error.
@@ -40,21 +40,18 @@ func (re *RequestError) SetMessage(m string) {
 	re.msg = m
 }
 
-// SetStatus sets the HTTP status code for the error response. By default this
-// is a HTTP-500 error.
-func (re *RequestError) SetStatus(s int) {
-	re.status = s
-}
-
 // Abort aborts the given HTTP request with the specified status code and then
 // logs the event into the logs. The error that is output will include the unique
 // request ID if it is present.
 func (re *RequestError) Abort(c *gin.Context, status int) {
 	reqId := c.Writer.Header().Get("X-Request-Id")
 
-	// Generate the base logger instance, attaching the unique request ID and
-	// the URL that was requested.
-	event := log.WithField("request_id", reqId).WithField("url", redactedRequestURL(c.Request))
+	// Error logs keep the request path without query parameters.
+	var path string
+	if c.Request != nil && c.Request.URL != nil {
+		path = c.Request.URL.Path
+	}
+	event := log.WithField("request_id", reqId).WithField("url", path)
 	// If there is a server present in the gin.Context stack go ahead and pull it
 	// and attach that server UUID to the logs as well so that we can see what specific
 	// server triggered this error.
@@ -64,16 +61,16 @@ func (re *RequestError) Abort(c *gin.Context, status int) {
 		}
 	}
 
-	if c.Writer.Status() == 200 {
+	if !c.Writer.Written() && c.Writer.Status() == http.StatusOK {
 		// Handle context deadlines being exceeded a little differently since we want
 		// to report a more user-friendly error and a proper error code. The "context
 		// canceled" error is generally when a request is terminated before all of the
 		// logic is finished running.
 		if errors.Is(re.err, context.DeadlineExceeded) {
-			re.SetStatus(http.StatusGatewayTimeout)
+			status = http.StatusGatewayTimeout
 			re.SetMessage("The server could not process this request in time, please try again.")
-		} else if strings.Contains(re.Cause().Error(), "context canceled") {
-			re.SetStatus(http.StatusBadRequest)
+		} else if errors.Is(re.err, context.Canceled) {
+			status = http.StatusBadRequest
 			re.SetMessage("Request aborted by client.")
 		}
 	}
@@ -95,17 +92,18 @@ func (re *RequestError) Abort(c *gin.Context, status int) {
 	c.AbortWithStatusJSON(status, gin.H{"error": re.msg, "request_id": reqId})
 }
 
-// redactedRequestURL prevents bearer-style signed URL credentials from being
-// copied into error logs. The normal access logger applies the same policy, but
-// failures take this separate path and must be safe independently.
-func redactedRequestURL(request *http.Request) string {
+// RedactedRequestURL removes signed tokens from URLs before logging. Malformed
+// query strings are omitted because their sensitive fields cannot be parsed reliably.
+func RedactedRequestURL(request *http.Request) string {
 	if request == nil || request.URL == nil {
 		return ""
 	}
 
 	redacted := *request.URL
-	query := redacted.Query()
-	if _, present := query["token"]; present {
+	query, err := url.ParseQuery(redacted.RawQuery)
+	if err != nil {
+		redacted.RawQuery = ""
+	} else if _, present := query["token"]; present {
 		query.Set("token", "***")
 		redacted.RawQuery = query.Encode()
 	}

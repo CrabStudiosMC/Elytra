@@ -323,11 +323,10 @@ func (j *BackupCreateJob) performBackupWithProgress(ctx context.Context, reporte
 	ignored := adapter.Ignored()
 	if ignored == "" {
 		reporter.ReportProgress(35, "Reading server ignore patterns...")
-		if i, err := s.GetServerwideIgnoredFiles(); err != nil {
-			log.WithField("server", s.ID()).WithField("error", err).Warn("failed to get server-wide ignored files")
-		} else {
-			ignored = i
-		}
+	}
+	ignored, err = s.BackupIgnorePatterns(ctx, ignored)
+	if err != nil {
+		return nil, err
 	}
 
 	// Everything above this point is read-only (apart from harmless repository

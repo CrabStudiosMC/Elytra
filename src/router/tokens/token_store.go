@@ -1,10 +1,18 @@
 package tokens
 
 import (
+	"math"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/gbrlsnchs/jwt/v3"
 	"github.com/patrickmn/go-cache"
+)
+
+const (
+	tokenMinTTL     = time.Hour
+	tokenExpirySkew = time.Minute
 )
 
 type TokenStore struct {
@@ -23,23 +31,29 @@ var (
 func getTokenStore() *TokenStore {
 	tokensOnce.Do(func() {
 		_tokens = &TokenStore{
-			cache: cache.New(time.Minute*60, time.Minute*5),
+			cache: cache.New(tokenMinTTL, 5*time.Minute),
 		}
 	})
 
 	return _tokens
 }
 
-// Checks if a token is valid or not.
-func (t *TokenStore) IsValidToken(token string) bool {
+// IsValidToken records a one-time identifier on its first valid use and
+// keeps that record until the token has expired, allowing room for clock skew.
+func (t *TokenStore) IsValidToken(token string, expires *jwt.Time) bool {
+	if strings.TrimSpace(token) == "" || expires == nil {
+		return false
+	}
+
 	t.Lock()
 	defer t.Unlock()
 
-	_, exists := t.cache.Get(token)
-
-	if !exists {
-		t.cache.Add(token, "", time.Minute*60)
+	now := time.Now()
+	retainUntil := expires.Time.Add(tokenExpirySkew)
+	// The cache represents expiry as Unix nanoseconds.
+	if !expires.Time.After(now) || !retainUntil.Before(time.Unix(0, math.MaxInt64).Add(-tokenExpirySkew)) {
+		return false
 	}
 
-	return !exists
+	return t.cache.Add(token, struct{}{}, max(tokenMinTTL, retainUntil.Sub(now))) == nil
 }

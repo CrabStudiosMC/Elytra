@@ -9,12 +9,8 @@ import (
 	"github.com/gbrlsnchs/jwt/v3"
 )
 
-// The time at which Elytra was booted. No JWT's created before this time are allowed to
-// connect to the socket since they may have been marked as denied already and therefore
-// could be invalid at this point.
-//
-// By doing this we make it so that a user who gets disconnected from Elytra due to a Elytra
-// reboot just needs to request a new token as if their old token had expired naturally.
+// The in-memory revocation list is cleared when Elytra starts. Reject tokens
+// issued before this point so a restart cannot restore access to revoked tokens.
 var elytraBootTime = time.Now()
 
 // A map that contains any JTI's that have been denied by the Panel and the time at which
@@ -36,6 +32,22 @@ func DenyForServer(s string, u string) {
 	log.WithField("user_uuid", u).WithField("server_uuid", s).Debugf("denying all JWTs created at or before current time for user \"%s\"", u)
 
 	userDenylist.Store(strings.Join([]string{s, u}, ":"), time.Now())
+}
+
+// SignedUserTokenDenylisted reports whether a signed file or backup request
+// must be denied under the daemon restart and user revocation rules.
+func SignedUserTokenDenylisted(serverUUID, userUUID string, issuedAt *jwt.Time) bool {
+	if userUUID == "" || issuedAt == nil || issuedAt.Time.Before(elytraBootTime) {
+		return true
+	}
+
+	return userTokenRevoked(serverUUID, userUUID, issuedAt.Time)
+}
+
+func userTokenRevoked(serverUUID, userUUID string, issuedAt time.Time) bool {
+	cutoff, ok := userDenylist.Load(strings.Join([]string{serverUUID, userUUID}, ":"))
+
+	return ok && !issuedAt.After(cutoff.(time.Time))
 }
 
 // Adds a JTI to the denylist by marking any JWTs generated before the current time as
@@ -101,13 +113,7 @@ func (p *WebsocketPayload) Denylisted() bool {
 		}
 	}
 
-	if t, ok := userDenylist.Load(strings.Join([]string{p.ServerUUID, p.UserUUID}, ":")); ok {
-		if p.IssuedAt.Time.Before(t.(time.Time)) {
-			return true
-		}
-	}
-
-	return false
+	return userTokenRevoked(p.ServerUUID, p.UserUUID, p.IssuedAt.Time)
 }
 
 // Checks if the given token payload has a permission string.

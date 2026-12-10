@@ -48,7 +48,7 @@ debug: ## Build and run in debug mode
 # different breakpoints.
 rmdebug: ## Run with remote debugger
 	go build -gcflags "all=-N -l" -ldflags="-X github.com/pyrohost/elytra/src/system.Version=$(VERSION)" -race -o elytra ./src/cmd/elytra
-	sudo dlv --listen=:2345 --headless=true --api-version=2 --accept-multiclient exec ./elytra -- --debug --ignore-certificate-errors --config config.yml
+	sudo dlv --listen=127.0.0.1:2345 --headless=true --api-version=2 --accept-multiclient exec ./elytra -- --debug --ignore-certificate-errors --config config.yml
 
 dev: build ## Build and run in development mode
 	@echo "Starting $(BINARY_NAME) in development mode..."

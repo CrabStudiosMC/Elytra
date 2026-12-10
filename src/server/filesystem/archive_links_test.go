@@ -31,9 +31,14 @@ func archiveEntries(t *testing.T, fsys *Filesystem) map[string]*tar.Header {
 	var buf bytes.Buffer
 	a := &Archive{Filesystem: fsys}
 	require.NoError(t, a.Stream(context.Background(), &buf))
+	return readArchiveEntries(t, &buf)
+}
 
-	gz, err := gzip.NewReader(&buf)
+func readArchiveEntries(t *testing.T, r io.Reader) map[string]*tar.Header {
+	t.Helper()
+	gz, err := gzip.NewReader(r)
 	require.NoError(t, err)
+	defer gz.Close()
 	tr := tar.NewReader(gz)
 
 	entries := make(map[string]*tar.Header)
@@ -55,6 +60,48 @@ func archiveEntryNames(entries map[string]*tar.Header) []string {
 	}
 	sort.Strings(names)
 	return names
+}
+
+func TestCompressFilesOmitsDenylistedPaths(t *testing.T) {
+	root := newArchiveTestFilesystem(t).Path()
+	const directory = "world/region"
+	fsys, err := New(root, 0, []string{"/world/region/managed.txt"})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fsys.UnixFS().Close() })
+	require.NoError(t, os.MkdirAll(filepath.Join(root, directory), 0o755))
+	for _, name := range []string{"managed.txt", "readme.txt"} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, directory, name), []byte("test fixture"), 0o644))
+	}
+
+	archive, err := fsys.CompressFiles("/"+directory, []string{"managed.txt", "readme.txt"})
+	require.NoError(t, err)
+	file, err := os.Open(filepath.Join(root, directory, archive.Name()))
+	require.NoError(t, err)
+	defer file.Close()
+	require.Equal(t, []string{"readme.txt"}, archiveEntryNames(readArchiveEntries(t, file)))
+
+	require.Contains(t, archiveEntries(t, fsys), directory+"/managed.txt")
+}
+
+func TestArchiveChecksDenylistBeforeRenamingEntries(t *testing.T) {
+	root := newArchiveTestFilesystem(t).Path()
+	const directory = "world/region"
+	fsys, err := New(root, 0, []string{
+		"/world/region/region/managed.txt",
+		"/world/region/protected/",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = fsys.UnixFS().Close() })
+	for _, name := range []string{"region/managed.txt", "protected/notes.txt", "readme.txt"} {
+		filename := filepath.Join(root, directory, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(filename), 0o755))
+		require.NoError(t, os.WriteFile(filename, []byte("test fixture"), 0o644))
+	}
+
+	a := &Archive{Filesystem: fsys, BaseDirectory: directory, skipDenylisted: true}
+	var buf bytes.Buffer
+	require.NoError(t, a.Stream(context.Background(), &buf))
+	require.Equal(t, []string{"readme.txt"}, archiveEntryNames(readArchiveEntries(t, &buf)))
 }
 
 // A symlink in a subdirectory of the server is archived under its own path, with

@@ -179,6 +179,9 @@ func (h *Handler) Fileread(request *sftp.Request) (io.ReaderAt, error) {
 	f, _, err := access.Filesystem().File(request.Filepath)
 	if err != nil {
 		access.Release()
+		if filesystem.IsErrorCode(err, filesystem.ErrCodeDenylistFile) {
+			return nil, sftp.ErrSSHFxPermissionDenied
+		}
 		if !errors.Is(err, os.ErrNotExist) {
 			h.logger.WithField("error", err).Error("error processing readfile request")
 			return nil, sftp.ErrSSHFxFailure
@@ -220,6 +223,10 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 		return nil, sftp.ErrSSHFxFailure
 	}
 	fsys := access.Filesystem()
+	if err := fsys.IsIgnored(request.Filepath); err != nil {
+		access.Release()
+		return nil, sftp.ErrSSHFxPermissionDenied
+	}
 	// If the user doesn't have enough space left on the server it should respond with an
 	// error since we won't be letting them write this file to the disk.
 	if !fsys.HasSpaceAvailable(false) {
@@ -248,9 +255,12 @@ func (h *Handler) Filewrite(request *sftp.Request) (io.WriterAt, error) {
 		access.Release()
 		return nil, sftp.ErrSSHFxPermissionDenied
 	}
-	f, err := fsys.Touch(request.Filepath, os.O_RDWR|os.O_TRUNC)
+	f, err := fsys.TouchAllowed(request.Filepath, os.O_RDWR|os.O_TRUNC)
 	if err != nil {
 		access.Release()
+		if filesystem.IsErrorCode(err, filesystem.ErrCodeDenylistFile) {
+			return nil, sftp.ErrSSHFxPermissionDenied
+		}
 		l.WithField("flags", request.Flags).WithField("error", err).Error("failed to open existing file on system")
 		return nil, sftp.ErrSSHFxFailure
 	}
@@ -323,6 +333,9 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 			return err
 		}
 		if err := fsys.Chmod(request.Filepath, mode); err != nil {
+			if filesystem.IsErrorCode(err, filesystem.ErrCodeDenylistFile) {
+				return sftp.ErrSSHFxPermissionDenied
+			}
 			if errors.Is(err, os.ErrNotExist) {
 				return sftp.ErrSSHFxNoSuchFile
 			}
@@ -336,6 +349,9 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 			return sftp.ErrSSHFxPermissionDenied
 		}
 		if err := fsys.Rename(request.Filepath, request.Target); err != nil {
+			if filesystem.IsErrorCode(err, filesystem.ErrCodeDenylistFile) {
+				return sftp.ErrSSHFxPermissionDenied
+			}
 			if errors.Is(err, os.ErrNotExist) {
 				return sftp.ErrSSHFxNoSuchFile
 			}
@@ -353,6 +369,9 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 		}
 		p := filepath.Clean(request.Filepath)
 		if err := fsys.Delete(p); err != nil {
+			if filesystem.IsErrorCode(err, filesystem.ErrCodeDenylistFile) {
+				return sftp.ErrSSHFxPermissionDenied
+			}
 			l.WithField("error", err).Error("failed to remove directory")
 			return sftp.ErrSSHFxFailure
 		}
@@ -366,15 +385,23 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 		name := strings.Split(filepath.Clean(request.Filepath), "/")
 		p := strings.Join(name[0:len(name)-1], "/")
 		if err := fsys.CreateDirectory(name[len(name)-1], p); err != nil {
+			if filesystem.IsErrorCode(err, filesystem.ErrCodeDenylistFile) {
+				return sftp.ErrSSHFxPermissionDenied
+			}
 			l.WithField("error", err).Error("failed to create directory")
 			return sftp.ErrSSHFxFailure
 		}
 		h.logEvent(server.ActivitySftpCreateDirectory, FileAction{Entity: request.Filepath})
-		break
+		// CreateDirectory assigns ownership while creating each directory.
+		// Do not reopen the path to chown it after the checked creation.
+		return sftp.ErrSSHFxOk
 	// Support creating symlinks between files. The source and target must resolve within
 	// the server home directory.
 	case "Symlink":
 		if !h.can(PermissionFileCreate) {
+			return sftp.ErrSSHFxPermissionDenied
+		}
+		if err := fsys.IsIgnored(request.Filepath, request.Target); err != nil {
 			return sftp.ErrSSHFxPermissionDenied
 		}
 		if err := fsys.Symlink(request.Filepath, request.Target); err != nil {
@@ -388,6 +415,9 @@ func (h *Handler) Filecmd(request *sftp.Request) error {
 			return sftp.ErrSSHFxPermissionDenied
 		}
 		if err := fsys.Delete(request.Filepath); err != nil {
+			if filesystem.IsErrorCode(err, filesystem.ErrCodeDenylistFile) {
+				return sftp.ErrSSHFxPermissionDenied
+			}
 			if errors.Is(err, os.ErrNotExist) {
 				return sftp.ErrSSHFxNoSuchFile
 			}
@@ -440,19 +470,26 @@ func (h *Handler) Filelist(request *sftp.Request) (sftp.ListerAt, error) {
 	case "List":
 		entries, err := fsys.ReadDirStat(request.Filepath)
 		if err != nil {
+			if filesystem.IsErrorCode(err, filesystem.ErrCodeDenylistFile) {
+				return nil, sftp.ErrSSHFxPermissionDenied
+			}
 			h.logger.WithField("source", request.Filepath).WithField("error", err).Error("error while listing directory")
 			return nil, sftp.ErrSSHFxFailure
 		}
 		return ListerAt(entries), nil
 	case "Stat":
-		st, err := fsys.Stat(request.Filepath)
+		file, st, err := fsys.File(request.Filepath)
 		if err != nil {
+			if filesystem.IsErrorCode(err, filesystem.ErrCodeDenylistFile) {
+				return nil, sftp.ErrSSHFxPermissionDenied
+			}
 			if errors.Is(err, os.ErrNotExist) {
 				return nil, sftp.ErrSSHFxNoSuchFile
 			}
 			h.logger.WithField("source", request.Filepath).WithField("error", err).Error("error performing stat on file")
 			return nil, sftp.ErrSSHFxFailure
 		}
+		_ = file.Close()
 		return ListerAt([]os.FileInfo{st.FileInfo}), nil
 	default:
 		return nil, sftp.ErrSSHFxOpUnsupported

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"mime"
 	"os"
 	"path/filepath"
@@ -43,6 +44,7 @@ type Filesystem struct {
 	searchRunning     atomic.Bool
 	diskCheckInterval time.Duration
 	denylist          *ignore.GitIgnore
+	hasDenylist       bool
 
 	isTest bool
 }
@@ -64,6 +66,7 @@ func New(root string, size int64, denylist []string) (*Filesystem, error) {
 		diskCheckInterval: time.Duration(config.Get().System.DiskCheckInterval),
 		lastLookupTime:    &usageLookupTime{},
 		denylist:          ignore.CompileIgnoreLines(denylist...),
+		hasDenylist:       len(denylist) != 0,
 	}, nil
 }
 
@@ -80,23 +83,73 @@ func (fs *Filesystem) ReadDir(path string) ([]ufs.DirEntry, error) {
 // ReadDirStat is like ReadDir except that it returns FileInfo for each entry
 // instead of just a DirEntry.
 func (fs *Filesystem) ReadDirStat(path string) ([]ufs.FileInfo, error) {
-	return ufs.ReadDirMap(fs.unixFS.UnixFS, path, func(e ufs.DirEntry) (ufs.FileInfo, error) {
-		return e.Info()
+	var stats []ufs.FileInfo
+	err := fs.withVisibleDirectoryEntries(path, func(_ int, entries []ufs.DirEntry) error {
+		stats = make([]ufs.FileInfo, 0, len(entries))
+		for _, entry := range entries {
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			stats = append(stats, info)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return stats, nil
+}
+
+func (fs *Filesystem) withVisibleDirectoryEntries(path string, consume func(int, []ufs.DirEntry) error) error {
+	if fs.hasDenylist {
+		if err := fs.checkIgnoredEntry(path, true); err != nil {
+			return err
+		}
+	}
+	return fs.unixFS.WithDirectoryEntries(path, fs.hasDenylist, func(dirfd int, entries []ufs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if fs.hasDenylist {
+			entries = slices.DeleteFunc(entries, func(entry ufs.DirEntry) bool {
+				return fs.checkIgnoredEntry(filepath.Join(path, entry.Name()), entry.IsDir()) != nil
+			})
+		}
+		return consume(dirfd, entries)
 	})
 }
 
 // File returns a reader for a file instance as well as the stat information.
 func (fs *Filesystem) File(p string) (ufs.File, Stat, error) {
-	f, err := fs.unixFS.Open(p)
+	f, err := fs.openVisible(p)
 	if err != nil {
 		return nil, Stat{}, err
 	}
 	st, err := statFromFile(f)
+	if err == nil && fs.hasDenylist && st.IsDir() {
+		err = fs.checkIgnoredEntry(p, true)
+	}
 	if err != nil {
 		_ = f.Close()
 		return nil, Stat{}, err
 	}
 	return f, st, nil
+}
+
+func (fs *Filesystem) openVisible(p string) (ufs.File, error) {
+	if !fs.hasDenylist {
+		return fs.unixFS.Open(p)
+	}
+	if err := fs.IsIgnored(p); err != nil {
+		return nil, err
+	}
+	dirfd, name, closeFd, err := fs.unixFS.SafePathNoFollow(p)
+	defer closeFd()
+	if err != nil {
+		return nil, err
+	}
+	return fs.unixFS.OpenFileat(dirfd, name, ufs.O_RDONLY, 0)
 }
 
 func (fs *Filesystem) UnixFS() *ufs.UnixFS {
@@ -107,7 +160,22 @@ func (fs *Filesystem) UnixFS() *ufs.UnixFS {
 // already. If  it is present, the file is opened using the defaults which will truncate
 // the contents. The opened file is then returned to the caller.
 func (fs *Filesystem) Touch(p string, flag int) (ufs.File, error) {
-	file, _, err := fs.openForWrite(p, flag&^ufs.O_TRUNC, 0o644)
+	return fs.touch(p, flag, fs.unixFS.Touch)
+}
+
+// TouchAllowed opens a writable file for a user subject to the egg denylist.
+func (fs *Filesystem) TouchAllowed(p string, flag int) (ufs.File, error) {
+	if !fs.hasDenylist {
+		return fs.Touch(p, flag)
+	}
+	if err := fs.IsIgnored(p); err != nil {
+		return nil, err
+	}
+	return fs.touch(p, flag, fs.unixFS.TouchNoFollow)
+}
+
+func (fs *Filesystem) touch(p string, flag int, open func(string, int, ufs.FileMode) (ufs.File, error)) (ufs.File, error) {
+	file, _, err := openForWrite(open, p, flag&^ufs.O_TRUNC, 0o644)
 	if err != nil {
 		return nil, err
 	}
@@ -128,7 +196,11 @@ func (fs *Filesystem) Touch(p string, flag int) (ufs.File, error) {
 // for example to a symlink, between being checked and being opened. If flag
 // includes O_TRUNC the file is truncated after its size is read.
 func (fs *Filesystem) openForWrite(p string, flag int, mode ufs.FileMode) (ufs.File, int64, error) {
-	file, err := fs.unixFS.Touch(p, flag&^ufs.O_TRUNC, mode)
+	return openForWrite(fs.unixFS.Touch, p, flag, mode)
+}
+
+func openForWrite(open func(string, int, ufs.FileMode) (ufs.File, error), p string, flag int, mode ufs.FileMode) (ufs.File, int64, error) {
+	file, err := open(p, flag&^ufs.O_TRUNC, mode)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -282,7 +354,59 @@ func (fs *Filesystem) WriteFrom(p string, r io.Reader) (int64, error) {
 // CreateDirectory creates a new directory (name) at a specified path (p) for
 // the server.
 func (fs *Filesystem) CreateDirectory(name string, p string) error {
-	return fs.mkdirAll(filepath.Join(p, name), 0o755)
+	target := filepath.Join(p, name)
+	if !fs.hasDenylist {
+		return fs.mkdirAll(target, 0o755)
+	}
+	if err := fs.checkIgnoredEntry(target, true); err != nil {
+		return err
+	}
+	return fs.mkdirAllowed(target)
+}
+
+// mkdirAllowed creates each missing directory relative to an open, non-symlink
+// parent and assigns ownership on the new directory descriptor.
+func (fs *Filesystem) mkdirAllowed(path string) error {
+	relative, err := fs.canonicalRelativePath(path)
+	if err != nil || relative == "." {
+		return err
+	}
+	dir, err := fs.unixFS.Open(".")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = dir.Close() }()
+
+	var current string
+	for name := range strings.SplitSeq(relative, "/") {
+		current = filepath.Join(current, name)
+		dirfd := int(dir.Fd())
+		next, err := fs.unixFS.OpenFileat(dirfd, name, ufs.O_DIRECTORY|ufs.O_RDONLY, 0)
+		created := false
+		if errors.Is(err, ufs.ErrNotExist) {
+			if err := fs.checkIgnoredEntry(current, true); err != nil {
+				return err
+			}
+			mkdirErr := fs.unixFS.Mkdirat(dirfd, name, 0o755)
+			if mkdirErr != nil && !errors.Is(mkdirErr, ufs.ErrExist) {
+				return mkdirErr
+			}
+			created = mkdirErr == nil
+			next, err = fs.unixFS.OpenFileat(dirfd, name, ufs.O_DIRECTORY|ufs.O_RDONLY, 0)
+		}
+		if err != nil {
+			return err
+		}
+		_ = dir.Close()
+		dir = next
+		if created && !fs.isTest {
+			user := config.Get().System.User
+			if err := unix.Fchown(int(dir.Fd()), user.Uid, user.Gid); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // pendingDirs walks up from p and returns every path component that does not
@@ -338,7 +462,24 @@ func (fs *Filesystem) Rename(oldpath, newpath string) error {
 	if fs.walking {
 		fs.walkMutation = true
 	}
-	return fs.unixFS.Rename(oldpath, newpath)
+	if !fs.hasDenylist {
+		return fs.unixFS.Rename(oldpath, newpath)
+	}
+	if err := fs.checkRenameTree(oldpath, newpath); err != nil {
+		return err
+	}
+	if err := fs.unixFS.RenameNoFollow(oldpath, newpath); err != nil {
+		return err
+	}
+
+	// The game server can change the tree without holding fs.mu.
+	if err := fs.checkRenameTree(newpath, oldpath); err != nil {
+		if rollbackErr := fs.unixFS.RenameNoFollow(newpath, oldpath); rollbackErr != nil {
+			return fmt.Errorf("check renamed tree: %w (rollback failed: %w)", err, rollbackErr)
+		}
+		return err
+	}
+	return nil
 }
 
 func (fs *Filesystem) Symlink(oldpath, newpath string) error {
@@ -404,7 +545,22 @@ func (fs *Filesystem) Chown(p string) error {
 }
 
 func (fs *Filesystem) Chmod(path string, mode ufs.FileMode) error {
-	return fs.unixFS.Chmod(path, mode)
+	if !fs.hasDenylist {
+		return fs.unixFS.Chmod(path, mode)
+	}
+	dirfd, name, closeFd, err := fs.unixFS.SafePathNoFollow(path)
+	defer closeFd()
+	if err != nil {
+		return err
+	}
+	info, err := fs.unixFS.Lstatat(dirfd, name)
+	if err != nil {
+		return err
+	}
+	if err := fs.checkIgnoredEntry(path, info.IsDir()); err != nil {
+		return err
+	}
+	return fs.unixFS.Chmodat(dirfd, name, mode)
 }
 
 // Begin looping up to 50 times to try and create a unique copy file name. This will take
@@ -568,6 +724,9 @@ func (fs *Filesystem) Delete(p string) error {
 	if fs.walking {
 		fs.walkMutation = true
 	}
+	if fs.hasDenylist {
+		return fs.unixFS.RemoveAllChecked(p, fs.checkIgnoredEntry)
+	}
 	return fs.unixFS.RemoveAll(p)
 }
 
@@ -601,51 +760,8 @@ func (fs *Filesystem) Delete(p string) error {
 // ListDirectory lists the contents of a given directory and returns stat
 // information about each file and folder within it.
 func (fs *Filesystem) ListDirectory(p string) ([]Stat, error) {
-	// Read entries from the path on the filesystem, using the mapped reader, so
-	// we can map the DirEntry slice into a Stat slice with mimetype information.
-	out, err := ufs.ReadDirMap(fs.unixFS.UnixFS, p, func(e ufs.DirEntry) (Stat, error) {
-		info, err := e.Info()
-		if err != nil {
-			return Stat{}, err
-		}
-
-		mt := "application/octet-stream"
-		if e.Type().IsDir() {
-			mt = "inode/directory"
-		} else if info.Size() == 0 {
-			// Sniffer reports empty buffers as text/plain; use ext so 0-byte .mca/.nbt aren't "editable".
-			if extMime := mime.TypeByExtension(filepath.Ext(e.Name())); extMime != "" {
-				mt = extMime
-			}
-		} else {
-			// Detect MIME type for files by opening and reading first 512 bytes
-			// NOTE: This is used by the frontend for determining if a file can be edited and
-			// should not be removed! - ellie
-			filePath := filepath.Join(p, e.Name())
-			if f, err := fs.unixFS.Open(filePath); err == nil {
-				if detected, err := mimetype.DetectReader(f); err == nil {
-					mt = detected.String()
-				}
-				f.Close()
-			}
-		}
-		return Stat{FileInfo: info, Mimetype: mt}, nil
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	// Sort: dirs first, then name
-	slices.SortFunc(out, func(a, b Stat) int {
-		if a.IsDir() != b.IsDir() {
-			if a.IsDir() {
-				return -1
-			}
-			return 1
-		}
-		return strings.Compare(a.Name(), b.Name())
-	})
-	return out, nil
+	stats, _, err := fs.ListDirectoryPaged(context.Background(), p, 0, math.MaxInt)
+	return stats, err
 }
 
 func (fs *Filesystem) ListDirectoryPaged(ctx context.Context, p string, offset, limit int) ([]Stat, int, error) {
@@ -657,63 +773,55 @@ func (fs *Filesystem) ListDirectoryPaged(ctx context.Context, p string, offset, 
 		return []Stat{}, 0, nil
 	}
 
-	entries, err := fs.unixFS.ReadDir(p)
-	if err != nil {
-		return nil, 0, err
-	}
-	total := len(entries)
-	if offset >= total {
-		return []Stat{}, total, nil
-	}
+	var out []Stat
+	var total int
+	err := fs.withVisibleDirectoryEntries(p, func(dirfd int, entries []ufs.DirEntry) error {
+		total = len(entries)
+		if offset >= total {
+			out = []Stat{}
+			return nil
+		}
 
-	// Sort dirs first, then name
-	slices.SortFunc(entries, func(a, b ufs.DirEntry) int {
-		if a.Type().IsDir() != b.Type().IsDir() {
-			if a.Type().IsDir() {
-				return -1
+		slices.SortFunc(entries, func(a, b ufs.DirEntry) int {
+			if a.IsDir() != b.IsDir() {
+				if a.IsDir() {
+					return -1
+				}
+				return 1
 			}
-			return 1
-		}
-		return strings.Compare(a.Name(), b.Name())
-	})
+			return strings.Compare(a.Name(), b.Name())
+		})
 
-	end := offset + limit
-	if end > total {
-		end = total
-	}
-
-	out := make([]Stat, 0, end-offset)
-	for _, e := range entries[offset:end] {
-		select {
-		case <-ctx.Done():
-			return nil, 0, ctx.Err()
-		default:
-		}
-		info, err := e.Info()
-		if err != nil {
-			return nil, 0, err
-		}
-		mt := "application/octet-stream"
-		if e.Type().IsDir() {
-			mt = "inode/directory"
-		} else if info.Size() == 0 {
-			// See ListDirectory above for why empty files need the extension fallback.
-			if extMime := mime.TypeByExtension(filepath.Ext(e.Name())); extMime != "" {
-				mt = extMime
+		end := offset + min(limit, total-offset)
+		out = make([]Stat, 0, end-offset)
+		for _, entry := range entries[offset:end] {
+			if err := ctx.Err(); err != nil {
+				return err
 			}
-		} else {
-			// Detect MIME type for files by opening and reading first 512 bytes
-			// NOTE: This is used by the frontend for determining if a file can be edited and
-			// should not be removed! - ellie
-			filePath := filepath.Join(p, e.Name())
-			if f, err := fs.unixFS.Open(filePath); err == nil {
-				if detected, err := mimetype.DetectReader(f); err == nil {
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			mt := "application/octet-stream"
+			if entry.IsDir() {
+				mt = "inode/directory"
+			} else if info.Size() == 0 {
+				// Keep empty files with binary extensions out of text editors.
+				if extMime := mime.TypeByExtension(filepath.Ext(entry.Name())); extMime != "" {
+					mt = extMime
+				}
+			} else if file, err := fs.unixFS.OpenFileat(dirfd, entry.Name(), ufs.O_RDONLY, 0); err == nil {
+				if detected, err := mimetype.DetectReader(file); err == nil {
 					mt = detected.String()
 				}
-				f.Close()
+				_ = file.Close()
 			}
+			out = append(out, Stat{FileInfo: info, Mimetype: mt})
 		}
-		out = append(out, Stat{FileInfo: info, Mimetype: mt})
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
 	}
 	return out, total, nil
 }

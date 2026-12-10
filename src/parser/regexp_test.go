@@ -38,11 +38,15 @@ func TestPropertiesReferencesRemainLiteral(t *testing.T) {
 	t.Setenv("ELYTRA_PARSER_TEST_SECRET", "private-daemon-value")
 	content := "base=" + strings.Repeat("x", 1024*1024) + "\nexpanded=" + strings.Repeat("${base}", 65) + "\nsecret=${ELYTRA_PARSER_TEST_SECRET}\n"
 	f := configurationTestFile(t, content)
-	cf := ConfigurationFile{Replace: []ConfigurationFileReplacement{stringReplacement("normal", "", "new")}}
+	cf := ConfigurationFile{Replace: []ConfigurationFileReplacement{
+		stringReplacement("normal", "", "new"),
+		stringReplacement("replacement", "", "${ELYTRA_PARSER_TEST_SECRET}"),
+	}}
 	require.NoError(t, cf.parsePropertiesFile(f))
 	got := configurationContents(t, f)
 	require.Contains(t, got, "expanded="+strings.Repeat("${base}", 65))
 	require.Contains(t, got, "secret=${ELYTRA_PARSER_TEST_SECRET}")
+	require.Contains(t, got, "replacement=${ELYTRA_PARSER_TEST_SECRET}")
 	require.NotContains(t, got, "private-daemon-value")
 	require.Contains(t, got, "normal=new")
 }

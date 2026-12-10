@@ -10,6 +10,7 @@ type FilePayload struct {
 
 	FilePath   string `json:"file_path"`
 	ServerUuid string `json:"server_uuid"`
+	UserUuid   string `json:"user_uuid"`
 	UniqueId   string `json:"unique_id"`
 }
 
@@ -23,5 +24,5 @@ func (p *FilePayload) GetPayload() *jwt.Payload {
 // return false. This allows us to use this JWT as a one-time token that
 // validates all of the request.
 func (p *FilePayload) IsUniqueRequest() bool {
-	return getTokenStore().IsValidToken(p.UniqueId)
+	return getTokenStore().IsValidToken(p.UniqueId, p.ExpirationTime)
 }

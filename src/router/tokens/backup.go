@@ -9,6 +9,7 @@ type BackupPayload struct {
 	Scoped
 
 	ServerUuid     string `json:"server_uuid"`
+	UserUuid       string `json:"user_uuid"`
 	BackupUuid     string `json:"backup_uuid"`
 	SnapshotId     string `json:"snapshot_id,omitempty"`
 	UniqueId       string `json:"unique_id"`
@@ -26,5 +27,5 @@ func (p *BackupPayload) GetPayload() *jwt.Payload {
 // return false. This allows us to use this JWT as a one-time token that
 // validates all of the request.
 func (p *BackupPayload) IsUniqueRequest() bool {
-	return getTokenStore().IsValidToken(p.UniqueId)
+	return getTokenStore().IsValidToken(p.UniqueId, p.ExpirationTime)
 }

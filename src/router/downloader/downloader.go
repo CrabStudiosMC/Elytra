@@ -122,6 +122,8 @@ const (
 	ErrInternalResolution = errors.Sentinel("downloader: destination resolves to internal network location")
 	ErrInvalidIPAddress   = errors.Sentinel("downloader: invalid IP address")
 	ErrDownloadFailed     = errors.Sentinel("downloader: download request failed")
+	ErrDownloadLimit      = errors.Sentinel("downloader: simultaneous download limit reached")
+	maxServerDownloads    = 3
 )
 
 type Counter struct {
@@ -156,9 +158,8 @@ type Download struct {
 	acquireFilesystem func(context.Context) (*filesystem.Filesystem, func(), error)
 }
 
-// New starts a new tracked download which allows for cancellation later on by calling
-// the Downloader.Cancel function.
-func New(s *server.Server, r DownloadRequest) *Download {
+// New registers a download if the server has an available slot.
+func New(s *server.Server, r DownloadRequest) (*Download, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Hour*12)
 	dl := Download{
 		Identifier: uuid.Must(uuid.NewRandom()).String(),
@@ -174,8 +175,11 @@ func New(s *server.Server, r DownloadRequest) *Download {
 			return lease.Filesystem(), lease.Release, nil
 		},
 	}
-	instance.track(&dl)
-	return &dl
+	if err := instance.track(&dl); err != nil {
+		cancel()
+		return nil, err
+	}
+	return &dl, nil
 }
 
 // ByServer returns all the tracked downloads for a given server instance.
@@ -362,17 +366,16 @@ type Downloader struct {
 }
 
 // track tracks a download in the internal cache for this instance.
-func (d *Downloader) track(dl *Download) {
+func (d *Downloader) track(dl *Download) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	sid := dl.server.ID()
-	if _, ok := d.downloadCache[dl.Identifier]; !ok {
-		d.downloadCache[dl.Identifier] = dl
-		if _, ok := d.serverCache[sid]; !ok {
-			d.serverCache[sid] = []string{}
-		}
-		d.serverCache[sid] = append(d.serverCache[sid], dl.Identifier)
+	if len(d.serverCache[sid]) >= maxServerDownloads {
+		return ErrDownloadLimit
 	}
+	d.downloadCache[dl.Identifier] = dl
+	d.serverCache[sid] = append(d.serverCache[sid], dl.Identifier)
+	return nil
 }
 
 // find finds a given download entry using the provided ID and returns it.
@@ -402,7 +405,11 @@ func (d *Downloader) remove(dlID string) {
 				out = append(out, k)
 			}
 		}
-		d.serverCache[sID] = out
+		if len(out) == 0 {
+			delete(d.serverCache, sID)
+		} else {
+			d.serverCache[sID] = out
+		}
 	}
 }
 

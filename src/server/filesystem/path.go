@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"emperror.dev/errors"
+	"github.com/pyrohost/elytra/src/internal/ufs"
 )
 
 // Checks if the given file or path is in the server's file denylist. If so, an Error
@@ -33,6 +34,44 @@ func (fs *Filesystem) IsIgnored(paths ...string) error {
 		}
 	}
 	return nil
+}
+
+func (fs *Filesystem) checkIgnoredEntry(p string, isDir bool) error {
+	if isDir {
+		p += "/"
+	}
+	return fs.IsIgnored(p)
+}
+
+// checkRenameTree checks every entry at both its current and future path.
+func (fs *Filesystem) checkRenameTree(from, to string) error {
+	source, err := fs.canonicalRelativePath(from)
+	if err != nil {
+		return err
+	}
+	destination, err := fs.canonicalRelativePath(to)
+	if err != nil {
+		return err
+	}
+	if source == "." || destination == "." {
+		return ufs.ErrBadPathResolution
+	}
+
+	dirfd, name, closeFd, err := fs.unixFS.SafePathNoFollow(source)
+	defer closeFd()
+	if err != nil {
+		return err
+	}
+
+	return fs.unixFS.WalkDirat(dirfd, name, func(_ int, _ string, relative string, entry ufs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := fs.checkIgnoredEntry(filepath.Join(source, relative), entry.IsDir()); err != nil {
+			return err
+		}
+		return fs.checkIgnoredEntry(filepath.Join(destination, relative), entry.IsDir())
+	})
 }
 
 // canonicalRelativePath cleans the provided path and returns it relative to the

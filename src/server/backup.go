@@ -37,9 +37,9 @@ func (s *Server) notifyPanelOfBackup(uuid string, ad *backup.ArchiveDetails, suc
 	return nil
 }
 
-// Get all of the ignored files for a server based on its .pteroignore file in the root.
-func (s *Server) getServerwideIgnoredFiles() (string, error) {
-	f, st, err := s.Filesystem().File(".pteroignore")
+// GetServerwideIgnoredFiles reads the server's optional .pteroignore file.
+func (s *Server) GetServerwideIgnoredFiles() (string, error) {
+	f, err := s.Filesystem().UnixFS().Open(".pteroignore")
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", nil
@@ -47,31 +47,58 @@ func (s *Server) getServerwideIgnoredFiles() (string, error) {
 		return "", err
 	}
 	defer f.Close()
-	if st.Mode()&os.ModeSymlink != 0 || st.Size() > 32*1024 {
-		// Don't read a symlinked ignore file, or a file larger than 32KiB in size.
-		return "", nil
-	}
-	b, err := io.ReadAll(f)
+
+	st, err := f.Stat()
 	if err != nil {
 		return "", err
 	}
+	if !st.Mode().IsRegular() {
+		return "", errors.New(".pteroignore must be a regular file")
+	}
+
+	// Bound the actual read even if the file grows while it is open.
+	b, err := io.ReadAll(io.LimitReader(f, serverfs.MaxIgnoreLength+1))
+	if err != nil {
+		return "", err
+	}
+	if len(b) > serverfs.MaxIgnoreLength {
+		return "", fmt.Errorf(".pteroignore may not be larger than %d KiB", serverfs.MaxIgnoreLength/1024)
+	}
 	return string(b), nil
+}
+
+// BackupIgnorePatterns resolves and validates exclusions before a backup can
+// create a snapshot. Explicit exclusions take precedence over .pteroignore.
+func (s *Server) BackupIgnorePatterns(ctx context.Context, ignored string) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if ignored == "" {
+		var err error
+		ignored, err = s.GetServerwideIgnoredFiles()
+		if err != nil {
+			return "", errors.Wrap(err, "failed to read server-wide backup exclusions")
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if err := serverfs.ValidateIgnore(ignored); err != nil {
+		return "", err
+	}
+	return ignored, nil
 }
 
 // Backup performs a server backup and then emits the event over the server
 // websocket. We let the actual backup system handle notifying the panel of the
 // status, but that won't emit a websocket event.
 func (s *Server) Backup(b backup.BackupInterface) error {
-	ignored := b.Ignored()
-	if b.Ignored() == "" {
-		if i, err := s.getServerwideIgnoredFiles(); err != nil {
-			log.WithField("server", s.ID()).WithField("error", err).Warn("failed to get server-wide ignored files")
-		} else {
-			ignored = i
-		}
+	ctx := s.Context()
+	ignored, err := s.BackupIgnorePatterns(ctx, b.Ignored())
+	var ad *backup.ArchiveDetails
+	if err == nil {
+		ad, err = b.Generate(ctx, s.Filesystem(), ignored)
 	}
-
-	ad, err := b.Generate(s.Context(), s.Filesystem(), ignored)
 	if err != nil {
 		if err := s.notifyPanelOfBackup(b.Identifier(), &backup.ArchiveDetails{}, false); err != nil {
 			s.Log().WithFields(log.Fields{
@@ -550,9 +577,4 @@ func (s *Server) prepareDurableRestoreStage(stage string, denylist []string) err
 // NotifyPanelOfBackup is a public wrapper for notifyPanelOfBackup
 func (s *Server) NotifyPanelOfBackup(uuid string, ad *backup.ArchiveDetails, successful bool) error {
 	return s.notifyPanelOfBackup(uuid, ad, successful)
-}
-
-// GetServerwideIgnoredFiles is a public wrapper for getServerwideIgnoredFiles
-func (s *Server) GetServerwideIgnoredFiles() (string, error) {
-	return s.getServerwideIgnoredFiles()
 }

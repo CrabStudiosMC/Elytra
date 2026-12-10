@@ -112,11 +112,8 @@ func TestFileSearchContentOpenDoesNotBlockOnFifoSwap(t *testing.T) {
 	}()
 	select {
 	case result := <-opened:
-		require.NoError(t, result.err)
-		defer result.file.Close()
-		info, err := result.file.Stat()
-		require.NoError(t, err)
-		require.False(t, info.Mode().IsRegular(), "the post-open type check must reject the swapped FIFO")
+		require.ErrorIs(t, result.err, ufs.ErrNotRegular)
+		require.Nil(t, result.file)
 	case <-time.After(2 * time.Second):
 		// Unblock a regressed blocking open so the test can fail cleanly.
 		writer, err := os.OpenFile(filepath.Join(root, "config.txt"), os.O_WRONLY|unix.O_NONBLOCK, 0o600)

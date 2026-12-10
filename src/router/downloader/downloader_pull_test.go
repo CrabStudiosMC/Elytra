@@ -76,7 +76,9 @@ func TestDownloadAcceptsGzipEncodedResponses(t *testing.T) {
 
 	u, err := url.Parse(origin.URL + "/payload.bin")
 	require.NoError(t, err)
-	require.NoError(t, New(s, DownloadRequest{Directory: "/", URL: u, FileName: "payload.bin"}).Execute())
+	dl, createErr := New(s, DownloadRequest{Directory: "/", URL: u, FileName: "payload.bin"})
+	require.NoError(t, createErr)
+	require.NoError(t, dl.Execute())
 
 	got, err := os.ReadFile(filepath.Join(s.Filesystem().Path(), "payload.bin"))
 	require.NoError(t, err)
@@ -107,7 +109,9 @@ func TestDownloadFilenameFromHeaderIsSavedInRequestedDirectory(t *testing.T) {
 
 			u, err := url.Parse(origin.URL + "/file")
 			require.NoError(t, err)
-			require.NoError(t, New(s, DownloadRequest{Directory: tt.directory, URL: u, FileName: "file", UseHeader: true}).Execute())
+			dl, createErr := New(s, DownloadRequest{Directory: tt.directory, URL: u, FileName: "file", UseHeader: true})
+			require.NoError(t, createErr)
+			require.NoError(t, dl.Execute())
 
 			root := s.Filesystem().Path()
 			require.FileExists(t, filepath.Join(root, tt.want))
@@ -127,7 +131,9 @@ func TestDownloadConnectionFailureIsDownloadError(t *testing.T) {
 
 	u, err := url.Parse("http://" + addr + "/file")
 	require.NoError(t, err)
-	err = New(s, DownloadRequest{Directory: "/", URL: u, FileName: "file"}).Execute()
+	dl, createErr := New(s, DownloadRequest{Directory: "/", URL: u, FileName: "file"})
+	require.NoError(t, createErr)
+	err = dl.Execute()
 	require.Error(t, err)
 	require.True(t, IsDownloadError(err), "got %v", err)
 	require.ErrorIs(t, err, ErrDownloadFailed)
@@ -147,7 +153,9 @@ func TestDownloadHonoursFileDenylist(t *testing.T) {
 			t.Cleanup(origin.Close)
 			u, err := url.Parse(origin.URL + "/file")
 			require.NoError(t, err)
-			err = New(s, DownloadRequest{Directory: "/", URL: u, FileName: "protected.txt", UseHeader: useHeader}).Execute()
+			dl, createErr := New(s, DownloadRequest{Directory: "/", URL: u, FileName: "protected.txt", UseHeader: useHeader})
+			require.NoError(t, createErr)
+			err = dl.Execute()
 			require.True(t, filesystem.IsErrorCode(err, filesystem.ErrCodeDenylistFile), "got %v", err)
 			require.NoFileExists(t, filepath.Join(s.Filesystem().Path(), "protected.txt"))
 		})
@@ -158,4 +166,33 @@ func TestDownloadTransportDoesNotUseProxy(t *testing.T) {
 	transport, ok := client.Transport.(*http.Transport)
 	require.True(t, ok)
 	require.Nil(t, transport.Proxy)
+}
+
+func TestDownloadLimitReleasesSlots(t *testing.T) {
+	s := newPullTestServer(t)
+	downloads := make([]*Download, 0, maxServerDownloads)
+	for range maxServerDownloads {
+		dl, err := New(s, DownloadRequest{})
+		require.NoError(t, err)
+		t.Cleanup(dl.Cancel)
+		downloads = append(downloads, dl)
+	}
+
+	_, err := New(s, DownloadRequest{})
+	require.ErrorIs(t, err, ErrDownloadLimit)
+	downloads[0].Cancel()
+
+	replacement, err := New(s, DownloadRequest{})
+	require.NoError(t, err)
+	t.Cleanup(replacement.Cancel)
+	require.Len(t, ByServer(s.ID()), maxServerDownloads)
+
+	for _, dl := range downloads {
+		dl.Cancel()
+	}
+	replacement.Cancel()
+	instance.mu.RLock()
+	_, tracked := instance.serverCache[s.ID()]
+	instance.mu.RUnlock()
+	require.False(t, tracked)
 }

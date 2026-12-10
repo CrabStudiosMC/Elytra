@@ -18,9 +18,10 @@ type TokenData interface {
 //
 // This simply returns a parsed token.
 func ParseToken(token []byte, data TokenData) error {
-	// Build the list of payload claim validators. Expiration is always validated.
+	now := time.Now()
 	validators := []jwt.Validator{
-		jwt.ExpirationTimeValidator(time.Now()),
+		jwt.ExpirationTimeValidator(now),
+		jwt.NotBeforeValidator(now),
 	}
 
 	// A-F2: Optionally validate the "iss" (issuer) and "aud" (audience) claims.

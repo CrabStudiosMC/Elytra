@@ -2,13 +2,14 @@ package sftp
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/apex/log"
 	pkgsftp "github.com/pkg/sftp"
@@ -144,46 +145,49 @@ func TestSFTPHandleRejectsWritesDuringProtectedState(t *testing.T) {
 	}
 }
 
-func TestHandlerRejectsMalformedSetstatAttributes(t *testing.T) {
+func TestSetstatMode(t *testing.T) {
 	h, root, _ := newHandlerTest(t, 0)
-	require.NoError(t, os.WriteFile(filepath.Join(root, "file.txt"), nil, 0o600))
-	request := pkgsftp.NewRequest("Setstat", "file.txt")
-	request.Flags = 1 // SSH_FILEXFER_ATTR_SIZE, missing its required payload.
-	require.ErrorIs(t, h.Filecmd(request), pkgsftp.ErrSSHFxBadMessage)
-	request.Flags = sftpAttributeExtended
-	request.Attrs = make([]byte, 4)
-	binary.BigEndian.PutUint32(request.Attrs, ^uint32(0))
-	require.ErrorIs(t, h.Filecmd(request), pkgsftp.ErrSSHFxBadMessage)
-	info, err := os.Stat(filepath.Join(root, "file.txt"))
-	require.NoError(t, err)
-	require.EqualValues(t, 0o600, info.Mode().Perm())
+	path := filepath.Join(root, "file.txt")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
 
-	request.Flags = 4 // SSH_FILEXFER_ATTR_PERMISSIONS
-	binary.BigEndian.PutUint32(request.Attrs, 0o640)
-	require.ErrorIs(t, h.Filecmd(request), pkgsftp.ErrSSHFxOk)
-	info, err = os.Stat(filepath.Join(root, "file.txt"))
+	clientConn, serverConn := net.Pipe()
+	t.Cleanup(func() {
+		_ = clientConn.Close()
+		_ = serverConn.Close()
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	require.NoError(t, clientConn.SetDeadline(deadline))
+	require.NoError(t, serverConn.SetDeadline(deadline))
+
+	requestServer := pkgsftp.NewRequestServer(serverConn, h.Handlers())
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		_ = requestServer.Serve()
+	}()
+	t.Cleanup(func() {
+		_ = requestServer.Close()
+		<-finished
+	})
+
+	client, err := pkgsftp.NewClientPipe(clientConn, clientConn)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+
+	require.NoError(t, client.Chmod("file.txt", 0o640))
+	info, err := os.Stat(path)
 	require.NoError(t, err)
 	require.EqualValues(t, 0o640, info.Mode().Perm())
-}
 
-func TestSetstatMode(t *testing.T) {
-	for _, test := range []struct {
-		name     string
-		mode     uint32
-		expected os.FileMode
-	}{
-		{"file permissions", 0o600, 0o600},
-		{"default permissions", 0o000, 0o644},
-		{"directory permissions", 0o040700, 0o755},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			request := pkgsftp.NewRequest("Setstat", "file.txt")
-			request.Flags = 4 // SSH_FILEXFER_ATTR_PERMISSIONS
-			request.Attrs = make([]byte, 4)
-			binary.BigEndian.PutUint32(request.Attrs, test.mode)
-			mode, err := setstatMode(request)
-			require.NoError(t, err)
-			require.Equal(t, test.expected, mode)
-		})
-	}
+	var status *pkgsftp.StatusError
+	require.ErrorAs(t, client.SetExtendedData("file.txt", nil), &status)
+	require.Equal(t, pkgsftp.ErrSSHFxBadMessage, status.FxCode())
+	info, err = os.Stat(path)
+	require.NoError(t, err)
+	require.EqualValues(t, 0o640, info.Mode().Perm())
+
+	require.NoError(t, client.Chmod("file.txt", 0))
+	info, err = os.Stat(path)
+	require.NoError(t, err)
+	require.EqualValues(t, 0o644, info.Mode().Perm())
 }

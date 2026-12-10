@@ -67,8 +67,12 @@ func TestSignedUploadDoesNotHoldFilesystemGateWhileParsingMultipart(t *testing.T
 	defer srv.Filesystem().UnixFS().Close()
 	manager.Add(srv)
 
+	now := time.Now().Add(2 * time.Second)
 	payload := tokens.UploadPayload{
-		Payload:    jwt.Payload{ExpirationTime: jwt.NumericDate(time.Now().Add(time.Hour))},
+		Payload: jwt.Payload{
+			IssuedAt:       jwt.NumericDate(now),
+			ExpirationTime: jwt.NumericDate(now.Add(time.Hour)),
+		},
 		Scoped:     tokens.Scoped{Scope: string(tokens.FileUpload)},
 		ServerUuid: serverID,
 		UserUuid:   uuid.NewString(),

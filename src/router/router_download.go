@@ -61,7 +61,8 @@ func serveDownloadBackup(c *gin.Context, policy *backupDownloadPolicy, method ba
 	// Validate immutable token claims before consuming the one-time identifier.
 	// A token accidentally sent to the other download route can therefore still
 	// be retried at its correctly scoped URL.
-	if _, ok := manager.Get(token.ServerUuid); !ok || !token.HasScope(method.requiredScope()) {
+	if _, ok := manager.Get(token.ServerUuid); !ok || !token.HasScope(method.requiredScope()) ||
+		tokens.SignedUserTokenDenylisted(token.ServerUuid, token.UserUuid, token.IssuedAt) {
 		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
 			"error": "The requested resource was not found on this server.",
 		})
@@ -384,7 +385,8 @@ func getDownloadFile(c *gin.Context) {
 	}
 
 	s, ok := manager.Get(token.ServerUuid)
-	if !ok || !token.IsUniqueRequest() || !token.HasScope(tokens.FileDownload) {
+	if !ok || !token.HasScope(tokens.FileDownload) ||
+		tokens.SignedUserTokenDenylisted(token.ServerUuid, token.UserUuid, token.IssuedAt) || !token.IsUniqueRequest() {
 		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
 			"error": "The requested resource was not found on this server.",
 		})
@@ -401,6 +403,10 @@ func getDownloadFile(c *gin.Context) {
 	}
 	defer filesystemLease.Release()
 	fsys := filesystemLease.Filesystem()
+	if err := fsys.IsIgnored(token.FilePath); err != nil {
+		middleware.CaptureAndAbort(c, err)
+		return
+	}
 
 	f, st, err := fsys.File(token.FilePath)
 	if err != nil {

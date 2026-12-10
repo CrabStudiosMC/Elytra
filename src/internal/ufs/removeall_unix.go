@@ -14,11 +14,15 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 
 	"golang.org/x/sys/unix"
 )
 
+type removalCheck func(path string, isDir bool) error
+
 type unixFS interface {
+	Lstatat(dirfd int, name string) (FileInfo, error)
 	Open(name string) (File, error)
 	Remove(name string) error
 	unlinkat(dirfd int, path string, flags int) error
@@ -61,7 +65,7 @@ func removeAll(fs unixFS, path string) error {
 	}
 	defer parent.Close()
 
-	if err := removeAllFrom(fs, parent, base); err != nil {
+	if err := removeAllFrom(fs, int(parent.Fd()), base, "", nil); err != nil {
 		if pathErr, ok := err.(*PathError); ok {
 			pathErr.Path = parentDir + string(os.PathSeparator) + pathErr.Path
 			err = convertErrorType(pathErr)
@@ -98,7 +102,7 @@ func removeContents(fs unixFS, path string) error {
 	}
 	defer parent.Close()
 
-	if err := removeContentsFrom(fs, parent, base); err != nil {
+	if err := removeContentsFrom(fs, int(parent.Fd()), base, "", nil); err != nil {
 		if pathErr, ok := err.(*PathError); ok {
 			pathErr.Path = parentDir + string(os.PathSeparator) + pathErr.Path
 			err = convertErrorType(pathErr)
@@ -110,11 +114,8 @@ func removeContents(fs unixFS, path string) error {
 	return nil
 }
 
-// removeContentsFrom recursively removes all descendants of parent without
-// removing parent itself. Parent must be a directory.
-func removeContentsFrom(fs unixFS, parent File, base string) error {
-	parentFd := int(parent.Fd())
-
+// removeContentsFrom removes descendants of base without removing base itself.
+func removeContentsFrom(fs unixFS, parentFd int, base, path string, check removalCheck) error {
 	var recurseErr error
 	for {
 		const reqSize = 1024
@@ -145,7 +146,11 @@ func removeContentsFrom(fs unixFS, parent File, base string) error {
 
 			respSize = len(names)
 			for _, name := range names {
-				err := removeAllFrom(fs, file, name)
+				var childPath string
+				if check != nil {
+					childPath = filepath.Join(path, name)
+				}
+				err := removeAllFrom(fs, int(file.Fd()), name, childPath, check)
 				if err != nil {
 					if pathErr, ok := err.(*PathError); ok {
 						pathErr.Path = base + string(os.PathSeparator) + pathErr.Path
@@ -180,8 +185,22 @@ func removeContentsFrom(fs unixFS, parent File, base string) error {
 	return recurseErr
 }
 
-func removeAllFrom(fs unixFS, parent File, base string) error {
-	parentFd := int(parent.Fd())
+func removeAllFrom(fs unixFS, parentFd int, base, path string, check removalCheck) error {
+	if check != nil {
+		info, err := fs.Lstatat(parentFd, base)
+		if errors.Is(err, ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := check(path, info.IsDir()); err != nil {
+			return err
+		}
+		if info.IsDir() {
+			return removeDirectoryFrom(fs, parentFd, base, path, check)
+		}
+	}
 
 	// Simple case: if Unlink (aka remove) works, we're done.
 	err := fs.unlinkat(parentFd, base, 0)
@@ -195,7 +214,7 @@ func removeAllFrom(fs unixFS, parent File, base string) error {
 	// the parent directory, but this entry might still be a directory
 	// whose contents need to be removed.
 	// Otherwise, just return the error.
-	if err != unix.EISDIR && err != unix.EPERM && err != unix.EACCES {
+	if check != nil || (err != unix.EISDIR && err != unix.EPERM && err != unix.EACCES) {
 		return &PathError{Op: "unlinkat", Path: base, Err: err}
 	}
 
@@ -215,13 +234,13 @@ func removeAllFrom(fs unixFS, parent File, base string) error {
 		return &PathError{Op: "unlinkat", Path: base, Err: err}
 	}
 
-	// Remove all contents will remove the contents of the directory.
-	//
-	// It was split out of this function to allow the deletion of the
-	// contents of a directory, without deleting the directory itself.
-	recurseErr := removeContentsFrom(fs, parent, base)
+	return removeDirectoryFrom(fs, parentFd, base, "", nil)
+}
 
-	// Remove the directory itself.
+func removeDirectoryFrom(fs unixFS, parentFd int, base, path string, check removalCheck) error {
+	recurseErr := removeContentsFrom(fs, parentFd, base, path, check)
+
+	// Remove the directory itself, or leave it in place if protected entries remain.
 	unlinkErr := fs.unlinkat(parentFd, base, AT_REMOVEDIR)
 	if unlinkErr == nil || errors.Is(unlinkErr, ErrNotExist) {
 		return nil

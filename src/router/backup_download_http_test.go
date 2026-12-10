@@ -420,10 +420,15 @@ func signBackupDownloadScopeTestToken(t *testing.T, secret, serverID string, sco
 	if config.Get().AuthenticationToken != secret {
 		t.Fatal("unexpected JWT signing secret")
 	}
+	now := time.Now().Add(2 * time.Second)
 	payload := tokens.BackupPayload{
-		Payload:    jwt.Payload{ExpirationTime: jwt.NumericDate(time.Now().Add(time.Hour))},
+		Payload: jwt.Payload{
+			IssuedAt:       jwt.NumericDate(now),
+			ExpirationTime: jwt.NumericDate(now.Add(time.Hour)),
+		},
 		Scoped:     tokens.Scoped{Scope: string(scope)},
 		ServerUuid: serverID,
+		UserUuid:   uuid.NewString(),
 		BackupUuid: "invalid-backup-uuid-test-sentinel",
 		UniqueId:   uuid.NewString(),
 	}

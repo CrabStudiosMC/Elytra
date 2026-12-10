@@ -4,6 +4,7 @@
 package ufs
 
 import (
+	"errors"
 	"math"
 	"sync/atomic"
 
@@ -154,6 +155,12 @@ func (fs *Quota) Remove(name string) error {
 //
 // If there is an error, it will be of type [*PathError].
 func (fs *Quota) RemoveAll(name string) error {
+	return fs.RemoveAllChecked(name, nil)
+}
+
+// RemoveAllChecked calls check with the root-relative path and type of every
+// entry before removing it. Rejected entries and their contents are preserved.
+func (fs *Quota) RemoveAllChecked(name string, check func(path string, isDir bool) error) error {
 	name, err := fs.unsafePath(name)
 	if err != nil {
 		return err
@@ -168,11 +175,19 @@ func (fs *Quota) RemoveAll(name string) error {
 			Err:  ErrBadPathResolution,
 		}
 	}
-	return fs.removeAll(name)
-}
+	if check == nil {
+		return removeAll(fs, name)
+	}
 
-func (fs *Quota) removeAll(path string) error {
-	return removeAll(fs, path)
+	dirfd, base, closeFd, err := fs.SafePathNoFollow(name)
+	defer closeFd()
+	if errors.Is(err, ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return removeAllFrom(fs, dirfd, base, name, check)
 }
 
 func (fs *Quota) unlinkat(dirfd int, name string, flags int) error {

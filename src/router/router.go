@@ -3,7 +3,6 @@ package router
 import (
 	"crypto/tls"
 	"net/http"
-	"regexp"
 	"time"
 
 	"emperror.dev/errors"
@@ -16,10 +15,6 @@ import (
 	"github.com/pyrohost/elytra/src/router/middleware"
 	wserver "github.com/pyrohost/elytra/src/server"
 )
-
-// tokenRegex matches a token query-string parameter so its value can be masked
-// out of request logs.
-var tokenRegex = regexp.MustCompile(`([?|&]token=)([^&]+)($|&)`)
 
 const (
 	// maxMultipartMemory bounds how much of a multipart/form-data request gin
@@ -121,7 +116,7 @@ func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manage
 			"status":     params.StatusCode,
 			"latency":    params.Latency,
 			"request_id": params.Keys["request_id"],
-		}).Debugf("%s %s", params.MethodColor()+params.Method+params.ResetColor(), tokenRegex.ReplaceAllString(params.Path, "$1***$3"))
+		}).Debugf("%s %s", params.MethodColor()+params.Method+params.ResetColor(), middleware.RedactedRequestURL(params.Request))
 
 		return ""
 	}))

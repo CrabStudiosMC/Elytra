@@ -42,7 +42,7 @@ func postTransfers(c *gin.Context) {
 		return
 	}
 
-	if !token.IsUniqueRequest() || !token.HasScope(tokens.ServerTransfer) {
+	if !token.HasScope(tokens.ServerTransfer) || token.Denylisted() || !token.IsUniqueRequest() {
 		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
 			"error": "The requested resource was not found on this server.",
 		})
