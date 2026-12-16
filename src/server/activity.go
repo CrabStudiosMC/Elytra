@@ -13,6 +13,7 @@ import (
 const ActivityPowerPrefix = "server:power."
 
 const (
+	ActivityCrash               = models.Event("server:crash")
 	ActivityConsoleCommand      = models.Event("server:console.command")
 	ActivitySftpWrite           = models.Event("server:sftp.write")
 	ActivitySftpCreate          = models.Event("server:sftp.create")

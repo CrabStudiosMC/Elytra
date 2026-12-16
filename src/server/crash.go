@@ -69,6 +69,8 @@ func (s *Server) handleServerCrash() error {
 		return nil
 	}
 
+	// The activity sender requires a valid IP even for system events.
+	s.SaveActivity(s.NewRequestActivity("", "127.0.0.1"), ActivityCrash, nil)
 	s.PublishConsoleOutputFromDaemon("---------- Detected server process in a crashed state! ----------")
 	s.PublishConsoleOutputFromDaemon(fmt.Sprintf("Exit code: %d", exitCode))
 	s.PublishConsoleOutputFromDaemon(fmt.Sprintf("Out of memory: %t", oomKilled))
