@@ -1,12 +1,9 @@
 package router
 
 import (
-	"bytes"
-	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -33,7 +30,7 @@ type rusticDownloadPreparerStub struct {
 	closeErr   error
 }
 
-func (s *rusticDownloadPreparerStub) PrepareDownload(context.Context) (*backup.PreparedRusticDownload, error) {
+func (s *rusticDownloadPreparerStub) PrepareDownload(context.Context, []string) (*backup.PreparedRusticDownload, error) {
 	*s.events = append(*s.events, "prepare")
 	if s.prepareErr != nil {
 		return nil, s.prepareErr
@@ -76,126 +73,6 @@ func TestBackupDownloadPreStreamFailureIsJSONNotAttachment(t *testing.T) {
 	}
 }
 
-func TestExperimentalBackupDeliverySuccessSetsStreamingHeadersWithoutLength(t *testing.T) {
-	payload := validGzipPayload(t, []byte("experimental stream"))
-	source := &experimentalBackupStreamerStub{stream: func(_ context.Context, writer io.Writer) error {
-		_, err := writer.Write(payload)
-		return err
-	}}
-	engine := experimentalBackupDeliveryTestEngine(source)
-	recorder := httptest.NewRecorder()
-	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/download", nil))
-
-	if recorder.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200: %s", recorder.Code, recorder.Body.String())
-	}
-	if !bytes.Equal(recorder.Body.Bytes(), payload) {
-		t.Fatal("successful response changed gzip bytes")
-	}
-	if got := recorder.Header().Get("Content-Type"); got != "application/gzip" {
-		t.Fatalf("Content-Type = %q", got)
-	}
-	if got := recorder.Header().Get("Content-Disposition"); got != `attachment; filename="11111111-1111-4111-8111-111111111111.tar.gz"` {
-		t.Fatalf("Content-Disposition = %q", got)
-	}
-	if got := recorder.Header().Get("Content-Length"); got != "" {
-		t.Fatalf("experimental stream advertised unknowable Content-Length %q", got)
-	}
-	if got := recorder.Header().Get("Content-Encoding"); got != "" {
-		t.Fatalf("experimental archive must not use HTTP Content-Encoding: %q", got)
-	}
-	if got := recorder.Header().Get("X-Accel-Buffering"); got != "no" {
-		t.Fatalf("X-Accel-Buffering = %q, want no", got)
-	}
-	if got := recorder.Header().Get("Accept-Ranges"); got != "none" {
-		t.Fatalf("Accept-Ranges = %q, want none", got)
-	}
-}
-
-func TestExperimentalBackupDeliveryEarlyFailureReturnsJSON(t *testing.T) {
-	sourceErr := errors.New("rustic failed during preflight")
-	source := &experimentalBackupStreamerStub{stream: func(_ context.Context, writer io.Writer) error {
-		_, err := writer.Write([]byte{0x1f, 0x8b, 0x08, 0x00})
-		if err != nil {
-			return err
-		}
-		return sourceErr
-	}}
-	engine := experimentalBackupDeliveryTestEngine(source)
-	recorder := httptest.NewRecorder()
-	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/download", nil))
-
-	if recorder.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want 500: %s", recorder.Code, recorder.Body.String())
-	}
-	if got := recorder.Header().Get("Content-Disposition"); got != "" {
-		t.Fatalf("early failure retained attachment header %q", got)
-	}
-	if got := recorder.Header().Get("Content-Type"); !strings.HasPrefix(got, "application/json") {
-		t.Fatalf("Content-Type = %q, want JSON", got)
-	}
-	if !strings.Contains(recorder.Body.String(), `"error"`) {
-		t.Fatalf("early failure body is not JSON error: %s", recorder.Body.String())
-	}
-}
-
-func TestExperimentalBackupDeliveryLateFailureAbortsTransport(t *testing.T) {
-	sourceErr := errors.New("rustic failed after preflight")
-	payload := bytes.Repeat([]byte{0xaa}, experimentalBackupDownloadPreflightBytes+1)
-	payload[0], payload[1] = 0x1f, 0x8b
-	source := &experimentalBackupStreamerStub{stream: func(_ context.Context, writer io.Writer) error {
-		_, err := writer.Write(payload)
-		if err != nil {
-			return err
-		}
-		return sourceErr
-	}}
-	engine := experimentalBackupDeliveryTestEngine(source)
-	recorder := httptest.NewRecorder()
-
-	var recovered any
-	func() {
-		defer func() { recovered = recover() }()
-		engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/download", nil))
-	}()
-	if recovered != http.ErrAbortHandler {
-		t.Fatalf("panic = %#v, want http.ErrAbortHandler", recovered)
-	}
-	if recorder.Body.Len() <= experimentalBackupDownloadPreflightBytes {
-		t.Fatalf("late-failure fixture wrote %d bytes before abort", recorder.Body.Len())
-	}
-	if strings.Contains(recorder.Body.String(), `"error"`) {
-		t.Fatal("late failure appended JSON to archive response")
-	}
-}
-
-func experimentalBackupDeliveryTestEngine(source experimentalBackupStreamer) *gin.Engine {
-	engine := gin.New()
-	engine.Use(middleware.AttachRequestID(), middleware.CaptureErrors())
-	engine.GET("/download", func(c *gin.Context) {
-		deliverExperimentalBackupDownload(c, c.Request.Context(), newBackupDownloadPolicy(config.Backups{}), source, experimentalBackupDownloadMetadata{
-			serverID:       "22222222-2222-4222-8222-222222222222",
-			backupID:       "11111111-1111-4111-8111-111111111111",
-			snapshotID:     strings.Repeat("a", 64),
-			repositoryType: "s3",
-		})
-	})
-	return engine
-}
-
-func validGzipPayload(t *testing.T, contents []byte) []byte {
-	t.Helper()
-	var payload bytes.Buffer
-	writer := gzip.NewWriter(&payload)
-	if _, err := writer.Write(contents); err != nil {
-		t.Fatal(err)
-	}
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return payload.Bytes()
-}
-
 func TestBackupDownloadBusyResponsesDistinguishRepositoryFromNodeCapacity(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	tests := []struct {
@@ -228,7 +105,7 @@ func TestBackupDownloadBusyResponsesDistinguishRepositoryFromNodeCapacity(t *tes
 func TestPrepareRusticBackupDownloadReleasesRepositoryBeforeDelivery(t *testing.T) {
 	events := []string{}
 	source := &rusticDownloadPreparerStub{events: &events}
-	prepared, err := prepareRusticBackupDownload(context.Background(), source, func() {
+	prepared, err := prepareRusticBackupDownload(context.Background(), source, nil, func() {
 		events = append(events, "lease-release")
 	})
 	if err != nil {
@@ -246,7 +123,7 @@ func TestPrepareRusticBackupDownloadDoesNotReleaseBeforeStagingSucceeds(t *testi
 	events := []string{}
 	prepareErr := errors.New("restore failed")
 	source := &rusticDownloadPreparerStub{events: &events, prepareErr: prepareErr}
-	prepared, err := prepareRusticBackupDownload(context.Background(), source, func() {
+	prepared, err := prepareRusticBackupDownload(context.Background(), source, nil, func() {
 		events = append(events, "lease-release")
 	})
 	if !errors.Is(err, prepareErr) {
@@ -264,7 +141,7 @@ func TestPrepareRusticBackupDownloadReleasesLeaseWhenRepositoryCloseFails(t *tes
 	events := []string{}
 	closeErr := errors.New("repository cleanup failed")
 	source := &rusticDownloadPreparerStub{events: &events, closeErr: closeErr}
-	prepared, err := prepareRusticBackupDownload(context.Background(), source, func() {
+	prepared, err := prepareRusticBackupDownload(context.Background(), source, nil, func() {
 		events = append(events, "lease-release")
 	})
 	if !errors.Is(err, closeErr) {
@@ -279,17 +156,17 @@ func TestPrepareRusticBackupDownloadReleasesLeaseWhenRepositoryCloseFails(t *tes
 	}
 }
 
-func TestConfigureRegistersSeparateExperimentalBackupDownloadRoute(t *testing.T) {
+func TestConfigureRegistersSeparateSelectiveBackupDownloadRoute(t *testing.T) {
 	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg.AuthenticationToken = "experimental-route-test"
+	cfg.AuthenticationToken = uuid.NewString()
 	config.Set(cfg)
 	engine := Configure(server.NewEmptyManager(nil), nil, nil)
 	wanted := map[string]bool{
-		"/download/backup":        false,
-		"/download/backup/stream": false,
+		"/download/backup":       false,
+		"/download/backup/files": false,
 	}
 	for _, route := range engine.Routes() {
 		if route.Method == http.MethodGet {
@@ -306,7 +183,7 @@ func TestConfigureRegistersSeparateExperimentalBackupDownloadRoute(t *testing.T)
 }
 
 func TestBackupDownloadRoutesRequireDistinctScopesWithoutBurningWrongRouteToken(t *testing.T) {
-	engine, manager, secret := newBackupDownloadScopeTestRouter(t)
+	engine, manager, secret := newBackupDownloadScopeTestRouter(t, remote.New("http://127.0.0.1"))
 	serverID := manager.Keys()[0]
 
 	tests := []struct {
@@ -318,20 +195,20 @@ func TestBackupDownloadRoutesRequireDistinctScopesWithoutBurningWrongRouteToken(
 		correctQuery string
 	}{
 		{
-			name:         "stream token cannot select streaming on stable route",
-			scope:        tokens.BackupDownloadStream,
+			name:         "selection token cannot download files on stable route",
+			scope:        tokens.BackupFiles,
 			wrongPath:    "/download/backup",
-			correctPath:  "/download/backup/stream",
-			wrongQuery:   "mode=stream",
-			correctQuery: "mode=staged",
+			correctPath:  "/download/backup/files",
+			wrongQuery:   "snapshot_path=ignored",
+			correctQuery: "browse=true",
 		},
 		{
-			name:         "stable token cannot select staging on stream route",
+			name:         "full token cannot use files route",
 			scope:        tokens.BackupDownload,
-			wrongPath:    "/download/backup/stream",
+			wrongPath:    "/download/backup/files",
 			correctPath:  "/download/backup",
-			wrongQuery:   "mode=staged",
-			correctQuery: "mode=stream",
+			wrongQuery:   "browse=true",
+			correctQuery: "snapshot_path=ignored",
 		},
 	}
 	for _, tc := range tests {
@@ -356,26 +233,26 @@ func TestBackupDownloadRoutesRequireDistinctScopesWithoutBurningWrongRouteToken(
 	}
 }
 
-func TestExperimentalBackupDownloadRejectsRangeWithoutBurningToken(t *testing.T) {
-	engine, manager, secret := newBackupDownloadScopeTestRouter(t)
-	signed := signBackupDownloadScopeTestToken(t, secret, manager.Keys()[0], tokens.BackupDownloadStream)
+func TestSelectiveBackupDownloadRejectsRangeWithoutBurningToken(t *testing.T) {
+	engine, manager, secret := newBackupDownloadScopeTestRouter(t, remote.New("http://127.0.0.1"))
+	signed := signBackupDownloadScopeTestToken(t, secret, manager.Keys()[0], tokens.BackupFiles)
 
-	ranged := performBackupDownloadScopeRequest(engine, "/download/backup/stream", signed, "", "bytes=0-1023")
+	ranged := performBackupDownloadScopeRequest(engine, "/download/backup/files", signed, "", "bytes=0-1023")
 	if ranged.Code != http.StatusRequestedRangeNotSatisfiable {
 		t.Fatalf("range status = %d, want 416: %s", ranged.Code, ranged.Body.String())
 	}
 	if got := ranged.Header().Get("Accept-Ranges"); got != "none" {
 		t.Fatalf("Accept-Ranges = %q, want none", got)
 	}
-	accepted := performBackupDownloadScopeRequest(engine, "/download/backup/stream", signed, "", "")
+	accepted := performBackupDownloadScopeRequest(engine, "/download/backup/files", signed, "", "")
 	if accepted.Code != http.StatusInternalServerError {
 		t.Fatalf("full retry status = %d, want validation sentinel 500: %s", accepted.Code, accepted.Body.String())
 	}
 }
 
-func newBackupDownloadScopeTestRouter(t *testing.T) (*gin.Engine, *server.Manager, string) {
+func newBackupDownloadScopeTestRouter(t *testing.T, client remote.Client) (*gin.Engine, *server.Manager, string) {
 	t.Helper()
-	const secret = "experimental-backup-scope-test"
+	secret := uuid.NewString()
 	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
 	if err != nil {
 		t.Fatal(err)
@@ -406,10 +283,10 @@ func newBackupDownloadScopeTestRouter(t *testing.T) (*gin.Engine, *server.Manage
 		middleware.AttachRequestID(),
 		middleware.CaptureErrors(),
 		middleware.AttachServerManager(manager),
-		middleware.AttachApiClient(remote.New("http://127.0.0.1")),
+		middleware.AttachApiClient(client),
 	)
 	engine.GET("/download/backup", func(c *gin.Context) { getDownloadBackup(c, policy) })
-	engine.GET("/download/backup/stream", func(c *gin.Context) { getDownloadBackupStream(c, policy) })
+	engine.Match([]string{"GET", "POST"}, "/download/backup/files", func(c *gin.Context) { getBackupFiles(c, policy) })
 	return engine, manager, secret
 }
 

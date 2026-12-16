@@ -8,6 +8,9 @@ type BackupPayload struct {
 	jwt.Payload
 	Scoped
 
+	SnapshotPaths []string `json:"snapshot_paths,omitempty"`
+	Browse        bool     `json:"browse,omitempty"`
+
 	ServerUuid     string `json:"server_uuid"`
 	UserUuid       string `json:"user_uuid"`
 	BackupUuid     string `json:"backup_uuid"`

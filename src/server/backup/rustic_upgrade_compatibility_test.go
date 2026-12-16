@@ -150,12 +150,6 @@ func TestLocalRepositoryRusticUpgradeCompatibility(t *testing.T) {
 
 	archive.Reset()
 	download := &RusticBackup{repository: repository, snapshot: legacySnapshot}
-	if err := download.StreamDownloadTarGz(ctx, &archive); err != nil {
-		t.Fatalf("experimental streaming download failed against legacy repository: %v", err)
-	}
-	assertUpgradeArchive(t, archive.Bytes(), proof)
-
-	archive.Reset()
 	// Force the historical compatibility path even if this particular legacy
 	// binary happened to persist complete summary totals. Production contains
 	// older snapshots where one or more totals are absent.
@@ -369,12 +363,6 @@ func TestS3RepositoryMinIORusticUpgradeCompatibility(t *testing.T) {
 	assertUpgradeArchive(t, archive.Bytes(), proof)
 	archive.Reset()
 	download := &RusticBackup{repository: repository, snapshot: legacySnapshot}
-	if err := download.StreamDownloadTarGz(ctx, &archive); err != nil {
-		t.Fatalf("experimental streaming download failed against legacy S3 repository: %v", err)
-	}
-	assertUpgradeArchive(t, archive.Bytes(), proof)
-
-	archive.Reset()
 	// Exercise the same read-only metadata fallback against an old S3
 	// repository rather than relying on the legacy JSON summary shape.
 	legacySnapshot.RestoreMetadataKnown = false

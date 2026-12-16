@@ -449,16 +449,6 @@ func (r *LocalRepository) streamSnapshotTarGz(ctx context.Context, target string
 	return streamRusticCommand(ctx, cmd, writer)
 }
 
-// streamSnapshotTar emits Rustic's raw tar stream. The experimental HTTP
-// download path applies Elytra's bounded parallel gzip encoder to this output.
-func (r *LocalRepository) streamSnapshotTar(ctx context.Context, target string, writer io.Writer) error {
-	cmd, err := r.buildCommand(ctx, rusticDumpTarArgs(target)...)
-	if err != nil {
-		return errors.Wrap(err, "failed to build rustic tar command")
-	}
-	return streamRusticCommand(ctx, cmd, writer)
-}
-
 func (r *LocalRepository) snapshotRestoreMetadata(ctx context.Context, snapshotID, sourcePath string) (int64, int64, error) {
 	target, err := rusticDumpTarget(snapshotID, sourcePath)
 	if err != nil {

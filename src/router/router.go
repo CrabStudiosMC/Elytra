@@ -126,8 +126,8 @@ func Configure(m *wserver.Manager, client remote.Client, jobManager *jobs.Manage
 	router.GET("/download/backup", func(c *gin.Context) {
 		getDownloadBackup(c, downloadPolicy)
 	})
-	router.GET("/download/backup/stream", func(c *gin.Context) {
-		getDownloadBackupStream(c, downloadPolicy)
+	router.Match([]string{"GET", "POST"}, "/download/backup/files", func(c *gin.Context) {
+		getBackupFiles(c, downloadPolicy)
 	})
 	router.GET("/download/file", getDownloadFile)
 	router.POST("/upload/file", postServerUploadFiles)

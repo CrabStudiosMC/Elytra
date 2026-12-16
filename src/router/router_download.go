@@ -4,7 +4,10 @@ import (
 	"bufio"
 	"context"
 	"errors"
+	"io/fs"
+	"mime"
 	"net/http"
+	"path"
 	"strconv"
 	"time"
 
@@ -18,33 +21,15 @@ import (
 	"github.com/pyrohost/elytra/src/server/backup"
 )
 
-type backupDownloadMethod uint8
-
-const (
-	backupDownloadStaged backupDownloadMethod = iota
-	backupDownloadExperimentalStream
-)
-
-func (m backupDownloadMethod) requiredScope() tokens.JwtScope {
-	if m == backupDownloadExperimentalStream {
-		return tokens.BackupDownloadStream
-	}
-	return tokens.BackupDownload
-}
-
-// Handle a stable, disk-backed download request for a server backup.
 func getDownloadBackup(c *gin.Context, policy *backupDownloadPolicy) {
-	serveDownloadBackup(c, policy, backupDownloadStaged)
+	serveDownloadBackup(c, policy, tokens.BackupDownload)
 }
 
-// Handle the separately authorized experimental direct-stream request. The
-// download method is fixed by the registered route and can never be selected
-// through an unsigned query parameter.
-func getDownloadBackupStream(c *gin.Context, policy *backupDownloadPolicy) {
-	serveDownloadBackup(c, policy, backupDownloadExperimentalStream)
+func getBackupFiles(c *gin.Context, policy *backupDownloadPolicy) {
+	serveDownloadBackup(c, policy, tokens.BackupFiles)
 }
 
-func serveDownloadBackup(c *gin.Context, policy *backupDownloadPolicy, method backupDownloadMethod) {
+func serveDownloadBackup(c *gin.Context, policy *backupDownloadPolicy, scope tokens.JwtScope) {
 	client := middleware.ExtractApiClient(c)
 	manager := middleware.ExtractManager(c)
 	if policy == nil {
@@ -53,7 +38,12 @@ func serveDownloadBackup(c *gin.Context, policy *backupDownloadPolicy, method ba
 
 	// Get the payload from the token.
 	token := tokens.BackupPayload{}
-	if err := tokens.ParseToken([]byte(c.Query("token")), &token); err != nil {
+	signed := c.Query("token")
+	if c.Request.Method == http.MethodPost {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 2<<20)
+		signed = c.PostForm("token")
+	}
+	if err := tokens.ParseToken([]byte(signed), &token); err != nil {
 		middleware.CaptureAndAbort(c, err)
 		return
 	}
@@ -61,17 +51,17 @@ func serveDownloadBackup(c *gin.Context, policy *backupDownloadPolicy, method ba
 	// Validate immutable token claims before consuming the one-time identifier.
 	// A token accidentally sent to the other download route can therefore still
 	// be retried at its correctly scoped URL.
-	if _, ok := manager.Get(token.ServerUuid); !ok || !token.HasScope(method.requiredScope()) ||
+	if _, ok := manager.Get(token.ServerUuid); !ok || !token.HasScope(scope) ||
 		tokens.SignedUserTokenDenylisted(token.ServerUuid, token.UserUuid, token.IssuedAt) {
 		c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
 			"error": "The requested resource was not found on this server.",
 		})
 		return
 	}
-	if method == backupDownloadExperimentalStream && c.GetHeader("Range") != "" {
+	if scope == tokens.BackupFiles && c.GetHeader("Range") != "" {
 		c.Header("Accept-Ranges", "none")
 		c.AbortWithStatusJSON(http.StatusRequestedRangeNotSatisfiable, gin.H{
-			"error": "Range requests are not supported for experimental backup streams. Request a full download instead.",
+			"error": "Range requests are not supported for selected backup files.",
 		})
 		return
 	}
@@ -106,15 +96,6 @@ func serveDownloadBackup(c *gin.Context, policy *backupDownloadPolicy, method ba
 		return
 	}
 	defer lease.Release()
-	if method == backupDownloadExperimentalStream {
-		streamPermit, admitted := policy.streamGuard.TryAcquire()
-		if !admitted {
-			abortBackupDownloadAdmission(c, policy.admissionTimeout)
-			return
-		}
-		defer streamPermit.Release()
-	}
-
 	downloadPermit, admitted := policy.guard.TryAcquire()
 	if !admitted {
 		abortBackupDownloadAdmission(c, policy.admissionTimeout)
@@ -194,21 +175,47 @@ func serveDownloadBackup(c *gin.Context, policy *backupDownloadPolicy, method ba
 			return
 		}
 
-		if method == backupDownloadExperimentalStream {
-			deliverExperimentalBackupDownload(c, downloadCtx, policy, rusticBackup, experimentalBackupDownloadMetadata{
-				serverID:       token.ServerUuid,
-				backupID:       token.BackupUuid,
-				snapshotID:     token.SnapshotId,
-				repositoryType: token.RepositoryType,
-			})
-			return
+		var selection []string
+		if scope == tokens.BackupFiles {
+			selection = token.SnapshotPaths
+			if token.Browse {
+				if len(selection) != 1 {
+					c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Select one folder to browse."})
+					return
+				}
+				entries, err := rusticBackup.ListDirectory(downloadCtx, selection[0])
+				if err != nil {
+					c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Could not read this backup folder."})
+					return
+				}
+				// A slow browser must not hold the repository lease while it reads a listing.
+				if err := rusticBackup.Close(); err != nil {
+					middleware.CaptureAndAbort(c, err)
+					return
+				}
+				lease.Release()
+				rc := http.NewResponseController(c.Writer)
+				_ = rc.SetWriteDeadline(time.Now().Add(policy.writeIdleTimeout))
+				defer rc.SetWriteDeadline(time.Time{})
+				c.Header("Cache-Control", "private, no-store")
+				c.JSON(http.StatusOK, entries)
+				return
+			}
+			if len(selection) == 0 || len(selection) > 100 || selection[0] == "" {
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": "Select a file or folder."})
+				return
+			}
 		}
 
-		// Reconstruct the complete snapshot while the repository is protected,
+		// Reconstruct only the requested content while the repository is protected,
 		// then close the repository and release that lease before the browser can
 		// spend hours consuming the archive. The prepared download owns only its
 		// private staging tree and host-space reservation from this point onward.
-		preparedDownload, err := prepareRusticBackupDownload(downloadCtx, rusticBackup, lease.Release)
+		preparedDownload, err := prepareRusticBackupDownload(downloadCtx, rusticBackup, selection, lease.Release)
+		if len(selection) > 0 && (errors.Is(err, fs.ErrInvalid) || errors.Is(err, fs.ErrNotExist)) {
+			c.AbortWithStatusJSON(http.StatusNotFound, gin.H{"error": "File or folder not found in this backup."})
+			return
+		}
 		if err != nil {
 			middleware.CaptureAndAbort(c, err)
 			return
@@ -217,8 +224,18 @@ func serveDownloadBackup(c *gin.Context, policy *backupDownloadPolicy, method ba
 
 		// Set response headers for rustic backup download
 		filename := token.BackupUuid + ".tar.gz"
-		c.Header("Content-Disposition", "attachment; filename="+strconv.Quote(filename))
-		c.Header("Content-Type", "application/gzip")
+		contentType := "application/gzip"
+		if len(selection) > 1 {
+			filename = token.BackupUuid + "-selection.tar.gz"
+		} else if len(selection) == 1 {
+			filename = path.Base(selection[0]) + ".tar.gz"
+			if preparedDownload.IsFile() {
+				filename = path.Base(selection[0])
+				contentType = "application/octet-stream"
+			}
+		}
+		c.Header("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
+		c.Header("Content-Type", contentType)
 		c.Header("Cache-Control", "private, no-store, max-age=0")
 		c.Header("Pragma", "no-cache")
 		c.Header("X-Accel-Buffering", "no")
@@ -229,7 +246,7 @@ func serveDownloadBackup(c *gin.Context, policy *backupDownloadPolicy, method ba
 		// blanket timeout on healthy, continuously progressing large downloads.
 		streamWriter := newBackupDownloadResponseWriter(c.Writer, c.Writer, policy.writeIdleTimeout)
 		defer streamWriter.clearDeadline()
-		if err := preparedDownload.WriteTarGz(downloadCtx, streamWriter); err != nil {
+		if err := preparedDownload.WriteDownload(downloadCtx, streamWriter); err != nil {
 			// Once archive bytes have been written it is too late to replace the
 			// response with JSON. Doing so would append an error object to the gzip
 			// stream and make a transport failure look like a successful download.
@@ -265,67 +282,8 @@ func serveDownloadBackup(c *gin.Context, policy *backupDownloadPolicy, method ba
 	}
 }
 
-type experimentalBackupDownloadMetadata struct {
-	serverID       string
-	backupID       string
-	snapshotID     string
-	repositoryType string
-}
-
-// deliverExperimentalBackupDownload owns only response delivery and failure
-// semantics. Repository lookup, snapshot ownership validation, leases, and
-// admission guards have already succeeded before this helper is called.
-func deliverExperimentalBackupDownload(
-	c *gin.Context,
-	downloadCtx context.Context,
-	policy *backupDownloadPolicy,
-	source experimentalBackupStreamer,
-	metadata experimentalBackupDownloadMetadata,
-) {
-	filename := metadata.backupID + ".tar.gz"
-	c.Header("Content-Disposition", "attachment; filename="+strconv.Quote(filename))
-	c.Header("Content-Type", "application/gzip")
-	c.Header("Cache-Control", "private, no-store, max-age=0")
-	c.Header("Pragma", "no-cache")
-	c.Header("X-Accel-Buffering", "no")
-	c.Header("X-Content-Type-Options", "nosniff")
-	c.Header("Accept-Ranges", "none")
-
-	streamWriter := newBackupDownloadResponseWriter(c.Writer, c.Writer, policy.writeIdleTimeout)
-	defer streamWriter.clearDeadline()
-	startedAt := time.Now()
-	observingWriter := newBackupDownloadObservingWriter(streamWriter, startedAt)
-	err := streamExperimentalBackupDownload(downloadCtx, source, observingWriter)
-	fields := log.Fields{
-		"server_id":           metadata.serverID,
-		"backup_id":           metadata.backupID,
-		"snapshot_id":         metadata.snapshotID,
-		"download_method":     "experimental_stream",
-		"repository_type":     metadata.repositoryType,
-		"elapsed":             time.Since(startedAt).String(),
-		"bytes_written":       max(c.Writer.Size(), 0),
-		"time_to_first_write": observingWriter.timeToFirstWrite().String(),
-	}
-	if err != nil {
-		logger := middleware.ExtractLogger(c).WithError(err).WithFields(fields)
-		if c.Writer.Written() {
-			if errors.Is(downloadCtx.Err(), context.Canceled) {
-				logger.Debug("experimental backup download stream canceled by client")
-			} else {
-				logger.Error("experimental backup download stream failed after response started")
-			}
-			panic(http.ErrAbortHandler)
-		}
-		logger.Error("experimental backup download stream failed before response started")
-		clearBackupDownloadHeaders(c)
-		middleware.CaptureAndAbort(c, err)
-		return
-	}
-	middleware.ExtractLogger(c).WithFields(fields).Info("experimental backup download stream completed")
-}
-
 type rusticDownloadPreparer interface {
-	PrepareDownload(context.Context) (*backup.PreparedRusticDownload, error)
+	PrepareDownload(context.Context, []string) (*backup.PreparedRusticDownload, error)
 	Close() error
 }
 
@@ -334,8 +292,8 @@ type rusticDownloadPreparer interface {
 // state, so close and release happen before this function returns to the HTTP
 // archive writer. Release is deliberately idempotent at the BackupLease layer;
 // the handler's defer remains the safety net for every failure path.
-func prepareRusticBackupDownload(ctx context.Context, source rusticDownloadPreparer, releaseRepositoryLease func()) (*backup.PreparedRusticDownload, error) {
-	prepared, err := source.PrepareDownload(ctx)
+func prepareRusticBackupDownload(ctx context.Context, source rusticDownloadPreparer, selection []string, releaseRepositoryLease func()) (*backup.PreparedRusticDownload, error) {
+	prepared, err := source.PrepareDownload(ctx, selection)
 	if err != nil {
 		return nil, err
 	}

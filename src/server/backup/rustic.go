@@ -200,7 +200,7 @@ type RusticBackup struct {
 
 // PreparedRusticDownload owns a fully restored, private staging tree that can
 // be archived without any further access to the Rustic repository. Callers
-// must close it after WriteTarGz returns so the staging tree, host-space
+// must close it after WriteDownload returns so the staging tree, host-space
 // reservation, and staging ownership lease are released.
 //
 // Keeping this ownership separate from RusticBackup lets the HTTP layer close
@@ -209,6 +209,7 @@ type RusticBackup struct {
 type PreparedRusticDownload struct {
 	mu                  sync.Mutex
 	sourceDir           string
+	fileName            string
 	stagingRoot         string
 	stageDir            string
 	releaseReservation  func()
@@ -219,8 +220,8 @@ type PreparedRusticDownload struct {
 }
 
 // backupCompressionOutputGate isolates pgzip from downstream writer failures
-// for both staged and direct backup downloads. pgzip must still be closed to
-// drain its workers; switching this gate to discard prevents Close from
+// during backup downloads. pgzip must still be closed to drain its workers.
+// Switching this gate to discard prevents Close from
 // publishing buffered bytes or a clean gzip footer after a known failure.
 type backupCompressionOutputGate struct {
 	mu        sync.Mutex
@@ -289,13 +290,6 @@ func (g *backupCompressionOutputGate) failLocked(err error) {
 // download operation, while RusticBackup can still require it at runtime.
 type rusticArchiveStreamer interface {
 	streamSnapshotTarGz(context.Context, string, io.Writer) error
-}
-
-// rusticTarStreamer is used only by the opt-in download path. Rustic's native
-// targz encoder is single-threaded; requesting raw tar lets Elytra apply its
-// existing bounded parallel gzip configuration without staging the snapshot.
-type rusticTarStreamer interface {
-	streamSnapshotTar(context.Context, string, io.Writer) error
 }
 
 // rusticRestoreMetadataReader is implemented by Rustic repositories that can
@@ -713,15 +707,16 @@ func (r *RusticBackup) CanDownload() bool {
 	return r.snapshot != nil && r.snapshot.ID != ""
 }
 
-// PrepareDownload restores the snapshot to a private temporary directory and
-// returns a disk-backed download that no longer needs the Rustic repository.
+// PrepareDownload stages snapshot-relative paths in a private directory.
+// An empty selection stages the full snapshot. The resulting download no
+// longer needs the Rustic repository.
 // This intentionally uses Rustic's restore command instead of its dump stream:
 // restore has proven to be the more reliable compatibility path for
 // repositories created by older Rustic builds.
 //
 // The caller must close the returned download. It is then safe to close this
-// RusticBackup and release its repository lease before calling WriteTarGz.
-func (r *RusticBackup) PrepareDownload(ctx context.Context) (*PreparedRusticDownload, error) {
+// RusticBackup and release its repository lease before calling WriteDownload.
+func (r *RusticBackup) PrepareDownload(ctx context.Context, selection []string) (*PreparedRusticDownload, error) {
 	if !r.CanDownload() {
 		return nil, errors.New("backup cannot be downloaded")
 	}
@@ -744,7 +739,11 @@ func (r *RusticBackup) PrepareDownload(ctx context.Context) (*PreparedRusticDown
 		return nil, err
 	}
 
-	restoreBytes, restoreEntries, err := r.resolveDownloadRestoreReservation(ctx)
+	sources, err := r.downloadSources(ctx, selection)
+	if err != nil {
+		return nil, err
+	}
+	restoreBytes, restoreEntries, err := r.resolveDownloadRestoreReservation(ctx, sources)
 	if err != nil {
 		return nil, err
 	}
@@ -775,22 +774,26 @@ func (r *RusticBackup) PrepareDownload(ctx context.Context) (*PreparedRusticDown
 	}
 	runtime.SetFinalizer(prepared, (*PreparedRusticDownload).finalize)
 
-	if err := r.repository.RestoreSnapshot(ctx, r.snapshot.ID, tempDir, r.snapshot.Paths[0]); err != nil {
-		_ = prepared.Close()
-		return nil, errors.Wrap(err, "failed to restore snapshot for download")
+	for _, item := range sources {
+		if err := r.stageDownload(ctx, tempDir, item); err != nil {
+			_ = prepared.Close()
+			return nil, errors.Wrap(err, "failed to restore snapshot for download")
+		}
 	}
-	if err := ctx.Err(); err != nil {
-		_ = prepared.Close()
-		return nil, err
+	if len(selection) == 1 && sources[0].entry.Type == "file" {
+		prepared.fileName = sources[0].relative
 	}
 	return prepared, nil
 }
 
-// WriteTarGz archives the already-restored staging tree. It performs no
+// IsFile distinguishes a single file from a folder or full snapshot archive.
+func (d *PreparedRusticDownload) IsFile() bool { return d.fileName != "" }
+
+// WriteDownload sends the staged file or archives the staging tree. It performs no
 // repository access and may therefore run after the RusticBackup is closed.
 // A concurrent Close waits for the active archive write to return before it
 // removes the staging tree.
-func (d *PreparedRusticDownload) WriteTarGz(ctx context.Context, writer io.Writer) error {
+func (d *PreparedRusticDownload) WriteDownload(ctx context.Context, writer io.Writer) error {
 	if d == nil {
 		return errors.New("prepared download is required")
 	}
@@ -798,6 +801,14 @@ func (d *PreparedRusticDownload) WriteTarGz(ctx context.Context, writer io.Write
 	defer d.mu.Unlock()
 	if d.closed || d.sourceDir == "" {
 		return errors.New("prepared download is closed")
+	}
+	if d.IsFile() {
+		f, err := os.Open(filepath.Join(d.sourceDir, d.fileName))
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		return copyArchiveFile(ctx, writer, f, make([]byte, 128*1024))
 	}
 	return createTarGzArchive(ctx, d.sourceDir, writer)
 }
@@ -848,89 +859,12 @@ func (r *RusticBackup) DownloadTarGz(ctx context.Context, writer io.Writer) erro
 	if writer == nil {
 		return errors.New("download writer is required")
 	}
-	prepared, err := r.PrepareDownload(ctx)
+	prepared, err := r.PrepareDownload(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer prepared.Close()
-	return prepared.WriteTarGz(ctx, writer)
-}
-
-// StreamDownloadTarGz is the opt-in direct-download path. Rustic reconstructs
-// the selected snapshot as raw tar and Elytra applies bounded parallel gzip
-// while forwarding it, without materializing a restore tree or archive on
-// local disk.
-//
-// Unlike DownloadTarGz, this method needs the repository for the entire write.
-// The HTTP caller must therefore retain the server's backup repository lease
-// and keep this RusticBackup open until the method returns.
-func (r *RusticBackup) StreamDownloadTarGz(ctx context.Context, writer io.Writer) error {
-	if !r.CanDownload() {
-		return errors.New("backup cannot be downloaded")
-	}
-	if ctx == nil {
-		return errors.New("download context is required")
-	}
-	if writer == nil {
-		return errors.New("download writer is required")
-	}
-	if r.repository == nil {
-		return errors.New("backup repository is closed")
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if len(r.snapshot.Paths) != 1 {
-		return errors.New("snapshot does not contain exactly one source path")
-	}
-
-	target, err := rusticDumpTarget(r.snapshot.ID, r.snapshot.Paths[0])
-	if err != nil {
-		return err
-	}
-	streamer, ok := r.repository.(rusticTarStreamer)
-	if !ok {
-		return errors.New("backup repository does not support streaming downloads")
-	}
-
-	streamCtx, cancelStream := context.WithCancel(ctx)
-	defer cancelStream()
-	outputGate := &backupCompressionOutputGate{ctx: streamCtx, cancel: cancelStream, target: writer}
-	gzipWriter, err := pgzip.NewWriterLevel(outputGate, backupDownloadCompressionLevel(config.Get().System.Backups.CompressionLevel))
-	if err != nil {
-		return errors.Wrap(err, "failed to initialize streaming backup compression")
-	}
-	if err := gzipWriter.SetConcurrency(1<<20, backupDownloadCompressionConcurrency(runtime.GOMAXPROCS(0))); err != nil {
-		outputGate.Discard()
-		closeErr := gzipWriter.Close()
-		return stderrors.Join(
-			errors.Wrap(err, "failed to configure streaming backup compression"),
-			errors.Wrap(closeErr, "failed to close streaming backup compression"),
-			outputGate.Error(),
-		)
-	}
-
-	streamErr := streamer.streamSnapshotTar(streamCtx, target, gzipWriter)
-	if streamErr == nil {
-		streamErr = streamCtx.Err()
-	}
-	gateErr := outputGate.Error()
-	if gateErr != nil && ctx.Err() == nil && errors.Is(streamErr, context.Canceled) {
-		// The gate canceled only the child process after a downstream write
-		// failed. Return that actionable write/deadline error rather than also
-		// classifying it as a harmless request cancellation.
-		streamErr = nil
-	}
-	if streamErr != nil || gateErr != nil {
-		outputGate.Discard()
-	}
-	closeErr := gzipWriter.Close()
-	return stderrors.Join(
-		streamErr,
-		outputGate.Error(),
-		errors.Wrap(closeErr, "failed to finalize streaming backup compression"),
-		ctx.Err(),
-	)
+	return prepared.WriteDownload(ctx, writer)
 }
 
 // Close cleans up resources
@@ -954,35 +888,37 @@ func (r *RusticBackup) finalize() {
 
 // === UTILITY FUNCTIONS ===
 
-// downloadRestoreReservation converts Rustic's logical snapshot summary into
-// a conservative host-space reservation. File payload bytes alone are not
-// sufficient because directories and small files each consume filesystem
-// metadata and at least one allocation unit.
-func (r *RusticBackup) resolveDownloadRestoreReservation(ctx context.Context) (int64, uint64, error) {
-	if r.snapshot == nil {
-		return 0, 0, errors.New("snapshot does not include restore-size metadata required for a safe download")
-	}
-	if r.snapshot.RestoreMetadataKnown {
+// Reserve the entire selection before the first restore, including parent
+// directories needed to keep identically named files in separate folders.
+func (r *RusticBackup) resolveDownloadRestoreReservation(ctx context.Context, sources []downloadSource) (int64, uint64, error) {
+	if len(sources) == 1 && sources[0].relative == "" && r.snapshot.RestoreMetadataKnown {
 		return downloadRestoreReservation(r.snapshot)
 	}
-
-	reader, ok := r.repository.(rusticRestoreMetadataReader)
-	if !ok {
-		return 0, 0, errors.New("snapshot does not include complete restore-size metadata and the repository cannot calculate it safely")
+	totals := Snapshot{RestoreMetadataKnown: true}
+	for _, item := range sources {
+		size, count := item.entry.Size, int64(1)
+		if item.entry.Type != "file" {
+			reader, ok := r.repository.(rusticRestoreMetadataReader)
+			if !ok {
+				return 0, 0, errors.New("snapshot does not include complete restore-size metadata and the repository cannot calculate it safely")
+			}
+			var err error
+			size, count, err = reader.snapshotRestoreMetadata(ctx, r.snapshot.ID, item.source)
+			if err != nil {
+				return 0, 0, errors.Wrap(err, "Rustic could not safely calculate restore-size metadata; run an integrity check and retry")
+			}
+		}
+		extra := int64(strings.Count(item.relative, "/"))
+		if item.entry.Type == "dir" {
+			extra++
+		}
+		if size < 0 || count < 0 || size > math.MaxInt64-totals.RestoreBytes || count > math.MaxInt64-totals.RestoreEntries-extra {
+			return 0, 0, errors.New("invalid or overflowing restore-size metadata")
+		}
+		totals.RestoreBytes += size
+		totals.RestoreEntries += count + extra
 	}
-	restoreBytes, restoreEntries, err := reader.snapshotRestoreMetadata(ctx, r.snapshot.ID, r.snapshot.Paths[0])
-	if err != nil {
-		return 0, 0, errors.Wrap(err, "snapshot summary is incomplete and Rustic could not safely calculate restore-size metadata; run an integrity check and retry")
-	}
-
-	// Do not mutate shared snapshot metadata here. A RusticBackup is normally
-	// request-scoped, but calculating against a temporary value also keeps this
-	// path race-free if a caller attempts concurrent downloads.
-	return downloadRestoreReservation(&Snapshot{
-		RestoreBytes:         restoreBytes,
-		RestoreEntries:       restoreEntries,
-		RestoreMetadataKnown: true,
-	})
+	return downloadRestoreReservation(&totals)
 }
 
 func downloadRestoreReservation(snapshot *Snapshot) (int64, uint64, error) {
@@ -1555,10 +1491,6 @@ func rusticDumpTarget(snapshotID, sourcePath string) (string, error) {
 
 func rusticDumpArgs(target string) []string {
 	return []string{"--no-progress", "dump", "--archive", "targz", target}
-}
-
-func rusticDumpTarArgs(target string) []string {
-	return []string{"--no-progress", "dump", "--archive", "tar", target}
 }
 
 func rusticSnapshotSummaryArgs(target string) []string {

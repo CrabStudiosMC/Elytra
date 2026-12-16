@@ -9,7 +9,6 @@ func TestBackupDownloadConfigurationDefaults(t *testing.T) {
 	}
 	backups := cfg.System.Backups
 	if backups.DownloadConcurrency != 2 ||
-		backups.ExperimentalStreamConcurrency != 1 ||
 		backups.DownloadAdmissionTimeout != 30 ||
 		backups.DownloadTimeout != 86400 ||
 		backups.DownloadWriteIdleTimeout != 120 ||
@@ -18,23 +17,6 @@ func TestBackupDownloadConfigurationDefaults(t *testing.T) {
 		backups.Rustic.DeleteAllTimeout != 86400 ||
 		backups.Rustic.IntegrityCheckTimeout != 86400 {
 		t.Fatalf("unexpected backup download defaults: %+v", backups)
-	}
-}
-
-func TestExperimentalBackupStreamConcurrencyEnvironmentOverride(t *testing.T) {
-	cfg, err := NewAtPath(t.TempDir() + "/config.yml")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// MergeEnv intentionally fills zero values only; clear the default to model
-	// an operator-provided environment override in container deployments.
-	cfg.System.Backups.ExperimentalStreamConcurrency = 0
-	t.Setenv("ELYTRA_SYSTEM_BACKUPS_EXPERIMENTAL_STREAM_CONCURRENCY", "3")
-	if err := MergeEnv(cfg); err != nil {
-		t.Fatal(err)
-	}
-	if cfg.System.Backups.ExperimentalStreamConcurrency != 3 {
-		t.Fatalf("unexpected experimental stream concurrency: %d", cfg.System.Backups.ExperimentalStreamConcurrency)
 	}
 }
 

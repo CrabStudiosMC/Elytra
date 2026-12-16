@@ -399,10 +399,7 @@ func TestS3RepositoryMinIODiskBackedDownload(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(source, "nested", "data.bin"), []byte{0x00, 0x01, 0xfe, 0xff}, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Keep this larger than the production failure boundary that originally
-	// motivated the experimental path. Incompressible data forces a multi-pack
-	// S3 snapshot and prevents a tiny, highly-compressible fixture from giving a
-	// false sense of safety around streaming and gzip finalization.
+	// Incompressible data forces a multi-pack S3 snapshot for the full download.
 	largeProof := writeDeterministicS3Proof(t, filepath.Join(source, "large-random.bin"), 40<<20)
 	if err := os.Symlink("proof.txt", filepath.Join(source, "proof-link")); err != nil {
 		t.Fatal(err)
@@ -460,11 +457,22 @@ func TestS3RepositoryMinIODiskBackedDownload(t *testing.T) {
 		t.Fatalf("failed to download disk-backed S3 snapshot as tar.gz: %v", err)
 	}
 	assertTarGzContents(t, archive.Bytes(), largeProof)
-	archive.Reset()
-	if err := backup.StreamDownloadTarGz(ctx, &archive); err != nil {
-		t.Fatalf("failed to download experimental S3 stream as tar.gz: %v", err)
+	entries, err := backup.ListDirectory(ctx, "")
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("failed to list S3 snapshot: %v", err)
 	}
-	assertTarGzContents(t, archive.Bytes(), largeProof)
+	selected, err := backup.PrepareDownload(ctx, []string{"proof.txt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer selected.Close()
+	archive.Reset()
+	if err := selected.WriteDownload(ctx, &archive); err != nil || archive.String() != "streamed from minio" {
+		t.Fatalf("S3 file download mismatch: %v", err)
+	}
+	if err := selected.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	// Exercise the production restore path against the same real S3/Rustic
 	// stream. This proves the safe extractor understands Rustic's exact tar

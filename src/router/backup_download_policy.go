@@ -18,7 +18,6 @@ const (
 // tests or embedded users construct more than one engine.
 type backupDownloadPolicy struct {
 	guard            *backupDownloadGuard
-	streamGuard      *backupDownloadGuard
 	admissionTimeout time.Duration
 	downloadTimeout  time.Duration
 	writeIdleTimeout time.Duration
@@ -34,25 +33,9 @@ func newBackupDownloadPolicy(cfg config.Backups) *backupDownloadPolicy {
 	if concurrency > 64 {
 		concurrency = 64
 	}
-	streamConcurrency := cfg.ExperimentalStreamConcurrency
-	if streamConcurrency < 1 {
-		streamConcurrency = 1
-	}
-	if streamConcurrency > 64 {
-		streamConcurrency = 64
-	}
-	// Keep at least one global slot available to the stable download path when
-	// the node has multiple slots. Both paths still share the global guard, so
-	// the total Rustic/archive workload remains bounded by concurrency.
-	if concurrency == 1 {
-		streamConcurrency = 1
-	} else if streamConcurrency >= concurrency {
-		streamConcurrency = concurrency - 1
-	}
 
 	return &backupDownloadPolicy{
-		guard:       newBackupDownloadGuard(concurrency),
-		streamGuard: newBackupDownloadGuard(streamConcurrency),
+		guard: newBackupDownloadGuard(concurrency),
 		admissionTimeout: boundedBackupDownloadDuration(
 			cfg.DownloadAdmissionTimeout,
 			defaultBackupDownloadAdmissionTimeout,
