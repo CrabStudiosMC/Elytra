@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"math"
+	"strings"
 	"time"
 
 	"emperror.dev/errors"
@@ -61,6 +62,7 @@ func (e *Environment) pollResources(ctx context.Context) (err error) {
 		e.log().WithField("error", err).Warn("failed to calculate container uptime")
 	}
 
+	var diskIO diskIOSampler
 	dec := json.NewDecoder(stats.Body)
 	for {
 		select {
@@ -93,6 +95,7 @@ func (e *Environment) pollResources(ctx context.Context) (err error) {
 				MemoryLimit: v.MemoryStats.Limit,
 				CpuAbsolute: calculateDockerAbsoluteCpu(v.PreCPUStats, v.CPUStats),
 				Network:     environment.NetworkStats{},
+				DiskIO:      diskIO.sample(v.Read, v.BlkioStats.IoServiceBytesRecursive),
 			}
 
 			for _, nw := range v.Networks {
@@ -103,6 +106,62 @@ func (e *Environment) pollResources(ctx context.Context) (err error) {
 			e.Events().Publish(environment.ResourceEvent, st)
 		}
 	}
+}
+
+type diskIOCounter struct {
+	major, minor uint64
+	op           string
+}
+
+type diskIOSampler struct {
+	at       time.Time
+	counters map[diskIOCounter]uint64
+}
+
+// Compare counters per device so a reset or device change cannot be hidden by
+// activity elsewhere. Keep the baseline local to this Docker stats stream.
+func (s *diskIOSampler) sample(at time.Time, entries []container.BlkioStatEntry) *environment.DiskIOStats {
+	current := make(map[diskIOCounter]uint64, len(entries))
+	var hasRead, hasWrite bool
+	for _, entry := range entries {
+		op := strings.ToLower(entry.Op)
+		switch op {
+		case "read":
+			hasRead = true
+		case "write":
+			hasWrite = true
+		default:
+			continue
+		}
+		current[diskIOCounter{entry.Major, entry.Minor, op}] = entry.Value
+	}
+
+	if !hasRead || !hasWrite || at.IsZero() || !at.After(s.at) {
+		*s = diskIOSampler{}
+		return nil
+	}
+
+	previous := *s
+	*s = diskIOSampler{at, current}
+	if len(previous.counters) != len(current) {
+		return nil
+	}
+
+	seconds := at.Sub(previous.at).Seconds()
+	var rates environment.DiskIOStats
+	for counter, value := range current {
+		last, ok := previous.counters[counter]
+		if !ok || value < last {
+			return nil
+		}
+		rate := float64(value-last) / seconds
+		if counter.op == "read" {
+			rates.ReadBytesPerSecond += rate
+		} else {
+			rates.WriteBytesPerSecond += rate
+		}
+	}
+	return &rates
 }
 
 // The "docker stats" CLI call does not return the same value as the [container.MemoryStats].Usage

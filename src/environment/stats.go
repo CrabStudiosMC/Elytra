@@ -20,6 +20,9 @@ type Stats struct {
 	// Current network transmit in & out for a container.
 	Network NetworkStats `json:"network"`
 
+	// Block I/O throughput is unavailable until Docker supplies two comparable samples.
+	DiskIO *DiskIOStats `json:"disk_io,omitempty"`
+
 	// The current uptime of the container, in milliseconds.
 	Uptime int64 `json:"uptime"`
 }
@@ -27,4 +30,9 @@ type Stats struct {
 type NetworkStats struct {
 	RxBytes uint64 `json:"rx_bytes"`
 	TxBytes uint64 `json:"tx_bytes"`
+}
+
+type DiskIOStats struct {
+	ReadBytesPerSecond  float64 `json:"read_bytes_per_second"`
+	WriteBytesPerSecond float64 `json:"write_bytes_per_second"`
 }
