@@ -35,6 +35,9 @@ COPY --from=builder /etc/mime.types /etc/mime.types
 COPY --from=builder /app/elytra /usr/bin/
 COPY --from=rustic /rustic /usr/local/bin/rustic
 
+COPY LICENSE ORIGINAL_LICENSE NOTICE /usr/share/doc/elytra/
+COPY src/internal/ufs/LICENSE src/internal/ufs/go.LICENSE src/internal/ufs/godirwalk.LICENSE /usr/share/doc/elytra/ufs/
+
 ENTRYPOINT ["/usr/bin/elytra"]
 CMD ["--config", "/etc/elytra/config.yml"]
 

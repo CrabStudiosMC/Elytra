@@ -1,30 +1,35 @@
 # Elytra
 
-[![GitHub release](https://img.shields.io/github/v/release/pyrohost/elytra?style=flat-square)](https://github.com/pyrohost/elytra/releases)
-[![GitHub issues](https://img.shields.io/github/issues/pyrohost/elytra?style=flat-square)](https://github.com/pyrohost/elytra/issues)
-[![GitHub stars](https://img.shields.io/github/stars/pyrohost/elytra?style=flat-square)](https://github.com/pyrohost/elytra/stargazers)
-[![License](https://img.shields.io/github/license/pyrohost/elytra?style=flat-square)](LICENSE)
+[![Licence: AGPLv3](https://img.shields.io/badge/licence-AGPLv3-blue)](LICENSE)
 
-**Next-generation daemon for the Pyrodactyl ecosystem**
+Elytra is the node daemon for [Crabodactyl](https://github.com/CrabStudiosMC/Crabodactyl). It runs game servers in Docker and gives the panel access to their consoles, files, backups and resource usage.
 
-Elytra is an actively maintained fork of Pterodactyl Elytra by Pyro Inc., designed specifically for the Pyrodactyl panel. Born from the need for continued innovation and development, Elytra delivers enhanced features and reliable updates that keep your server infrastructure running smoothly.
+## Highlights
 
-## 📚 Documentation
+- **Deduplicated backups** with Rustic on local storage or S3.
+  - Browse a snapshot and download individual files, folders or an entire world.
+  - Check repository integrity, prune unused data and recover interrupted jobs.
+- **File search** by name or text, with matching lines and previews.
+- **Mod identification** using file hashes calculated on the node.
+- **Live disk activity** with read and write rates for each server.
+- **Crash reporting** for panel activity logs and administrator notifications.
 
-- [Pyrodactyl Panel Documentation](https://pyrodactyl.dev)
-- [Installation Guide](https://pyrodactyl.dev/docs/elytra/installation)
-- [Configuration Guide](https://pyrodactyl.dev/docs/elytra/configuration)
+## Tech stack
 
-## File search
+Go, Docker, Rustic, SQLite, SFTP and WebSockets.
 
-The authenticated `GET /api/servers/:server/files/search` route searches names or supported UTF-8 text/configuration files without transferring full directory listings or file contents through the panel. Query parameters are `directory` (default `/`), `query` (1–256 literal characters), `mode` (`name` or `content`), and `case_sensitive` (`0` or `1`). Content results include the first matching line and a short preview.
+## Lineage and credits
 
-Each server permits one active scan. Work stops after 200 matches, 100,000 entries or 8 seconds; content search also limits each file to 1 MiB and total reads to 64 MiB. Symbolic links, denied/unreadable entries and unsupported files are skipped, and directory depth is limited to 128 levels. Responses include scan counters, skipped entries and a `truncated` flag with the stopping reason, so callers must present partial results accurately. Searching a smaller folder can complete scans that exceed a server-wide limit.
+Crab Studios maintains this fork of [Pyrohost’s Elytra](https://github.com/pyrohost/elytra), based on [Pterodactyl Wings](https://github.com/pterodactyl/wings).
 
-## 🛠️ Issues & Support
+## Development
 
-Report bugs and request features on our [GitHub repository](https://github.com/pyrohost/elytra).
+Use the Go toolchain specified in [go.mod](go.mod). Run `go test -race ./...` to check the daemon and `make build` to produce `build/elytra`. The race detector requires a C compiler.
 
-## 📄 License
+Set `ELYTRA_TOKEN_ID` and `ELYTRA_TOKEN` in your environment before using the Compose examples. Keep node credentials out of the repository.
 
-Elytra is licensed under the [GNU Affero General Public License v3.0](LICENSE). Original Pterodactyl Wings code retains its [MIT License](ORIGINAL_LICENSE).
+## Licence
+
+Elytra is licensed under the [GNU Affero General Public License v3](LICENSE). The original Wings code retains its [MIT licence](ORIGINAL_LICENSE).
+
+If you modify Elytra and run it as a network service, prominently offer everyone who interacts with that version over the network free access to its corresponding source.

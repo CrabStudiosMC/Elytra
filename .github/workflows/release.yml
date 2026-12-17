@@ -42,6 +42,12 @@ jobs:
           # Make binaries executable
           chmod +x dist/*
 
+      - name: Include licences and attribution
+        run: |
+          cp LICENSE ORIGINAL_LICENSE NOTICE dist/
+          cp src/internal/ufs/LICENSE dist/ufs.LICENSE
+          cp src/internal/ufs/go.LICENSE src/internal/ufs/godirwalk.LICENSE dist/
+
       - name: Generate checksums
         run: |
           cd dist
