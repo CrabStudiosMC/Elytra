@@ -23,13 +23,23 @@ import (
 	"github.com/pyrohost/elytra/src/server/filesystem"
 )
 
+func abortFileRead(c *gin.Context, err error) {
+	if errors.Is(err, os.ErrNotExist) {
+		requestError := middleware.NewError(err)
+		requestError.SetMessage("The requested file or directory does not exist.")
+		requestError.Abort(c, http.StatusNotFound)
+		return
+	}
+	middleware.CaptureAndAbort(c, err)
+}
+
 // getServerFileContents returns the contents of a file on the server.
 func getServerFileContents(c *gin.Context) {
 	s := middleware.ExtractServer(c)
 	p := strings.TrimLeft(c.Query("file"), "/")
 	f, st, err := s.Filesystem().File(p)
 	if err != nil {
-		middleware.CaptureAndAbort(c, err)
+		abortFileRead(c, err)
 		return
 	}
 	defer f.Close()
@@ -85,7 +95,7 @@ func getServerListDirectory(c *gin.Context) {
 				c.Abort()
 				return
 			}
-			middleware.CaptureAndAbort(c, err)
+			abortFileRead(c, err)
 			return
 		}
 
@@ -96,7 +106,7 @@ func getServerListDirectory(c *gin.Context) {
 
 	stats, err := s.Filesystem().ListDirectory(dir)
 	if err != nil {
-		middleware.CaptureAndAbort(c, err)
+		abortFileRead(c, err)
 		return
 	}
 	c.Header("X-Total-Count", strconv.Itoa(len(stats)))
