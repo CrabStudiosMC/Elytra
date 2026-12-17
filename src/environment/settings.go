@@ -181,11 +181,7 @@ func blkioWeightSupported() bool {
 
 type Variables map[string]interface{}
 
-// Get is an ugly hacky function to handle environment variables that get passed
-// through as not-a-string from the Panel. Ideally we'd just say only pass
-// strings, but that is a fragile idea and if a string wasn't passed through
-// you'd cause a crash or the server to become unavailable. For now try to
-// handle the most likely values from the JSON and hope for the best.
+// Get converts the panel's JSON values to strings for the container environment.
 func (v Variables) Get(key string) string {
 	val, ok := v[key]
 	if !ok {
@@ -199,19 +195,14 @@ func (v Variables) Get(key string) string {
 		return strconv.FormatInt(int64(v), 10)
 	case int64:
 		return strconv.FormatInt(v, 10)
-	case float32:
-		return fmt.Sprintf("%f", v)
-	case float64:
+	case float32, float64:
 		return fmt.Sprintf("%f", v)
 	case bool:
 		return strconv.FormatBool(v)
 	case string:
 		return v
 	case nil:
-		// A nullable field on the Panel (e.g. an unset allocation_limit) is sent
-		// as JSON null and arrives here as a nil interface. That is an expected,
-		// normal state — not an anomaly — so treat it as an empty value silently
-		// rather than warning on every server boot/sync.
+		// Unset allocations and other optional panel values may be null.
 		return ""
 	}
 
