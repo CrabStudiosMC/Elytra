@@ -3,7 +3,6 @@ package backup
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"io"
@@ -219,41 +218,7 @@ func (r *S3Repository) repositoryRoot() string {
 
 // Info returns S3 repository information
 func (r *S3Repository) Info(ctx context.Context) (*RepositoryInfo, error) {
-	cmd, err := r.buildCommand(ctx, "repoinfo", "--json")
-	if err != nil {
-		return nil, err
-	}
-
-	output, err := cmd.Output()
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to get repository info")
-	}
-
-	var info struct {
-		Index struct {
-			Blobs []struct {
-				BlobType string `json:"blob_type"`
-				Count    int    `json:"count"`
-				Size     int64  `json:"size"`
-				DataSize int64  `json:"data_size"`
-			} `json:"blobs"`
-		} `json:"index"`
-	}
-
-	if err := json.Unmarshal(output, &info); err != nil {
-		return nil, errors.Wrap(err, "failed to parse repository info")
-	}
-
-	var totalSize int64
-	for _, blob := range info.Index.Blobs {
-		totalSize += blob.DataSize
-	}
-
-	return &RepositoryInfo{
-		TotalSize:     totalSize,
-		SnapshotCount: len(info.Index.Blobs),
-		LastUpdate:    time.Now(),
-	}, nil
+	return readRepositoryInfo(ctx, r)
 }
 
 // CreateSnapshot creates a new backup snapshot
@@ -272,14 +237,7 @@ func (r *S3Repository) CreateSnapshot(ctx context.Context, path string, tags map
 		return nil, errors.New("S3 backup failed")
 	}
 
-	// Extract snapshot ID from output
-	snapshotID := extractSnapshotID(string(output))
-	if snapshotID == "" {
-		return nil, errors.New("failed to extract snapshot ID from output")
-	}
-
-	// Get detailed snapshot info
-	return r.GetSnapshot(ctx, snapshotID)
+	return snapshotFromBackupOutput(ctx, r, output)
 }
 
 // GetSnapshot retrieves a snapshot by ID
@@ -297,56 +255,7 @@ func (r *S3Repository) GetSnapshot(ctx context.Context, id string) (*Snapshot, e
 
 // ListSnapshots lists all snapshots matching the filter
 func (r *S3Repository) ListSnapshots(ctx context.Context, filter map[string]string) ([]*Snapshot, error) {
-	args := appendSnapshotTagFilter([]string{"snapshots", "--json"}, filter)
-
-	cmd, err := r.buildCommand(ctx, args...)
-	if err != nil {
-		return nil, err
-	}
-
-	output, err := cmd.Output()
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to list snapshots")
-	}
-
-	// Handle grouped results
-	var results []struct {
-		GroupKey  json.RawMessage `json:"group_key"`
-		Snapshots []SnapshotInfo  `json:"snapshots"`
-	}
-
-	if err := json.Unmarshal(output, &results); err != nil {
-		return nil, errors.Wrap(err, "failed to parse snapshot list")
-	}
-
-	var snapshots []*Snapshot
-	for _, result := range results {
-		for _, info := range result.Snapshots {
-			snapshots = append(snapshots, snapshotFromInfo(info))
-		}
-	}
-
-	return snapshots, nil
-}
-
-// snapshotExists checks whether a snapshot is present in the repository.
-// Returns (false, nil) only when rustic returned a clean empty result;
-// any rustic/transport failure is surfaced as an error so callers don't
-// confuse "broken repo" with "already gone".
-func (r *S3Repository) snapshotExists(ctx context.Context, id string) (bool, error) {
-	cmd, err := r.buildCommand(ctx, "snapshots", "--json", id)
-	if err != nil {
-		return false, err
-	}
-	output, err := cmd.Output()
-	if err != nil {
-		return false, errors.Wrap(err, "failed to query snapshot")
-	}
-	var snapshots []SnapshotInfo
-	if err := json.Unmarshal(output, &snapshots); err != nil {
-		return false, errors.Wrap(err, "failed to parse snapshot query result")
-	}
-	return len(snapshots) > 0, nil
+	return listRepositorySnapshots(ctx, r, filter)
 }
 
 // DeleteSnapshot deletes a snapshot by ID with retry mechanism for pruning.
@@ -662,123 +571,36 @@ func (r *S3Repository) Prune(ctx context.Context) error {
 
 // GetRepositorySize returns the total size of the repository in bytes
 func (r *S3Repository) GetRepositorySize(ctx context.Context) (int64, error) {
-	// Create a timeout context for the size query
-	sizeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-
-	cmd, err := r.buildCommand(sizeCtx, "repoinfo", "--json")
-	if err != nil {
-		return 0, errors.Wrap(err, "failed to build size query command")
+	size, err := readRepositorySize(ctx, r)
+	if err == nil {
+		r.logger.WithField("total_size_bytes", size).Info("S3 repository size retrieved")
 	}
-
-	// Use Output() instead of CombinedOutput() to get only stdout (pure JSON)
-	// This avoids log messages from stderr mixing into the JSON output
-	output, err := cmd.Output()
-	if err != nil {
-		// Check for context timeout
-		if sizeCtx.Err() == context.DeadlineExceeded {
-			return 0, errors.New("repository size query timed out after 30 seconds")
-		}
-		return 0, errors.New("failed to get repository size")
-	}
-
-	// Parse JSON output to calculate repository size from all repository files
-	var repoInfo struct {
-		Files struct {
-			Repo []struct {
-				Type  string `json:"tpe"`
-				Count int    `json:"count"`
-				Size  int64  `json:"size"`
-			} `json:"repo"`
-		} `json:"files"`
-	}
-
-	if err := json.Unmarshal(output, &repoInfo); err != nil {
-		return 0, errors.New("failed to parse repository info")
-	}
-
-	// Calculate total size from all repository files (actual disk usage)
-	var totalSize int64
-	for _, file := range repoInfo.Files.Repo {
-		totalSize += file.Size
-	}
-
-	r.logger.WithField("total_size_bytes", totalSize).Info("S3 repository size retrieved")
-	return totalSize, nil
+	return size, err
 }
 
 // GetSnapshotSizes returns the actual size of each snapshot in the repository
 func (r *S3Repository) GetSnapshotSizes(ctx context.Context) (map[string]int64, error) {
-	// Create a timeout context for the snapshot size query
-	sizeCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
-	defer cancel()
-
-	snapshots, err := r.ListSnapshots(sizeCtx, nil)
-	if err != nil {
-		if sizeCtx.Err() == context.DeadlineExceeded {
-			return nil, errors.New("snapshot list query timed out after 60 seconds")
-		}
-		return nil, errors.Wrap(err, "failed to get snapshot list")
+	sizes, err := readSnapshotSizes(ctx, r)
+	if err == nil {
+		r.logger.WithField("snapshot_count", len(sizes)).Info("S3 snapshot sizes retrieved")
 	}
-
-	snapshotSizes := make(map[string]int64, len(snapshots))
-	for _, snapshot := range snapshots {
-		snapshotSizes[snapshot.ID] = snapshot.Size
-	}
-
-	r.logger.WithField("snapshot_count", len(snapshotSizes)).Info("S3 snapshot sizes retrieved")
-	return snapshotSizes, nil
+	return sizes, err
 }
 
 // RestoreSnapshot restores a snapshot to the target path
 func (r *S3Repository) RestoreSnapshot(ctx context.Context, snapshotID string, targetPath string, sourcePath string) error {
-	snapshot, err := resolveRepositorySnapshot(ctx, r, snapshotID)
-	if err != nil {
-		return errors.Wrap(err, "failed to resolve snapshot before restore")
-	}
-
-	// Build restore target (snapshot:path format)
-	restoreTarget := fmt.Sprintf("%s:%s", snapshot.ID, sourcePath)
-
-	cmd, err := r.buildCommand(ctx, "restore", restoreTarget, targetPath)
-	if err != nil {
-		return errors.Wrap(err, "failed to build restore command")
-	}
-
-	output, err := runRusticWithBoundedDiagnostics(cmd)
-	if err != nil {
-		summary := summarizeRusticFailure("restore", output, err)
-		r.logger.WithFields(log.Fields{
-			"snapshot_id": snapshot.ID,
-			"summary":     summary,
-		}).Error("rustic restore command failed")
-		return errors.Errorf("S3 restore failed: %s", summary)
-	}
-
-	return nil
+	return restoreRepositorySnapshot(ctx, r, r.logger, "S3", snapshotID, targetPath, sourcePath)
 }
 
 // streamSnapshotTarGz asks rustic to reconstruct the selected S3 snapshot
 // directly as a gzip-compressed tar stream. No full restore is written to the
 // daemon's temporary filesystem before the response begins.
 func (r *S3Repository) streamSnapshotTarGz(ctx context.Context, target string, writer io.Writer) error {
-	cmd, err := r.buildCommand(ctx, rusticDumpArgs(target)...)
-	if err != nil {
-		return errors.Wrap(err, "failed to build rustic archive command")
-	}
-	return streamRusticCommand(ctx, cmd, writer)
+	return streamRepositoryArchive(ctx, r, target, writer)
 }
 
 func (r *S3Repository) snapshotRestoreMetadata(ctx context.Context, snapshotID, sourcePath string) (int64, int64, error) {
-	target, err := rusticDumpTarget(snapshotID, sourcePath)
-	if err != nil {
-		return 0, 0, err
-	}
-	cmd, err := r.buildCommand(ctx, rusticSnapshotSummaryArgs(target)...)
-	if err != nil {
-		return 0, 0, errors.Wrap(err, "failed to build Rustic snapshot metadata command")
-	}
-	return runRusticSnapshotSummary(ctx, cmd)
+	return readSnapshotRestoreMetadata(ctx, r, snapshotID, sourcePath)
 }
 
 // Destroy permanently purges all current objects, historical versions, delete
@@ -812,12 +634,7 @@ func rusticS3RepositoryIsAbsent(output string) bool {
 
 // Check runs `rustic check` against the repository to detect corruption.
 func (r *S3Repository) Check(ctx context.Context, opts CheckOptions) (*CheckResult, error) {
-	args, mode := buildCheckArgs(opts)
-	cmd, err := r.buildCommand(ctx, args...)
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to build check command")
-	}
-	return runCheckCommand(cmd, mode, r.logger), nil
+	return checkRepository(ctx, r, r.logger, opts)
 }
 
 // Close cleans up temporary files and directories
