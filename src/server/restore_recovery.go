@@ -2,7 +2,6 @@ package server
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -209,25 +208,8 @@ func (s *Server) RecoverRusticRestore(ctx context.Context, operation RusticResto
 
 	case serverfs.RestoreExchangeCommitted:
 		denylist := append([]string(nil), s.Config().Egg.FileDenylist...)
-		newFS, verifyErr := serverfs.New(operation.LivePath, s.DiskSpace(), denylist)
-		if verifyErr == nil {
-			// Ownership was normalized and the complete stage was synced before
-			// the checkpoint/exchange. Recovery must remain read-only here: a
-			// post-exchange Chown followed by old-root deletion could otherwise
-			// make unsynced metadata the only surviving server tree.
-			verifyErr = serverfs.ValidateRestoreTree(operation.LivePath)
-		}
-		var usage int64
-		if verifyErr == nil {
-			usage, verifyErr = newFS.RecalculateDiskUsage()
-		}
-		if verifyErr == nil && newFS.MaxDisk() > 0 && usage > newFS.MaxDisk() {
-			verifyErr = fmt.Errorf("restored data uses %d bytes, exceeding the %d byte quota", usage, newFS.MaxDisk())
-		}
+		newFS, verifyErr := s.openVerifiedRestore(operation.LivePath, denylist)
 		if verifyErr != nil {
-			if newFS != nil {
-				_ = newFS.UnixFS().Close()
-			}
 			return RusticRestoreRecoveryOutcome{
 				Disposition: RusticRestoreRecoveryUnresolved,
 				Reason:      "the exchanged restore tree failed safety or quota verification: " + verifyErr.Error(),
