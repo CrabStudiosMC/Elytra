@@ -5,12 +5,33 @@ import (
 	"io"
 	"net/http"
 
-	"github.com/apex/log"
 	"github.com/gin-gonic/gin"
 
 	"github.com/pyrohost/elytra/src/router/middleware"
 	"github.com/pyrohost/elytra/src/server/backup"
 )
+
+func validBackupAdapter(c *gin.Context, adapter backup.AdapterType) bool {
+	switch adapter {
+	case backup.RusticLocalAdapter, backup.RusticS3Adapter:
+		return true
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid backup adapter type: " + string(adapter)})
+		return false
+	}
+}
+
+func respondBackupQueued(c *gin.Context, jobID, requestID, message string) {
+	response := gin.H{
+		"job_id":  jobID,
+		"status":  "accepted",
+		"message": message,
+	}
+	if requestID != "" {
+		response["request_id"] = requestID
+	}
+	c.JSON(http.StatusAccepted, response)
+}
 
 // postServerBackup initiates a backup operation asynchronously and returns a job ID
 func postServerBackup(c *gin.Context) {
@@ -28,21 +49,10 @@ func postServerBackup(c *gin.Context) {
 		return
 	}
 
-	// Validate adapter type
-	switch data.Adapter {
-	case backup.RusticLocalAdapter, backup.RusticS3Adapter:
-		// Valid adapter types
-	default:
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Invalid backup adapter type: " + string(data.Adapter),
-		})
-		return
-	}
-	if !legacyMutationRequestIDAllowed(c, data.RequestID) {
+	if !validBackupAdapter(c, data.Adapter) || !legacyMutationRequestIDAllowed(c, data.RequestID) {
 		return
 	}
 
-	// Create job data for our new system
 	jobData := map[string]interface{}{
 		"server_id":    s.ID(),
 		"backup_uuid":  data.Uuid,
@@ -51,7 +61,6 @@ func postServerBackup(c *gin.Context) {
 		"name":         data.Name,
 	}
 
-	// Submit job to manager
 	jobID, err := manager.CreateJobWithRequestID("backup_create", jobData, data.RequestID)
 	if err != nil {
 		c.JSON(jobCreationErrorStatus(err), gin.H{
@@ -60,15 +69,7 @@ func postServerBackup(c *gin.Context) {
 		return
 	}
 
-	response := gin.H{
-		"job_id":  jobID,
-		"status":  "accepted",
-		"message": "Backup job has been queued for processing",
-	}
-	if data.RequestID != "" {
-		response["request_id"] = data.RequestID
-	}
-	c.JSON(http.StatusAccepted, response)
+	respondBackupQueued(c, jobID, data.RequestID, "Backup job has been queued for processing")
 }
 
 // postServerRestoreBackup initiates a backup restoration operation asynchronously and returns a job ID
@@ -91,7 +92,6 @@ func postServerRestoreBackup(c *gin.Context) {
 		return
 	}
 
-	// Create job data for our new system
 	jobData := map[string]interface{}{
 		"server_id":          s.ID(),
 		"backup_uuid":        backupUuid,
@@ -101,7 +101,6 @@ func postServerRestoreBackup(c *gin.Context) {
 		"download_url":       data.DownloadUrl,
 	}
 
-	// Submit job to manager
 	jobID, err := manager.CreateJobWithRequestID("backup_restore", jobData, data.RequestID)
 	if err != nil {
 		c.JSON(jobCreationErrorStatus(err), gin.H{
@@ -110,15 +109,7 @@ func postServerRestoreBackup(c *gin.Context) {
 		return
 	}
 
-	response := gin.H{
-		"job_id":  jobID,
-		"status":  "accepted",
-		"message": "Backup restoration job has been queued for processing",
-	}
-	if data.RequestID != "" {
-		response["request_id"] = data.RequestID
-	}
-	c.JSON(http.StatusAccepted, response)
+	respondBackupQueued(c, jobID, data.RequestID, "Backup restoration job has been queued for processing")
 }
 
 // deleteServerBackup initiates a backup deletion operation asynchronously and returns a job ID
@@ -136,21 +127,10 @@ func deleteServerBackup(c *gin.Context) {
 		return
 	}
 
-	// Validate adapter type
-	switch backup.AdapterType(data.AdapterType) {
-	case backup.RusticLocalAdapter, backup.RusticS3Adapter:
-		// Valid adapter types
-	default:
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "Invalid backup adapter type: " + data.AdapterType,
-		})
-		return
-	}
-	if !legacyMutationRequestIDAllowed(c, data.RequestID) {
+	if !validBackupAdapter(c, backup.AdapterType(data.AdapterType)) || !legacyMutationRequestIDAllowed(c, data.RequestID) {
 		return
 	}
 
-	// Create job data for our new system
 	jobData := map[string]interface{}{
 		"server_id":    s.ID(),
 		"backup_uuid":  backupUuid,
@@ -162,15 +142,6 @@ func deleteServerBackup(c *gin.Context) {
 		jobData["snapshot_id"] = data.SnapshotId
 	}
 
-	// DEBUG: Log what data we received
-	log.WithFields(log.Fields{
-		"backup_uuid":  backupUuid,
-		"adapter_type": data.AdapterType,
-		"snapshot_id":  data.SnapshotId,
-		"job_data":     jobData,
-	}).Info("DEBUG: Router received deletion request")
-
-	// Submit job to manager
 	jobID, err := manager.CreateJobWithRequestID("backup_delete", jobData, data.RequestID)
 	if err != nil {
 		c.JSON(jobCreationErrorStatus(err), gin.H{
@@ -179,15 +150,7 @@ func deleteServerBackup(c *gin.Context) {
 		return
 	}
 
-	response := gin.H{
-		"job_id":  jobID,
-		"status":  "accepted",
-		"message": "Backup deletion job has been queued for processing",
-	}
-	if data.RequestID != "" {
-		response["request_id"] = data.RequestID
-	}
-	c.JSON(http.StatusAccepted, response)
+	respondBackupQueued(c, jobID, data.RequestID, "Backup deletion job has been queued for processing")
 }
 
 // postServerBackupIntegrityCheck queues a durable rustic integrity check. The
@@ -210,8 +173,7 @@ func postServerBackupIntegrityCheck(c *gin.Context) {
 	switch mode {
 	case "", "index":
 		mode = "index"
-	case "subset-5":
-	case "full":
+	case "subset-5", "full":
 	default:
 		c.JSON(http.StatusBadRequest, gin.H{"error": "unknown mode: " + mode})
 		return
@@ -226,13 +188,5 @@ func postServerBackupIntegrityCheck(c *gin.Context) {
 		return
 	}
 
-	response := gin.H{
-		"job_id":  jobID,
-		"status":  "accepted",
-		"message": "Backup integrity check has been queued for processing",
-	}
-	if body.RequestID != "" {
-		response["request_id"] = body.RequestID
-	}
-	c.JSON(http.StatusAccepted, response)
+	respondBackupQueued(c, jobID, body.RequestID, "Backup integrity check has been queued for processing")
 }
