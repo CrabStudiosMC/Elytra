@@ -275,7 +275,5 @@ func openFdAt(dirfd int, name string) (File, error) {
 
 		return nil, err
 	}
-	// This is stupid, os.NewFile immediately casts `fd` to an `int`, but wants
-	// it to be passed as a `uintptr`.
 	return os.NewFile(uintptr(fd), name), nil
 }

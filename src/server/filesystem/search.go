@@ -50,6 +50,10 @@ type SearchResponse struct {
 	BytesRead          int64          `json:"bytes_read"`
 }
 
+func (out *SearchResponse) truncate(reason string) {
+	out.Truncated, out.Reason = true, &reason
+}
+
 type searchLimits struct {
 	results, entries, depth int
 	fileBytes, totalBytes   int64
@@ -72,7 +76,11 @@ func (fs *Filesystem) search(parent context.Context, options SearchOptions, limi
 	if options.Directory == "" {
 		options.Directory = "/"
 	}
-	if !utf8.ValidString(options.Query) || utf8.RuneCountInString(options.Query) < 1 || utf8.RuneCountInString(options.Query) > 256 || strings.ContainsAny(options.Query, "\r\n\x00") || (options.Mode != "name" && options.Mode != "content") {
+	if options.Mode != "name" && options.Mode != "content" {
+		return out, ErrInvalidSearch
+	}
+	if options.Query == "" || !utf8.ValidString(options.Query) ||
+		utf8.RuneCountInString(options.Query) > 256 || strings.ContainsAny(options.Query, "\r\n\x00") {
 		return out, ErrInvalidSearch
 	}
 	if !fs.searchRunning.CompareAndSwap(false, true) {
@@ -91,180 +99,186 @@ func (fs *Filesystem) search(parent context.Context, options SearchOptions, limi
 	}
 	dir, err := fs.openSearchDirectory(ctx, root)
 	if err != nil {
-		if parent.Err() != nil {
-			return out, parent.Err()
+		if err := parent.Err(); err != nil {
+			return out, err
 		}
 		if ctx.Err() != nil {
-			reason := "time"
-			out.Truncated, out.Reason = true, &reason
+			out.truncate("time")
 			return out, nil
 		}
 		return out, fmt.Errorf("%w: cannot open search directory", ErrInvalidSearch)
 	}
 	defer dir.Close()
 
-	query := options.Query
 	if !options.CaseSensitive {
-		query = strings.ToLower(query)
+		options.Query = strings.ToLower(options.Query)
 	}
-	var buffer []byte
+	scan := fileSearch{fs: fs, options: options, limits: limits, out: &out}
 	if options.Mode == "content" {
-		buffer = make([]byte, limits.fileBytes)
+		scan.buffer = make([]byte, limits.fileBytes)
 	}
-	stop := func(reason string) bool {
-		out.Truncated, out.Reason = true, &reason
-		return false
-	}
-	check := func() bool {
-		if ctx.Err() != nil {
-			return stop("time")
-		}
-		return true
-	}
-	var walk func(ufs.File, string, int) bool
-	walk = func(dir ufs.File, relative string, depth int) bool {
-		for {
-			if !check() {
-				return false
-			}
-			names, readErr := dir.Readdirnames(128)
-			for _, name := range names {
-				if !check() {
-					return false
-				}
-				if out.ScannedEntries >= limits.entries {
-					return stop("entries")
-				}
-				out.ScannedEntries++
-				entry, err := fs.unixFS.Lstatat(int(dir.Fd()), name)
-				if err != nil {
-					out.SkippedFiles++
-					continue
-				}
-				entryPath := path.Join(relative, name)
-				isDirectory := entry.IsDir()
-				deniedPath := entryPath
-				if isDirectory {
-					deniedPath += "/"
-				}
-				if fs.IsIgnored(deniedPath) != nil || entry.Mode()&ufs.ModeSymlink != 0 || (!isDirectory && !entry.Mode().IsRegular()) {
-					if isDirectory {
-						out.SkippedDirectories++
-					} else {
-						out.SkippedFiles++
-					}
-					continue
-				}
-				if options.Mode == "name" {
-					candidate := name
-					if !options.CaseSensitive {
-						candidate = strings.ToLower(candidate)
-					}
-					if strings.Contains(candidate, query) {
-						out.Results = append(out.Results, SearchResult{Path: "/" + entryPath, Name: name, IsFile: !isDirectory})
-						if len(out.Results) >= limits.results {
-							return stop("results")
-						}
-					}
-				}
-				if isDirectory {
-					if depth >= limits.depth {
-						out.SkippedDirectories++
-						continue
-					}
-					child, err := fs.unixFS.OpenFileat(int(dir.Fd()), name, ufs.O_RDONLY|ufs.O_DIRECTORY, 0)
-					if err != nil {
-						out.SkippedDirectories++
-						continue
-					}
-					keepGoing := walk(child, entryPath, depth+1)
-					child.Close()
-					if !keepGoing {
-						return false
-					}
-				} else if options.Mode == "content" {
-					if !searchableTextFile(name) {
-						out.SkippedFiles++
-						continue
-					}
-					// Open relative to the pinned parent descriptor, with O_NOFOLLOW
-					// enforced by UnixFS. Nonblocking mode also prevents a concurrent FIFO swap
-					// from blocking the open before the descriptor type can be checked.
-					file, err := fs.openSearchFile(dir, name)
-					if err != nil {
-						out.SkippedFiles++
-						continue
-					}
-					info, err := file.Stat()
-					if err != nil || !info.Mode().IsRegular() || info.Size() > limits.fileBytes {
-						file.Close()
-						out.SkippedFiles++
-						continue
-					}
-					if info.Size() > limits.totalBytes-out.BytesRead {
-						file.Close()
-						return stop("bytes")
-					}
-					n := 0
-					// Read the size observed on the pinned descriptor; concurrent appends
-					// belong to the next search, as with the file contents endpoint.
-					expected := int(info.Size())
-					for n < expected {
-						if !check() {
-							file.Close()
-							return false
-						}
-						remaining := limits.totalBytes - out.BytesRead
-						if remaining <= 0 {
-							file.Close()
-							return stop("bytes")
-						}
-						end := min(n+32768, expected, n+int(remaining))
-						count, err := file.Read(buffer[n:end])
-						n += count
-						out.BytesRead += int64(count)
-						if err != nil {
-							if err != io.EOF {
-								n = -1
-							}
-							break
-						}
-						if count == 0 {
-							n = -1
-							break
-						}
-					}
-					file.Close()
-					if n != expected || !searchableText(buffer[:max(n, 0)]) {
-						out.SkippedFiles++
-						continue
-					}
-					out.ScannedFiles++
-					line, preview, found := firstSearchLine(buffer[:n], query, options.CaseSensitive)
-					if found {
-						out.Results = append(out.Results, SearchResult{Path: "/" + entryPath, Name: name, IsFile: true, Line: line, Preview: preview})
-						if len(out.Results) >= limits.results {
-							return stop("results")
-						}
-					}
-				}
-			}
-			if readErr != nil {
-				if readErr != io.EOF {
-					out.SkippedDirectories++
-				}
-				return true
-			}
-		}
-	}
-	walk(dir, root, 0)
-	if parent.Err() != nil {
-		return out, parent.Err()
-	}
-	return out, nil
+	scan.walk(ctx, dir, root, 0)
+	return out, parent.Err()
 }
 
-// Open without waiting for a writer if a regular file was replaced by a FIFO.
+// One depth-first walk shares a byte budget and a single file buffer.
+type fileSearch struct {
+	fs      *Filesystem
+	options SearchOptions
+	limits  searchLimits
+	out     *SearchResponse
+	buffer  []byte
+}
+
+func (s *fileSearch) add(result SearchResult) {
+	s.out.Results = append(s.out.Results, result)
+	if len(s.out.Results) >= s.limits.results {
+		s.out.truncate("results")
+	}
+}
+
+func (s *fileSearch) walk(ctx context.Context, dir ufs.File, relative string, depth int) {
+	for {
+		if ctx.Err() != nil {
+			s.out.truncate("time")
+			return
+		}
+		names, err := dir.Readdirnames(128)
+		for _, name := range names {
+			if ctx.Err() != nil {
+				s.out.truncate("time")
+				return
+			}
+			if s.out.ScannedEntries >= s.limits.entries {
+				s.out.truncate("entries")
+				return
+			}
+			s.out.ScannedEntries++
+			s.visit(ctx, dir, relative, name, depth)
+			if s.out.Truncated {
+				return
+			}
+		}
+		if err != nil {
+			if err != io.EOF {
+				s.out.SkippedDirectories++
+			}
+			return
+		}
+	}
+}
+
+func (s *fileSearch) visit(ctx context.Context, dir ufs.File, relative, name string, depth int) {
+	entry, err := s.fs.unixFS.Lstatat(int(dir.Fd()), name)
+	if err != nil {
+		s.out.SkippedFiles++
+		return
+	}
+	entryPath := path.Join(relative, name)
+	isDirectory := entry.IsDir()
+	deniedPath := entryPath
+	if isDirectory {
+		deniedPath += "/"
+	}
+	if s.fs.IsIgnored(deniedPath) != nil || entry.Mode()&ufs.ModeSymlink != 0 || (!isDirectory && !entry.Mode().IsRegular()) {
+		if isDirectory {
+			s.out.SkippedDirectories++
+		} else {
+			s.out.SkippedFiles++
+		}
+		return
+	}
+
+	// A directory can match by name even if we cannot descend into it.
+	if s.options.Mode == "name" {
+		candidate := name
+		if !s.options.CaseSensitive {
+			candidate = strings.ToLower(candidate)
+		}
+		if strings.Contains(candidate, s.options.Query) {
+			s.add(SearchResult{Path: "/" + entryPath, Name: name, IsFile: !isDirectory})
+			if s.out.Truncated {
+				return
+			}
+		}
+	}
+
+	if isDirectory {
+		if depth >= s.limits.depth {
+			s.out.SkippedDirectories++
+			return
+		}
+		child, err := s.fs.unixFS.OpenFileat(int(dir.Fd()), name, ufs.O_RDONLY|ufs.O_DIRECTORY, 0)
+		if err != nil {
+			s.out.SkippedDirectories++
+			return
+		}
+		defer child.Close()
+		s.walk(ctx, child, entryPath, depth+1)
+	} else if s.options.Mode == "content" {
+		s.searchContent(ctx, dir, entryPath, name)
+	}
+}
+
+func (s *fileSearch) searchContent(ctx context.Context, dir ufs.File, entryPath, name string) {
+	content := s.readContent(ctx, dir, name)
+	if s.out.Truncated {
+		return
+	}
+	if content == nil || !searchableText(content) {
+		s.out.SkippedFiles++
+		return
+	}
+	s.out.ScannedFiles++
+	line, preview, found := firstSearchLine(content, s.options.Query, s.options.CaseSensitive)
+	if found {
+		s.add(SearchResult{Path: "/" + entryPath, Name: name, IsFile: true, Line: line, Preview: preview})
+	}
+}
+
+// readContent returns a view of the shared buffer, or nil for an unreadable or
+// unsupported file. Empty files return a non-nil, zero-length view.
+func (s *fileSearch) readContent(ctx context.Context, dir ufs.File, name string) []byte {
+	if !searchableTextFile(name) {
+		return nil
+	}
+	file, err := s.fs.openSearchFile(dir, name)
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > s.limits.fileBytes {
+		return nil
+	}
+	if info.Size() > s.limits.totalBytes-s.out.BytesRead {
+		s.out.truncate("bytes")
+		return nil
+	}
+
+	// Read only the size observed on the pinned descriptor. Concurrent appends
+	// belong to the next search and cannot take us over the byte budget.
+	content := s.buffer[:info.Size()]
+	for n := 0; n < len(content); {
+		if ctx.Err() != nil {
+			s.out.truncate("time")
+			return nil
+		}
+		count, err := file.Read(content[n:min(n+32768, len(content))])
+		n += count
+		s.out.BytesRead += int64(count)
+		if err == io.EOF && n == len(content) {
+			break
+		}
+		if err != nil || count == 0 {
+			return nil
+		}
+	}
+	return content
+}
+
+// UnixFS enforces O_NOFOLLOW relative to the pinned parent. O_NONBLOCK
+// prevents waiting for a writer if a regular file was replaced by a FIFO.
 func (fs *Filesystem) openSearchFile(dir ufs.File, name string) (ufs.File, error) {
 	return fs.unixFS.OpenFileat(int(dir.Fd()), name, ufs.O_RDONLY|unix.O_NONBLOCK, 0)
 }
