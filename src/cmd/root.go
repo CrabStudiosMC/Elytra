@@ -1,46 +1,26 @@
 package cmd
 
 import (
-	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	log2 "log"
-	"net"
 	"net/http"
-	_ "net/http/pprof"
 	"os"
-	"os/signal"
 	"path"
 	"path/filepath"
-	"runtime"
-	"strconv"
-	"syscall"
 	"time"
 
 	"github.com/NYTimes/logrotate"
 	"github.com/apex/log"
 	"github.com/apex/log/handlers/multi"
-	"github.com/docker/docker/client"
-	"github.com/gammazero/workerpool"
 	"github.com/mitchellh/colorstring"
 	"github.com/spf13/cobra"
-	"golang.org/x/crypto/acme"
-	"golang.org/x/crypto/acme/autocert"
 
 	"github.com/pyrohost/elytra/src/config"
-	"github.com/pyrohost/elytra/src/environment"
 	"github.com/pyrohost/elytra/src/internal/cron"
-	"github.com/pyrohost/elytra/src/internal/database"
-	"github.com/pyrohost/elytra/src/internal/network"
-	"github.com/pyrohost/elytra/src/internal/rustic"
 	"github.com/pyrohost/elytra/src/jobs"
 	"github.com/pyrohost/elytra/src/loggers/cli"
-	"github.com/pyrohost/elytra/src/remote"
-	"github.com/pyrohost/elytra/src/router"
-	"github.com/pyrohost/elytra/src/server"
-	serverbackup "github.com/pyrohost/elytra/src/server/backup"
-	"github.com/pyrohost/elytra/src/sftp"
 	"github.com/pyrohost/elytra/src/system"
 )
 
@@ -147,441 +127,62 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		return
 	}
 	defer jobStateLock.Close()
-	cleanup, cleanupErr := serverbackup.CleanupDownloadStaging()
-	if cleanupErr != nil {
-		// Backup staging cleanup must never prevent servers from starting. A
-		// later download will still fail closed if its private staging root is
-		// not safe to use.
-		log.WithError(cleanupErr).Warn("failed to completely clean stale backup download staging data")
-	}
-	if cleanup.Removed > 0 || cleanup.Preserved > 0 || cleanup.Skipped > 0 {
-		log.WithFields(log.Fields{
-			"removed":   cleanup.Removed,
-			"preserved": cleanup.Preserved,
-			"skipped":   cleanup.Skipped,
-		}).Info("checked backup download staging data")
-	}
-	profileCleanup, profileCleanupErr := serverbackup.CleanupRusticS3Profiles()
-	if profileCleanupErr != nil {
-		// A cleanup failure degrades only backup credential hygiene; it must not
-		// take running game servers or the node control plane offline. Newly
-		// created profiles still use private marked directories and fail closed.
-		log.WithError(profileCleanupErr).Warn("failed to completely clean stale Rustic S3 profile data")
-	}
-	if profileCleanup.Removed > 0 || profileCleanup.Preserved > 0 || profileCleanup.Skipped > 0 {
-		log.WithFields(log.Fields{
-			"removed":   profileCleanup.Removed,
-			"preserved": profileCleanup.Preserved,
-			"skipped":   profileCleanup.Skipped,
-		}).Info("checked Rustic S3 profile temporary data")
-	}
-	if err := config.EnsurePterodactylUser(); err != nil {
-		log.WithField("error", err).Fatal("failed to create the daemon system user")
-		return
-	}
-	if err := config.ConfigurePasswd(); err != nil {
-		log.WithField("error", err).Fatal("failed to configure container passwd file")
-		return
-	}
-	log.WithFields(log.Fields{
-		"username": config.Get().System.Username,
-		"uid":      config.Get().System.User.Uid,
-		"gid":      config.Get().System.User.Gid,
-	}).Info("configured system user successfully")
+
+	cleanBackupFiles()
+	configureSystemUser()
 	if err := config.EnableLogRotation(); err != nil {
 		log.WithField("error", err).Fatal("failed to configure log rotation on the system")
-		return
 	}
+	checkRusticBinary()
 
-	rusticConfig := config.Get().System.Backups.Rustic
-	rusticBinary, rusticBinaryErr := rustic.ResolveBinaryPath(rusticConfig.BinaryPath)
-	if rusticBinaryErr == nil {
-		log.WithField("binary_path", rusticBinary).Info("rustic backup functionality is available")
-	} else {
-		rusticEnabled := rusticConfig.Local.Enabled || rusticConfig.S3.Enabled
-
-		if rusticConfig.BinaryPath != "" && rusticConfig.BinaryPath != "rustic" {
-			log.WithError(rusticBinaryErr).WithField("binary_path", rusticConfig.BinaryPath).Error("rustic binary is unavailable at the configured path; backup operations will fail until the node image or configuration is repaired")
-		} else if rusticEnabled {
-			// Backup tooling is deliberately not a prerequisite for server process,
-			// console, SFTP, or filesystem management. Individual backup jobs fail
-			// durably and alert through their normal callbacks; taking the whole node
-			// offline would turn an isolated backup packaging fault into a gameplay
-			// and control-plane outage.
-			log.Error("rustic backups are enabled but the binary is unavailable; continuing with backup functionality degraded")
-		} else {
-			log.Warn("rustic not found in PATH - rustic backup functionality will not be available")
-		}
-	}
-
-	t := config.Get().Token
-	pclient := remote.New(
-		config.Get().PanelLocation,
-		remote.WithCredentials(t.ID, t.Token),
-		remote.WithHttpClient(&http.Client{
-			Timeout: time.Second * time.Duration(config.Get().RemoteQuery.Timeout),
-		}),
-	)
-
-	if err := database.Initialize(); err != nil {
-		log.WithField("error", err).Fatal("failed to initialize database")
-		return
-	}
-
-	manager, err := server.NewManager(cmd.Context(), pclient)
-	if err != nil {
-		log.WithField("error", err).Fatal("failed to load server configurations")
-		return
-	}
-
+	ctx := cmd.Context()
+	manager := loadServerManager(ctx)
 	sys := config.Get().System
-	deletionCleanups := server.NewDeletionCleanupManager(sys.GetDeletionCleanupPath(), sys.Data)
-	if err := deletionCleanups.Load(); err != nil {
-		log.WithField("error", err).Fatal("failed to load durable server deletion cleanup state")
-		return
-	}
-	if err := deletionCleanups.Reconcile(manager.Keys()); err != nil {
-		log.WithField("error", err).Fatal("failed to reconcile durable server deletion cleanup state")
-		return
-	}
-	for _, serverID := range deletionCleanups.TombstonedServerIDs() {
-		if stale, ok := manager.Get(serverID); ok {
-			// A committed deletion tombstone takes precedence over stale Panel
-			// state so the server cannot be bootstrapped while cleanup replays.
-			stale.CleanupForDestroy()
-			_ = stale.Filesystem().UnixFS().Close()
-			manager.Remove(func(match *server.Server) bool { return match.ID() == serverID })
-			log.WithField("server", serverID).Warn("skipping server bootstrap while committed deletion cleanup replays")
-		}
-	}
-	manager.SetDeletionCleanupManager(deletionCleanups)
+	deletionCleanups := reconcileDeletions(manager, &sys)
+	configureDocker(ctx)
 
-	if err := environment.ConfigureDocker(cmd.Context()); err != nil {
-		log.WithField("error", err).Fatal("failed to configure docker environment")
-		return
-	}
-
-	if err := config.WriteToDisk(config.Get()); err != nil {
-		if !errors.Is(err, syscall.EROFS) {
-			log.WithField("error", err).Error("failed to write configuration to disk")
-		} else {
-			log.WithField("error", err).Debug("failed to write configuration to disk")
-		}
-	}
-
-	// Durable restore evidence must be loaded and applied before anything can
-	// bootstrap Paper or admit SFTP/HTTP/filesystem activity. Job workers remain
-	// stopped until normal Docker bootstrap has finished below.
-	jobManager := jobs.NewManager(4)     // 4 worker threads
-	jobManager.SetClient(pclient)        // Set client for Panel notifications
-	jobManager.SetServerManager(manager) // Set server manager for WebSocket events
-	jobs.SetupJobs(jobManager, manager, pclient)
-	if err := jobManager.SetStatePath(sys.GetJobsPath()); err != nil {
-		log.WithError(err).Fatal("failed to configure persistent job state")
-		return
-	}
-	for _, serverID := range deletionCleanups.TombstonedServerIDs() {
-		jobManager.SealServer(serverID)
-	}
-	if err := jobManager.LoadState(); err != nil {
-		log.WithError(err).Fatal("failed to safely reload persistent job state")
-		return
-	}
-	if err := jobManager.QuarantinePreparedRusticRestores(cmd.Context()); err != nil {
-		log.WithError(err).Fatal("failed to quarantine interrupted server restoration before startup admission")
-		return
-	}
+	// Quarantine interrupted restores before booting servers or accepting requests.
+	jobManager := loadJobs(ctx, manager, sys.GetJobsPath())
 	skipPanelStateReset := jobManager.HasUnresolvedRestoreRecovery()
-
-	// Just for some nice log output.
-	for _, s := range manager.All() {
-		log.WithField("server", s.ID()).Info("finished loading configuration for server")
-	}
-
-	states, err := manager.ReadStates()
-	if err != nil {
-		log.WithField("error", err).Error("failed to retrieve locally cached server states from disk, assuming all servers in offline state")
-	}
-
-	ticker := time.NewTicker(time.Minute)
-	// Every minute, write the current server states to the disk to allow for a more
-	// seamless hard-reboot process in which elytra will re-sync server states based
-	// on its last tracked state.
-	go func() {
-		for {
-			select {
-			case <-ticker.C:
-				if err := manager.PersistStates(); err != nil {
-					log.WithField("error", err).Warn("failed to persist server states to disk")
-				}
-			case <-cmd.Context().Done():
-				ticker.Stop()
-				return
-			}
-		}
-	}()
-
-	// Create a new workerpool that limits us to 4 servers being bootstrapped at a time
-	// on Elytra. This allows us to ensure the environment exists, write configurations,
-	// and reboot processes without causing a slow-down due to sequential booting.
-	pool := workerpool.New(4)
-	for _, serv := range manager.All() {
-		s := serv
-		if s.IsFilesystemQuarantined() {
-			s.Log().Warn("skipping server bootstrap while durable restore recovery is pending")
-			continue
-		}
-
-		// For each server ensure the minimal environment is confiugured for the server.
-		if err := s.EnsureDataDirectoryExists(); err != nil {
-			s.Log().Error("could not create base environment for server: not loading server...")
-			continue
-		}
-
-		pool.Submit(func() {
-			s.Log().Info("configuring server environment and restoring to previous state")
-			var st string
-			if state, exists := states[s.ID()]; exists {
-				st = state
-			}
-
-			// Use a timed context here to avoid booting issues where Docker hangs for a
-			// specific container that would cause Elytra to be un-bootable until the entire
-			// machine is rebooted. It is much better for us to just have a single failed
-			// server instance than an entire offline node.
-			//
-			// @see https://github.com/pterodactyl/panel/issues/2475
-			// @see https://github.com/pterodactyl/panel/issues/3358
-			ctx, cancel := context.WithTimeout(cmd.Context(), time.Second*30)
-			defer cancel()
-
-			r, err := s.Environment.IsRunning(ctx)
-			// We ignore missing containers because we don't want to actually block booting of elytra at this
-			// point. If we didn't do this, and you pruned all the images and then started elytra you could
-			// end up waiting a long period of time for all the images to be re-pulled on Elytra boot rather
-			// than when the server itself is started.
-			if err != nil && !client.IsErrNotFound(err) {
-				s.Log().WithField("error", err).Error("error checking server environment status")
-			}
-
-			// Check if the server was previously running. If so, attempt to start the server now so that Elytra
-			// can pick up where it left off. If the environment does not exist at all, just create it and then allow
-			// the normal flow to execute.
-			//
-			// This does mean that booting elytra after a catastrophic machine crash and wiping out the Docker images
-			// as a result will result in a slow boot.
-			if !r && (st == environment.ProcessRunningState || st == environment.ProcessStartingState) {
-				if err := s.HandlePowerAction(server.PowerActionStart); err != nil {
-					s.Log().WithField("error", err).Warn("failed to return server to running state")
-				}
-			} else if r || (!r && s.IsRunning()) {
-				// If the server is currently running on Docker, mark the process as being in that state.
-				// We never want to stop an instance that is currently running external from Elytra since
-				// that is a good way of keeping things running even if Elytra gets in a very corrupted state.
-				//
-				// This will also validate that a server process is running if the last tracked state we have
-				// is that it was running, but we see that the container process is not currently running.
-				s.Log().Info("detected server is running, re-attaching to process...")
-
-				s.Environment.SetState(environment.ProcessRunningState)
-				if err := s.Environment.Attach(ctx); err != nil {
-					s.Log().WithField("error", err).Warn("failed to attach to running server environment")
-				}
-			} else {
-				// At this point we've determined that the server should indeed be in an offline state, so we'll
-				// make a call to set that state just to ensure we don't ever accidentally end up with some invalid
-				// state being tracked.
-				s.Environment.SetState(environment.ProcessOfflineState)
-			}
-
-			if state := s.Environment.State(); state == environment.ProcessStartingState || state == environment.ProcessRunningState {
-				s.Log().Debug("re-syncing server configuration for already running server")
-				if err := s.Sync(); err != nil {
-					s.Log().WithError(err).Error("failed to re-sync server configuration")
-				}
-			}
-		})
-	}
-
-	// Wait until all the servers are ready to go before we fire up the SFTP and HTTP servers.
-	pool.StopWait()
+	bootstrapServers(ctx, manager)
 	defer func() {
-		// Cancel the context on all the running servers at this point, even though the
-		// program is just shutting down.
 		for _, s := range manager.All() {
 			s.CtxCancel()
 		}
 	}()
 
-	// Ensure the archive directory exists.
 	if err := os.MkdirAll(sys.ArchiveDirectory, 0o700); err != nil {
 		log.WithField("error", err).Error("failed to create archive directory")
 	}
-
-	// Ensure the backup directory exists.
 	if err := os.MkdirAll(sys.BackupDirectory, 0o700); err != nil {
 		log.WithField("error", err).Error("failed to create backup directory")
 	}
 
-	autotls, _ := cmd.Flags().GetBool("auto-tls")
-	tlshostname, _ := cmd.Flags().GetString("tls-hostname")
-	if autotls && tlshostname == "" {
-		autotls = false
+	autoTLS, _ := cmd.Flags().GetBool("auto-tls")
+	hostname, _ := cmd.Flags().GetString("tls-hostname")
+	if !autoTLS {
+		hostname = ""
 	}
 
-	deletionCleanups.Start(cmd.Context())
+	// Recovery workers must be running before SFTP and HTTP admit new work.
+	deletionCleanups.Start(ctx)
 	defer deletionCleanups.Stop()
-
-	// Start the job manager
 	jobManager.Start()
 	defer jobManager.Stop()
 
-	if s, err := cron.Scheduler(cmd.Context(), manager); err != nil {
+	scheduler, err := cron.Scheduler(ctx, manager)
+	if err != nil {
 		log.WithField("error", err).Fatal("failed to initialize cron system")
-	} else {
-		log.WithField("subsystem", "cron").Info("starting cron processes")
-		s.StartAsync()
 	}
+	log.WithField("subsystem", "cron").Info("starting cron processes")
+	scheduler.StartAsync()
 
 	httpConnections, sftpConnections := connectionLimits()
 	log.WithFields(log.Fields{"http": httpConnections, "sftp": sftpConnections}).Info("limiting open connections; raise the open file limit for Elytra to allow more")
 
-	go func() {
-		// Run the SFTP server only after interrupted restore roots have been
-		// quarantined and recovery workers have started.
-		srv := sftp.New(manager)
-		srv.MaxConnections = sftpConnections
-		if err := srv.Run(); err != nil {
-			log.WithError(err).Fatal("failed to initialize the sftp server")
-			return
-		}
-	}()
-
-	go func() {
-		if skipPanelStateReset {
-			log.Warn("leaving Panel server states unchanged while durable restore recovery remains unresolved")
-			return
-		}
-		log.Info("updating server states on Panel: marking installing/restoring servers as normal")
-		// Update state only after durable restore checkpoints were loaded and
-		// quarantined, so the Panel cannot re-admit an unresolved server early.
-		if err := pclient.ResetServersState(cmd.Context()); err != nil {
-			log.WithField("error", err).Error("failed to reset server states on Panel: some instances may be stuck in an installing/restoring state unexpectedly")
-		}
-	}()
-
-	api := config.Get().Api
-	log.WithFields(log.Fields{
-		"use_ssl":      api.Ssl.Enabled,
-		"use_auto_tls": autotls,
-		"host_address": api.Host,
-		"host_port":    api.Port,
-	}).Info("configuring internal webserver")
-
-	// Create a new HTTP server instance to handle inbound requests from the Panel
-	// and external clients.
-	s := router.NewServer(api.Host+":"+strconv.Itoa(api.Port), router.Configure(manager, pclient, jobManager), config.DefaultTLSConfig)
-	listener, err := net.Listen("tcp", s.Addr)
-	if err != nil {
-		log.WithField("error", err).Fatal("failed to configure HTTP server")
-	}
-	listener = network.LimitListener(listener, httpConnections, "http")
-
-	signals := make(chan os.Signal, 1)
-	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(signals)
-	go shutdownOnSignal(signals, manager, s)
-
-	profile, _ := cmd.Flags().GetBool("pprof")
-	if profile {
-		if r, _ := cmd.Flags().GetInt("pprof-block-rate"); r > 0 {
-			runtime.SetBlockProfileRate(r)
-		}
-		// Catch at least 1% of mutex contention issues.
-		runtime.SetMutexProfileFraction(100)
-
-		profilePort, _ := cmd.Flags().GetInt("pprof-port")
-		go func() {
-			srv := &http.Server{Addr: fmt.Sprintf("localhost:%d", profilePort), ReadHeaderTimeout: 10 * time.Second}
-			_ = srv.ListenAndServe()
-		}()
-	}
-
-	// Check if the server should run with TLS but using autocert.
-	if autotls {
-		m := autocert.Manager{
-			Prompt:     autocert.AcceptTOS,
-			Cache:      autocert.DirCache(path.Join(sys.RootDirectory, "/.tls-cache")),
-			HostPolicy: autocert.HostWhitelist(tlshostname),
-		}
-
-		log.WithField("hostname", tlshostname).Info("webserver is now listening with auto-TLS enabled; certificates will be automatically generated by Let's Encrypt")
-
-		// Hook autocert into the main http server.
-		s.TLSConfig.GetCertificate = m.GetCertificate
-		s.TLSConfig.NextProtos = append(s.TLSConfig.NextProtos, acme.ALPNProto) // enable tls-alpn ACME challenges
-
-		// Start the autocert server.
-		go func() {
-			if err := router.NewServer(":http", m.HTTPHandler(nil), nil).ListenAndServe(); err != nil {
-				log.WithError(err).Error("failed to serve autocert http server")
-			}
-		}()
-		// Start the main http server with TLS using autocert.
-		if err := s.ServeTLS(listener, "", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.WithFields(log.Fields{"auto_tls": true, "tls_hostname": tlshostname, "error": err}).Fatal("failed to configure HTTP server using auto-tls")
-		}
-		return
-	}
-
-	// Check if main http server should run with TLS. Otherwise, reset the TLS
-	// config on the server and then serve it over normal HTTP.
-	if api.Ssl.Enabled {
-		if err := s.ServeTLS(listener, api.Ssl.CertificateFile, api.Ssl.KeyFile); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.WithFields(log.Fields{"auto_tls": false, "error": err}).Fatal("failed to configure HTTPS server")
-		}
-		return
-	}
-	s.TLSConfig = nil
-	if err := s.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.WithField("error", err).Fatal("failed to configure HTTP server")
-	}
-}
-
-// shutdownOnSignal waits for a signal, then saves the state of every server and
-// stops the HTTP server, which returns from Serve so that Elytra can exit.
-func shutdownOnSignal(signals <-chan os.Signal, manager *server.Manager, srv *http.Server) {
-	sig := <-signals
-	log.WithField("signal", sig.String()).Info("received signal, shutting down")
-	if err := manager.PersistStates(); err != nil {
-		log.WithField("error", err).Warn("failed to persist server states to disk")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		log.WithField("error", err).Warn("failed to stop the HTTP server cleanly")
-		_ = srv.Close()
-	}
-}
-
-// connectionLimits returns the number of connections the HTTP and SFTP servers
-// may each have open at once. Every connection uses a file descriptor, so the
-// limits are based on the open file limit for the process, leaving room for
-// everything else Elytra does. Raise the open file limit to allow more.
-func connectionLimits() (int, int) {
-	var rl syscall.Rlimit
-	if err := syscall.Getrlimit(syscall.RLIMIT_NOFILE, &rl); err != nil {
-		return 3072, 1024
-	}
-	limit := rl.Cur
-	if limit > 1<<20 {
-		limit = 1 << 20
-	}
-	available := int(limit) - 1024
-	if available < int(limit)/2 {
-		available = int(limit) / 2
-	}
-	return available * 3 / 4, available / 4
+	go serveSFTP(manager, sftpConnections)
+	go resetPanelState(ctx, manager.Client(), skipPanelStateReset)
+	serveHTTP(cmd, manager, jobManager, httpConnections, sys.RootDirectory, hostname)
 }
 
 // Reads the configuration from the disk and then sets up the global singleton
