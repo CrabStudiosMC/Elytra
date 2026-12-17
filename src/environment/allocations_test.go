@@ -1,46 +1,39 @@
 package environment
 
 import (
-	"path/filepath"
+	"crypto/rand"
+	"fmt"
+	randv2 "math/rand/v2"
+	"strconv"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
+	"github.com/docker/go-connections/nat"
 	"github.com/stretchr/testify/require"
 
 	"github.com/pyrohost/elytra/src/config"
 )
 
-// Loopback bindings are removed when ISPN is enabled, including a port that is
-// listed more than once.
-func TestDockerBindingsIspnHandlesRepeatedLoopbackPort(t *testing.T) {
-	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
-	require.NoError(t, err)
-	cfg.AuthenticationToken = "test-token"
+func TestDockerBindings(t *testing.T) {
+	cfg := &config.Configuration{AuthenticationToken: rand.Text()}
 	cfg.Docker.Network.ISPN = true
+	cfg.Docker.Network.Interface = fmt.Sprintf("192.0.2.%d", randv2.IntN(254)+1)
 	config.Set(cfg)
 
-	a := Allocations{Mappings: map[string][]int{"127.0.0.1": {25565, 25565}}}
-	require.NotPanics(t, func() {
-		out := a.DockerBindings()
-		assert.Empty(t, out["25565/tcp"])
-		assert.Empty(t, out["25565/udp"])
-	})
-}
+	port := randv2.IntN(64000) + 1024
+	tcp, udp := nat.Port(strconv.Itoa(port)+"/tcp"), nat.Port(strconv.Itoa(port)+"/udp")
+	alloc := Allocations{Mappings: map[string][]int{"127.0.0.1": {port, port}}}
+	bindings := alloc.DockerBindings()
+	require.Empty(t, bindings[tcp])
+	require.Empty(t, bindings[udp])
 
-// Without ISPN, loopback bindings use the Docker network interface and other
-// bindings are kept.
-func TestDockerBindingsReplaceLoopbackAddress(t *testing.T) {
-	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
-	require.NoError(t, err)
-	cfg.AuthenticationToken = "test-token"
-	cfg.Docker.Network.Interface = "172.18.0.1"
-	config.Set(cfg)
-
-	a := Allocations{Mappings: map[string][]int{"127.0.0.1": {25565}, "10.0.0.5": {25565}}}
-	out := a.DockerBindings()
-	var ips []string
-	for _, b := range out["25565/tcp"] {
-		ips = append(ips, b.HostIP)
+	config.Update(func(c *config.Configuration) { c.Docker.Network.ISPN = false })
+	other := fmt.Sprintf("198.51.100.%d", randv2.IntN(254)+1)
+	alloc.Mappings = map[string][]int{"127.0.0.1": {port}, other: {port}}
+	bindings = alloc.DockerBindings()
+	for _, key := range []nat.Port{tcp, udp} {
+		require.ElementsMatch(t, []nat.PortBinding{
+			{HostIP: cfg.Docker.Network.Interface, HostPort: strconv.Itoa(port)},
+			{HostIP: other, HostPort: strconv.Itoa(port)},
+		}, bindings[key])
 	}
-	assert.ElementsMatch(t, []string{"172.18.0.1", "10.0.0.5"}, ips)
 }

@@ -5,645 +5,413 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
-	stderrors "errors"
 	"io"
-	"math/rand"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7"
+	"github.com/stretchr/testify/require"
 
 	elytraconfig "github.com/pyrohost/elytra/src/config"
 	serverfs "github.com/pyrohost/elytra/src/server/filesystem"
 )
 
-// TestS3RepositoryMinIOCompatibility is opt-in because it requires a real
-// rustic binary and an isolated S3-compatible endpoint. It verifies the
-// migration-safe root selection against actual object storage, not a mock.
-func TestS3RepositoryMinIOCompatibility(t *testing.T) {
+type s3Fixture struct {
+	cfg          Config
+	client       *minio.Client
+	root, legacy string
+}
+
+func setRepositoryTestPaths(t *testing.T) {
+	t.Helper()
+	base := t.TempDir()
+	cfg := repositoryTestConfig(t)
+	cfg.System.TmpDirectory = filepath.Join(base, "tmp")
+	cfg.System.Backups.Rustic.Local.RepositoryPath = filepath.Join(base, "repos")
+	elytraconfig.Set(cfg)
+}
+
+// These tests require a disposable bucket. Use fresh prefixes so concurrent
+// runs never delete another test's repository or its object versions.
+func newS3Fixture(t *testing.T) s3Fixture {
+	t.Helper()
 	endpoint := os.Getenv("ELYTRA_TEST_S3_ENDPOINT")
 	if endpoint == "" {
 		t.Skip("ELYTRA_TEST_S3_ENDPOINT is not set")
 	}
-	elytraconfig.Set(&elytraconfig.Configuration{AuthenticationToken: "isolated-s3-test-token"})
-
+	setRepositoryTestPaths(t)
+	env := func(key string) string {
+		t.Helper()
+		value := os.Getenv("ELYTRA_TEST_S3_" + key)
+		require.NotEmpty(t, value, "missing ELYTRA_TEST_S3_%s", key)
+		return value
+	}
 	s3 := &S3Config{
-		Bucket:          requireS3TestEnv(t, "ELYTRA_TEST_S3_BUCKET"),
-		Region:          "us-east-1",
-		Endpoint:        endpoint,
-		AccessKeyID:     requireS3TestEnv(t, "ELYTRA_TEST_S3_ACCESS_KEY"),
-		SecretAccessKey: requireS3TestEnv(t, "ELYTRA_TEST_S3_SECRET_KEY"),
-		ForcePathStyle:  true,
+		Bucket: env("BUCKET"), Endpoint: endpoint, Region: "us-east-1",
+		AccessKeyID: env("ACCESS_KEY"), SecretAccessKey: env("SECRET_KEY"), ForcePathStyle: true,
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	purgeClient, err := newRepositoryPurgeClient(s3)
-	if err != nil {
-		t.Fatal(err)
-	}
-	testRoots := []string{
-		"rustic-repos/11111111-1111-4111-8111-111111111111",
-		"production/custom/11111111-1111-4111-8111-111111111111",
-		"rustic-repos/22222222-2222-4222-8222-222222222222",
-		"production/custom/22222222-2222-4222-8222-222222222222",
-		"rustic-repos/33333333-3333-4333-8333-333333333333",
-		"production/custom/33333333-3333-4333-8333-333333333333",
-	}
-	for _, root := range testRoots {
-		if err := purgeExactS3Prefix(ctx, purgeClient, s3.Bucket, root); err != nil {
-			t.Fatalf("clean stale MinIO compatibility root %s: %v", root, err)
-		}
-	}
-	defer func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cleanupCancel()
-		for _, root := range testRoots {
-			if err := purgeExactS3Prefix(cleanupCtx, purgeClient, s3.Bucket, root); err != nil {
-				t.Errorf("clean MinIO compatibility root %s: %v", root, err)
+	client, err := newRepositoryPurgeClient(s3)
+	require.NoError(t, err)
+	id := uuid.NewString()
+	root, legacy := "integration/"+id, "rustic-repos/"+id
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		for _, prefix := range []string{root, legacy, root + "-sibling"} {
+			if err := purgeExactS3Prefix(ctx, client, s3.Bucket, prefix); err != nil {
+				t.Errorf("clean %s: %v", prefix, err)
 			}
 		}
-	}()
-
-	source := t.TempDir()
-	if err := os.WriteFile(filepath.Join(source, "proof.txt"), []byte("elytra-s3-prefix-proof"), 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	const legacyServer = "11111111-1111-4111-8111-111111111111"
-	legacySnapshot := createS3TestSnapshot(t, ctx, Config{
-		ServerUUID: legacyServer, Password: "legacy-password", BackupType: "s3", S3Config: s3,
-	}, source)
-
-	legacyFallback, err := NewS3Repository(Config{
-		ServerUUID: legacyServer, Password: "legacy-password", BackupType: "s3",
-		LocalPath: s3.Bucket + "/production/custom/" + legacyServer, S3Config: s3,
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer legacyFallback.Close()
-	if _, err := legacyFallback.GetSnapshot(ctx, legacySnapshot.ID); err != nil {
-		t.Fatalf("custom configuration did not discover legacy repository: %v", err)
-	}
-	if got := legacyFallback.repositoryRoot(); got != "rustic-repos/"+legacyServer {
-		t.Fatalf("legacy repository was not selected: %q", got)
-	}
-	if err := legacyFallback.DeleteSnapshot(ctx, legacySnapshot.ID); err != nil {
-		t.Fatalf("failed to delete snapshot through legacy fallback: %v", err)
-	}
-	if _, err := legacyFallback.GetSnapshot(ctx, legacySnapshot.ID); !stderrors.Is(err, ErrSnapshotNotFound) {
-		t.Fatalf("deleted snapshot did not return typed absence: %v", err)
-	}
-
-	const customServer = "22222222-2222-4222-8222-222222222222"
-	customPath := s3.Bucket + "/production/custom/" + customServer
-	createS3TestSnapshot(t, ctx, Config{
-		ServerUUID: customServer, Password: "custom-password", BackupType: "s3",
-		LocalPath: customPath, S3Config: s3,
-	}, source)
-	customRepository, err := NewS3Repository(Config{
-		ServerUUID: customServer, Password: "custom-password", BackupType: "s3",
-		LocalPath: customPath, S3Config: s3,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer customRepository.Close()
-	if exists, err := customRepository.Exists(ctx); err != nil || !exists {
-		t.Fatalf("custom repository is not readable: exists=%t err=%v", exists, err)
-	}
-	if got := customRepository.repositoryRoot(); got != "production/custom/"+customServer {
-		t.Fatalf("custom repository root was ignored: %q", got)
-	}
-
-	// Deliberately create a second, legacy repository for the custom server.
-	// Opening through the custom path must now fail instead of silently choosing
-	// one history and hiding the other.
-	createS3TestSnapshot(t, ctx, Config{
-		ServerUUID: customServer, Password: "custom-password", BackupType: "s3", S3Config: s3,
-	}, source)
-	splitRepository, err := NewS3Repository(Config{
-		ServerUUID: customServer, Password: "custom-password", BackupType: "s3",
-		LocalPath: customPath, S3Config: s3,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer splitRepository.Close()
-	if _, err := splitRepository.Exists(ctx); err == nil {
-		t.Fatal("split configured and legacy repository histories were not refused")
-	}
-
-	const destroyServer = "33333333-3333-4333-8333-333333333333"
-	destroyPath := s3.Bucket + "/production/custom/" + destroyServer
-	createS3TestSnapshot(t, ctx, Config{
-		ServerUUID: destroyServer, Password: "destroy-password", BackupType: "s3",
-		LocalPath: destroyPath, S3Config: s3,
-	}, source)
-	destroyRepository, err := NewS3Repository(Config{
-		ServerUUID: destroyServer, Password: "destroy-password", BackupType: "s3",
-		LocalPath: destroyPath, S3Config: s3,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer destroyRepository.Close()
-	if err := purgeClient.SetBucketVersioning(ctx, s3.Bucket, minio.BucketVersioningConfiguration{Status: minio.Enabled}); err != nil {
-		t.Fatalf("enable bucket versioning: %v", err)
-	}
-	destroyRoot := "production/custom/" + destroyServer
-	orphanKey := destroyRoot + "/orphaned-version"
-	for _, contents := range []string{"first version", "second version"} {
-		if _, err := purgeClient.PutObject(ctx, s3.Bucket, orphanKey, strings.NewReader(contents), int64(len(contents)), minio.PutObjectOptions{}); err != nil {
-			t.Fatalf("create orphaned object version: %v", err)
-		}
-	}
-	if err := purgeClient.RemoveObject(ctx, s3.Bucket, orphanKey, minio.RemoveObjectOptions{}); err != nil {
-		t.Fatalf("create delete marker: %v", err)
-	}
-	siblingRoot := destroyRoot + "-sibling"
-	siblingKey := siblingRoot + "/must-remain"
-	if _, err := purgeClient.PutObject(ctx, s3.Bucket, siblingKey, strings.NewReader("sibling"), int64(len("sibling")), minio.PutObjectOptions{}); err != nil {
-		t.Fatalf("create sibling object: %v", err)
-	}
-	defer func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cleanupCancel()
-		if err := purgeExactS3Prefix(cleanupCtx, purgeClient, s3.Bucket, siblingRoot); err != nil {
-			t.Errorf("clean sibling test object: %v", err)
-		}
-	}()
-	if err := destroyRepository.Destroy(ctx); err != nil {
-		t.Fatalf("failed to destroy complete S3 repository prefix: %v", err)
-	}
-	if exists, err := destroyRepository.Exists(ctx); err != nil || exists {
-		t.Fatalf("destroyed repository still exists: exists=%t err=%v", exists, err)
-	}
-	if err := verifyExactS3PrefixEmpty(ctx, purgeClient, s3.Bucket, destroyRoot); err != nil {
-		t.Fatalf("destroy left object versions or delete markers: %v", err)
-	}
-	siblingFound := false
-	for object := range purgeClient.ListObjects(ctx, s3.Bucket, minio.ListObjectsOptions{Prefix: siblingRoot, Recursive: true, WithVersions: true}) {
-		if object.Err != nil {
-			t.Fatal(object.Err)
-		}
-		if object.Key == siblingKey {
-			siblingFound = true
-		}
-	}
-	if !siblingFound {
-		t.Fatal("exact repository purge removed the sibling prefix")
+	return s3Fixture{
+		cfg:    Config{ServerUUID: id, Password: uuid.NewString(), BackupType: "s3", LocalPath: s3.Bucket + "/" + root, S3Config: s3},
+		client: client, root: root, legacy: legacy,
 	}
 }
 
-// TestS3RepositoryMinIOExactBackupUUIDFilter guards the create-preflight
-// contract against rustic's surprising filter semantics: repeated
-// --filter-tags flags are alternatives, while one comma-separated group is an
-// AND expression. Two unchanged backups must remain distinct Panel records,
-// and looking up the second UUID must never return the first snapshot.
-func TestS3RepositoryMinIOExactBackupUUIDFilter(t *testing.T) {
-	endpoint := os.Getenv("ELYTRA_TEST_S3_ENDPOINT")
-	if endpoint == "" {
-		t.Skip("ELYTRA_TEST_S3_ENDPOINT is not set")
-	}
-	elytraconfig.Set(&elytraconfig.Configuration{AuthenticationToken: "isolated-s3-test-token"})
-
-	s3 := &S3Config{
-		Bucket:          requireS3TestEnv(t, "ELYTRA_TEST_S3_BUCKET"),
-		Region:          "us-east-1",
-		Endpoint:        endpoint,
-		AccessKeyID:     requireS3TestEnv(t, "ELYTRA_TEST_S3_ACCESS_KEY"),
-		SecretAccessKey: requireS3TestEnv(t, "ELYTRA_TEST_S3_SECRET_KEY"),
-		ForcePathStyle:  true,
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-
-	source := t.TempDir()
-	if err := os.WriteFile(filepath.Join(source, "unchanged.txt"), []byte("same content for both snapshots"), 0600); err != nil {
-		t.Fatal(err)
-	}
-
-	const (
-		serverID     = "44444444-4444-4444-8444-444444444444"
-		firstUUID    = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-		secondUUID   = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-		repositoryPW = "exact-filter-password"
-	)
-	repository, err := NewS3Repository(Config{
-		ServerUUID: serverID, Password: repositoryPW, BackupType: "s3", S3Config: s3,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cleanupCancel()
-		if err := repository.Destroy(cleanupCtx); err != nil {
-			t.Errorf("failed to clean exact-filter test repository: %v", err)
-		}
-		if err := repository.Close(); err != nil {
-			t.Errorf("failed to close exact-filter test repository: %v", err)
-		}
-	}()
-
-	if err := repository.Initialize(ctx); err != nil {
-		t.Fatalf("failed to initialize exact-filter repository: %v", err)
-	}
-	// Make the static test root repeatable after an interrupted prior run.
-	if err := repository.Destroy(ctx); err != nil {
-		t.Fatalf("failed to clear exact-filter repository: %v", err)
-	}
-	if err := repository.Initialize(ctx); err != nil {
-		t.Fatalf("failed to reinitialize exact-filter repository after full prefix purge: %v", err)
-	}
-
-	baseTags := map[string]string{"server_uuid": serverID, "type": "server_backup"}
-	firstTags := map[string]string{"server_uuid": baseTags["server_uuid"], "type": baseTags["type"], "backup_uuid": firstUUID}
-	first, err := repository.CreateSnapshot(ctx, source, firstTags, "")
-	if err != nil {
-		t.Fatalf("failed to create first unchanged snapshot: %v", err)
-	}
-	secondTags := map[string]string{"server_uuid": baseTags["server_uuid"], "type": baseTags["type"], "backup_uuid": secondUUID}
-	second, err := repository.CreateSnapshot(ctx, source, secondTags, "")
-	if err != nil {
-		t.Fatalf("failed to create second unchanged snapshot: %v", err)
-	}
-	if first.ID == second.ID {
-		t.Fatalf("unchanged backups unexpectedly reused snapshot ID %s", first.ID)
-	}
-
-	matches, err := repository.ListSnapshots(ctx, secondTags)
-	if err != nil {
-		t.Fatalf("failed to query the second backup UUID: %v", err)
-	}
-	if len(matches) != 1 {
-		t.Fatalf("second backup UUID matched %d snapshots, want exactly 1", len(matches))
-	}
-	if matches[0].ID != second.ID || matches[0].BackupUUID != secondUUID {
-		t.Fatalf("second backup UUID resolved to snapshot %s/%s, want %s/%s", matches[0].ID, matches[0].BackupUUID, second.ID, secondUUID)
-	}
-	all, err := repository.ListSnapshots(ctx, nil)
-	if err != nil {
-		t.Fatalf("failed to list unchanged snapshots: %v", err)
-	}
-	if len(all) != 2 {
-		t.Fatalf("repository contains %d snapshots after two backup requests, want exactly 2", len(all))
-	}
-
-	resolvedSecond, err := repository.GetSnapshot(ctx, secondUUID)
-	if err != nil {
-		t.Fatalf("historical backup UUID did not resolve through real S3: %v", err)
-	}
-	if resolvedSecond.ID != second.ID {
-		t.Fatalf("historical backup UUID resolved to %s, want %s", resolvedSecond.ID, second.ID)
-	}
-	if err := repository.DeleteSnapshot(ctx, firstUUID); err != nil {
-		t.Fatalf("failed to delete first real S3 snapshot by historical backup UUID: %v", err)
-	}
-	if _, err := repository.GetSnapshot(ctx, firstUUID); !stderrors.Is(err, ErrSnapshotNotFound) {
-		t.Fatalf("deleted historical UUID lookup error = %v, want ErrSnapshotNotFound", err)
-	}
-	if first.ID[:8] == second.ID[:8] {
-		t.Fatalf("test snapshots unexpectedly share short prefix %s", second.ID[:8])
-	}
-	if err := repository.DeleteSnapshots(ctx, []string{second.ID[:8]}); err != nil {
-		t.Fatalf("failed to bulk-delete real S3 snapshot by unique short prefix: %v", err)
-	}
-	remaining, err := repository.ListSnapshots(ctx, nil)
-	if err != nil {
-		t.Fatalf("failed to verify real S3 compatibility deletion: %v", err)
-	}
-	if len(remaining) != 0 {
-		t.Fatalf("real S3 compatibility deletion left %d snapshot(s)", len(remaining))
-	}
+func (f s3Fixture) legacyConfig() Config {
+	cfg := f.cfg
+	cfg.LocalPath = ""
+	return cfg
 }
 
-// TestS3RepositoryMinIODiskBackedDownload verifies the complete production data
-// path against real object storage and the configured Rustic binary: snapshot packs
-// are restored to Elytra's temporary disk and emitted as a valid tar.gz.
-// Its dedicated repository root is cleared before and after the test so it does
-// not modify any of the compatibility roots used above.
-func TestS3RepositoryMinIODiskBackedDownload(t *testing.T) {
-	endpoint := os.Getenv("ELYTRA_TEST_S3_ENDPOINT")
-	if endpoint == "" {
-		t.Skip("ELYTRA_TEST_S3_ENDPOINT is not set")
-	}
-	elytraconfig.Set(&elytraconfig.Configuration{
-		AuthenticationToken: "isolated-s3-download-test-token",
-		System: elytraconfig.SystemConfiguration{
-			TmpDirectory: t.TempDir(),
-		},
-	})
-
-	s3 := &S3Config{
-		Bucket:          requireS3TestEnv(t, "ELYTRA_TEST_S3_BUCKET"),
-		Region:          "us-east-1",
-		Endpoint:        endpoint,
-		AccessKeyID:     requireS3TestEnv(t, "ELYTRA_TEST_S3_ACCESS_KEY"),
-		SecretAccessKey: requireS3TestEnv(t, "ELYTRA_TEST_S3_SECRET_KEY"),
-		ForcePathStyle:  true,
-	}
-	const (
-		serverID     = "55555555-5555-4555-8555-555555555555"
-		backupUUID   = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
-		repositoryPW = "streamed-download-password"
-	)
-	repositoryPath := s3.Bucket + "/production/streamed-download/" + serverID
-	repository, err := NewS3Repository(Config{
-		ServerUUID: serverID, Password: repositoryPW, BackupType: "s3",
-		LocalPath: repositoryPath, S3Config: s3,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer repository.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
-	if err := repository.Initialize(ctx); err != nil {
-		t.Fatalf("failed to initialize streamed-download repository: %v", err)
-	}
-	// Make the fixed integration root repeatable after an interrupted prior run.
-	if err := repository.Destroy(ctx); err != nil {
-		t.Fatalf("failed to clear streamed-download repository: %v", err)
-	}
-	if err := repository.Initialize(ctx); err != nil {
-		t.Fatalf("failed to reinitialize streamed-download repository after full prefix purge: %v", err)
-	}
-	defer func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cleanupCancel()
-		if err := repository.Destroy(cleanupCtx); err != nil {
-			t.Errorf("failed to clean streamed-download repository: %v", err)
-		}
-	}()
-
-	source := t.TempDir()
-	if err := os.Mkdir(filepath.Join(source, "empty"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(filepath.Join(source, "nested"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(source, "proof.txt"), []byte("streamed from minio"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(source, "excluded.tmp"), []byte("must not enter object storage"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(source, "nested", "data.bin"), []byte{0x00, 0x01, 0xfe, 0xff}, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// Incompressible data forces a multi-pack S3 snapshot for the full download.
-	largeProof := writeDeterministicS3Proof(t, filepath.Join(source, "large-random.bin"), 40<<20)
-	if err := os.Symlink("proof.txt", filepath.Join(source, "proof-link")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Link(filepath.Join(source, "proof.txt"), filepath.Join(source, "proof-hardlink")); err != nil {
-		t.Fatal(err)
-	}
-
-	ignoreFile, err := createIgnoreFile("excluded.tmp\n")
-	if err != nil {
-		t.Fatalf("failed to create S3 compatibility ignore file: %v", err)
-	}
-	defer os.Remove(ignoreFile)
-	snapshot, err := repository.CreateSnapshot(ctx, source, map[string]string{
-		"server_uuid": serverID,
-		"backup_uuid": backupUUID,
-		"type":        "server_backup",
-	}, ignoreFile)
-	if err != nil {
-		t.Fatalf("failed to create streamed-download snapshot: %v", err)
-	}
-	resolvedByHistoricalUUID, err := repository.GetSnapshot(ctx, backupUUID)
-	if err != nil {
-		t.Fatalf("failed to resolve streamed snapshot by historical backup UUID: %v", err)
-	}
-	if resolvedByHistoricalUUID.ID != snapshot.ID {
-		t.Fatalf("historical streamed lookup resolved %s, want %s", resolvedByHistoricalUUID.ID, snapshot.ID)
-	}
-	if _, err := repository.Info(ctx); err != nil {
-		t.Fatalf("failed to read S3 repository info: %v", err)
-	}
-	if size, err := repository.GetRepositorySize(ctx); err != nil || size <= 0 {
-		t.Fatalf("failed to read S3 repository size: size=%d err=%v", size, err)
-	}
-	sizes, err := repository.GetSnapshotSizes(ctx)
-	if err != nil || sizes[snapshot.ID] <= 0 {
-		t.Fatalf("failed to read S3 snapshot sizes: sizes=%v err=%v", sizes, err)
-	}
-	for _, options := range []CheckOptions{
-		{},
-		{ReadDataSubsetPercent: 5},
-		{ReadDataSubsetPercent: 100},
-	} {
-		result, err := repository.Check(ctx, options)
-		if err != nil || result == nil || !result.OK {
-			t.Fatalf("S3 integrity check %+v failed: result=%+v err=%v", options, result, err)
-		}
-	}
-	if err := repository.Prune(ctx); err != nil {
-		t.Fatalf("standalone S3 prune failed: %v", err)
-	}
-	backup := &RusticBackup{repository: repository, snapshot: resolvedByHistoricalUUID}
-	var archive bytes.Buffer
-	if err := backup.DownloadTarGz(ctx, &archive); err != nil {
-		t.Fatalf("failed to download disk-backed S3 snapshot as tar.gz: %v", err)
-	}
-	assertTarGzContents(t, archive.Bytes(), largeProof)
-	entries, err := backup.ListDirectory(ctx, "")
-	if err != nil || len(entries) == 0 {
-		t.Fatalf("failed to list S3 snapshot: %v", err)
-	}
-	selected, err := backup.PrepareDownload(ctx, []string{"proof.txt"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer selected.Close()
-	archive.Reset()
-	if err := selected.WriteDownload(ctx, &archive); err != nil || archive.String() != "streamed from minio" {
-		t.Fatalf("S3 file download mismatch: %v", err)
-	}
-	if err := selected.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	// Exercise the production restore path against the same real S3/Rustic
-	// stream. This proves the safe extractor understands Rustic's exact tar
-	// layout rather than only synthetic test archives.
-	restoreTarget := t.TempDir()
-	budget, err := serverfs.NewRestoreBudget(restoreTarget, 64<<20)
-	if err != nil {
-		t.Fatalf("failed to create restore budget: %v", err)
-	}
-	if err := backup.RestoreToDirectory(ctx, restoreTarget, budget); err != nil {
-		t.Fatalf("failed to safely restore S3 snapshot: %v", err)
-	}
-	proof, err := os.ReadFile(filepath.Join(restoreTarget, "proof.txt"))
-	if err != nil || string(proof) != "streamed from minio" {
-		t.Fatalf("restored proof file mismatch: content=%q err=%v", string(proof), err)
-	}
-	if _, err := os.Stat(filepath.Join(restoreTarget, "excluded.tmp")); !os.IsNotExist(err) {
-		t.Fatalf("safely restored snapshot contains excluded.tmp: %v", err)
-	}
-	assertFileSHA256(t, filepath.Join(restoreTarget, "large-random.bin"), largeProof)
-	// Ensure hardlinked source data remains readable regardless of whether the
-	// selected Rustic release flattens it or emits a tar hardlink record. The
-	// safe extractor separately covers genuine tar TypeLink records.
-	hardlinkContents, err := os.ReadFile(filepath.Join(restoreTarget, "proof-hardlink"))
-	if err != nil || string(hardlinkContents) != "streamed from minio" {
-		t.Fatalf("restored hardlink content mismatch after Rustic flattening: content=%q err=%v", string(hardlinkContents), err)
-	}
-
-	// Also exercise Rustic's native restore command, which remains available to
-	// the legacy restore path alongside Elytra's streamed safe extractor.
-	nativeRestoreTarget := t.TempDir()
-	if err := repository.RestoreSnapshot(ctx, snapshot.ID, nativeRestoreTarget, source); err != nil {
-		t.Fatalf("failed to run native S3 restore: %v", err)
-	}
-	nativeProof, err := os.ReadFile(filepath.Join(nativeRestoreTarget, "proof.txt"))
-	if err != nil || string(nativeProof) != "streamed from minio" {
-		t.Fatalf("native S3 restore proof mismatch: content=%q err=%v", string(nativeProof), err)
-	}
-	if _, err := os.Stat(filepath.Join(nativeRestoreTarget, "excluded.tmp")); !os.IsNotExist(err) {
-		t.Fatalf("native S3 restore contains excluded.tmp: %v", err)
-	}
-}
-
-func assertTarGzContents(t *testing.T, archive []byte, largeProof [sha256.Size]byte) {
+func openTestS3(t *testing.T, cfg Config) *S3Repository {
 	t.Helper()
-	gz, err := gzip.NewReader(bytes.NewReader(archive))
-	if err != nil {
-		t.Fatalf("stream is not valid gzip: %v", err)
-	}
-	defer gz.Close()
-	tarReader := tar.NewReader(gz)
-
-	var (
-		proofFound   bool
-		nestedFound  bool
-		emptyFound   bool
-		symlinkFound bool
-		largeFound   bool
-	)
-	for {
-		header, err := tarReader.Next()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			t.Fatalf("stream is not a valid tar archive: %v", err)
-		}
-		name := strings.TrimPrefix(filepath.ToSlash(filepath.Clean(header.Name)), "./")
-		switch {
-		case strings.HasSuffix(name, "/excluded.tmp") || name == "excluded.tmp":
-			t.Fatal("downloaded archive contains excluded.tmp")
-		case strings.HasSuffix(name, "/proof.txt") || name == "proof.txt":
-			content, err := io.ReadAll(tarReader)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if string(content) == "streamed from minio" {
-				proofFound = true
-			}
-		case strings.HasSuffix(name, "/nested/data.bin") || name == "nested/data.bin":
-			content, err := io.ReadAll(tarReader)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if bytes.Equal(content, []byte{0x00, 0x01, 0xfe, 0xff}) {
-				nestedFound = true
-			}
-		case strings.HasSuffix(name, "/large-random.bin") || name == "large-random.bin":
-			hash := sha256.New()
-			if _, err := io.Copy(hash, tarReader); err != nil {
-				t.Fatal(err)
-			}
-			largeFound = bytes.Equal(hash.Sum(nil), largeProof[:])
-		case (strings.HasSuffix(name, "/empty") || name == "empty") && header.Typeflag == tar.TypeDir:
-			emptyFound = true
-		case (strings.HasSuffix(name, "/proof-link") || name == "proof-link") && header.Typeflag == tar.TypeSymlink:
-			if header.Linkname == "proof.txt" {
-				symlinkFound = true
-			}
-		}
-	}
-	if err := gz.Close(); err != nil {
-		t.Fatalf("gzip stream did not close cleanly: %v", err)
-	}
-
-	if !proofFound || !nestedFound || !emptyFound || !symlinkFound || !largeFound {
-		t.Fatalf("archive contents incomplete: proof=%t nested=%t empty=%t symlink=%t large=%t", proofFound, nestedFound, emptyFound, symlinkFound, largeFound)
-	}
+	repo, err := NewS3Repository(cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, repo.Close()) })
+	return repo
 }
 
-func writeDeterministicS3Proof(t *testing.T, path string, size int64) [sha256.Size]byte {
-	t.Helper()
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	hash := sha256.New()
-	written, copyErr := io.CopyN(io.MultiWriter(file, hash), rand.New(rand.NewSource(42)), size)
-	closeErr := file.Close()
-	if copyErr != nil {
-		t.Fatal(copyErr)
-	}
-	if closeErr != nil {
-		t.Fatal(closeErr)
-	}
-	if written != size {
-		t.Fatalf("large S3 proof wrote %d bytes, want %d", written, size)
-	}
-	var sum [sha256.Size]byte
-	copy(sum[:], hash.Sum(nil))
-	return sum
-}
-
-func assertFileSHA256(t *testing.T, path string, want [sha256.Size]byte) {
-	t.Helper()
-	file, err := os.Open(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer file.Close()
-	hash := sha256.New()
-	if _, err := io.Copy(hash, file); err != nil {
-		t.Fatal(err)
-	}
-	if got := hash.Sum(nil); !bytes.Equal(got, want[:]) {
-		t.Fatalf("SHA-256 mismatch for %s", path)
-	}
+func snapshotTags(serverID string) map[string]string {
+	return map[string]string{"server_uuid": serverID, "backup_uuid": uuid.NewString(), "type": "server_backup"}
 }
 
 func createS3TestSnapshot(t *testing.T, ctx context.Context, cfg Config, source string) *Snapshot {
 	t.Helper()
-	repository, err := NewS3Repository(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer repository.Close()
-	if err := repository.Initialize(ctx); err != nil {
-		t.Fatalf("failed to initialize test repository: %v", err)
-	}
-	snapshot, err := repository.CreateSnapshot(ctx, source, map[string]string{"test": "prefix-compatibility"}, "")
-	if err != nil {
-		t.Fatalf("failed to create test snapshot: %v", err)
-	}
+	repo := openTestS3(t, cfg)
+	require.NoError(t, repo.Initialize(ctx))
+	snapshot, err := repo.CreateSnapshot(ctx, source, snapshotTags(cfg.ServerUUID), "")
+	require.NoError(t, err)
+	require.NoError(t, repo.Close())
 	return snapshot
 }
 
-func requireS3TestEnv(t *testing.T, name string) string {
+func TestS3RepositoryMinIOCompatibility(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	legacy := newS3Fixture(t)
+	source := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(source, "proof.txt"), []byte(uuid.NewString()), 0600))
+	old := createS3TestSnapshot(t, ctx, legacy.legacyConfig(), source)
+	fallback := openTestS3(t, legacy.cfg)
+	_, err := fallback.GetSnapshot(ctx, old.ID)
+	require.NoError(t, err)
+	require.Equal(t, legacy.legacy, fallback.repositoryRoot())
+	require.NoError(t, fallback.DeleteSnapshot(ctx, old.ID))
+	_, err = fallback.GetSnapshot(ctx, old.ID)
+	require.ErrorIs(t, err, ErrSnapshotNotFound)
+	require.NoError(t, fallback.Destroy(ctx))
+	exists, err := fallback.Exists(ctx)
+	require.NoError(t, err)
+	require.False(t, exists)
+
+	custom := newS3Fixture(t)
+	createS3TestSnapshot(t, ctx, custom.cfg, source)
+	repo := openTestS3(t, custom.cfg)
+	exists, err = repo.Exists(ctx)
+	require.NoError(t, err)
+	require.True(t, exists)
+	require.Equal(t, custom.root, repo.repositoryRoot())
+
+	// Two histories for one server must never be resolved silently.
+	createS3TestSnapshot(t, ctx, custom.legacyConfig(), source)
+	_, err = openTestS3(t, custom.cfg).Exists(ctx)
+	require.Error(t, err)
+}
+
+func TestS3RepositoryMinIOExactBackupUUIDFilter(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	cfg := newS3Fixture(t).legacyConfig()
+	repo := openTestS3(t, cfg)
+	require.NoError(t, repo.Initialize(ctx))
+	source := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(source, "unchanged"), []byte(uuid.NewString()), 0600))
+
+	// Identical content, different panel records. Repeated --filter-tags
+	// flags are alternatives, so a regression would match both records.
+	firstTags, secondTags := snapshotTags(cfg.ServerUUID), snapshotTags(cfg.ServerUUID)
+	first, err := repo.CreateSnapshot(ctx, source, firstTags, "")
+	require.NoError(t, err)
+	second, err := repo.CreateSnapshot(ctx, source, secondTags, "")
+	require.NoError(t, err)
+	require.NotEqual(t, first.ID, second.ID)
+	matches, err := repo.ListSnapshots(ctx, secondTags)
+	require.NoError(t, err)
+	require.Len(t, matches, 1)
+	require.Equal(t, second.ID, matches[0].ID)
+	require.Equal(t, secondTags["backup_uuid"], matches[0].BackupUUID)
+	all, err := repo.ListSnapshots(ctx, nil)
+	require.NoError(t, err)
+	require.Len(t, all, 2)
+	resolved, err := repo.GetSnapshot(ctx, secondTags["backup_uuid"])
+	require.NoError(t, err)
+	require.Equal(t, second.ID, resolved.ID)
+
+	require.NoError(t, repo.DeleteSnapshot(ctx, firstTags["backup_uuid"]))
+	_, err = repo.GetSnapshot(ctx, firstTags["backup_uuid"])
+	require.ErrorIs(t, err, ErrSnapshotNotFound)
+	require.NoError(t, repo.DeleteSnapshots(ctx, []string{second.ID[:8]}))
+	all, err = repo.ListSnapshots(ctx, nil)
+	require.NoError(t, err)
+	require.Empty(t, all)
+}
+
+func checkRepositoryHealth(t *testing.T, ctx context.Context, repo Repository, id string) {
 	t.Helper()
-	value := os.Getenv(name)
-	if value == "" {
-		t.Fatalf("%s is required when ELYTRA_TEST_S3_ENDPOINT is set", name)
+	_, err := repo.Info(ctx)
+	require.NoError(t, err)
+	size, err := repo.GetRepositorySize(ctx)
+	require.NoError(t, err)
+	require.Positive(t, size)
+	sizes, err := repo.GetSnapshotSizes(ctx)
+	require.NoError(t, err)
+	require.Positive(t, sizes[id])
+	for _, percent := range []int{0, 5, 100} {
+		result, err := repo.Check(ctx, CheckOptions{ReadDataSubsetPercent: percent})
+		require.NoError(t, err)
+		require.NotNil(t, result)
+		require.True(t, result.OK, "integrity check %d: %+v", percent, result)
 	}
-	return value
+}
+
+func TestS3RepositoryMinIODiskBackedDownload(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
+	defer cancel()
+	cfg := newS3Fixture(t).cfg
+	repo := openTestS3(t, cfg)
+	require.NoError(t, repo.Initialize(ctx))
+	source := t.TempDir()
+	proof := []byte(uuid.NewString())
+	for _, dir := range []string{"empty", "nested"} {
+		require.NoError(t, os.Mkdir(filepath.Join(source, dir), 0700))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(source, "proof.txt"), proof, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(source, "excluded.tmp"), proof, 0600))
+	require.NoError(t, os.WriteFile(filepath.Join(source, "nested/data.bin"), []byte{0, 1, 254, 255}, 0600))
+	require.NoError(t, os.Symlink("proof.txt", filepath.Join(source, "proof-link")))
+	require.NoError(t, os.Link(filepath.Join(source, "proof.txt"), filepath.Join(source, "proof-hardlink")))
+	// Force multiple object packs without keeping the source file in memory.
+	f, err := os.Create(filepath.Join(source, "large.bin"))
+	require.NoError(t, err)
+	hash := sha256.New()
+	_, err = io.CopyN(io.MultiWriter(f, hash), rand.Reader, 40<<20)
+	require.NoError(t, f.Close())
+	require.NoError(t, err)
+	ignore, err := createIgnoreFile("excluded.tmp\n")
+	require.NoError(t, err)
+	defer os.Remove(ignore)
+	tags := snapshotTags(cfg.ServerUUID)
+	snapshot, err := repo.CreateSnapshot(ctx, source, tags, ignore)
+	require.NoError(t, err)
+	resolved, err := repo.GetSnapshot(ctx, tags["backup_uuid"])
+	require.NoError(t, err)
+	require.Equal(t, snapshot.ID, resolved.ID)
+	checkRepositoryHealth(t, ctx, repo, snapshot.ID)
+	require.NoError(t, repo.Prune(ctx))
+
+	backup := &RusticBackup{repository: repo, snapshot: resolved}
+	var archive bytes.Buffer
+	require.NoError(t, backup.DownloadTarGz(ctx, &archive))
+	checkSnapshotArchive(t, &archive, proof, hash.Sum(nil))
+	entries, err := backup.ListDirectory(ctx, "")
+	require.NoError(t, err)
+	require.NotEmpty(t, entries)
+	selected, err := backup.PrepareDownload(ctx, []string{"proof.txt"})
+	require.NoError(t, err)
+	archive.Reset()
+	err = selected.WriteDownload(ctx, &archive)
+	require.NoError(t, selected.Close())
+	require.NoError(t, err)
+	require.Equal(t, proof, archive.Bytes())
+
+	target := t.TempDir()
+	budget, err := serverfs.NewRestoreBudget(target, 64<<20)
+	require.NoError(t, err)
+	require.NoError(t, backup.RestoreToDirectory(ctx, target, budget))
+	checkProofFile(t, target, "proof.txt", proof)
+	checkProofFile(t, target, "proof-hardlink", proof)
+	require.NoFileExists(t, filepath.Join(target, "excluded.tmp"))
+	restored, err := os.Open(filepath.Join(target, "large.bin"))
+	require.NoError(t, err)
+	defer restored.Close()
+	checkDigest(t, restored, hash.Sum(nil))
+	native := t.TempDir()
+	require.NoError(t, repo.RestoreSnapshot(ctx, snapshot.ID, native, source))
+	checkProofFile(t, native, "proof.txt", proof)
+	require.NoFileExists(t, filepath.Join(native, "excluded.tmp"))
+}
+
+func checkProofFile(t *testing.T, dir, name string, want []byte) {
+	t.Helper()
+	got, err := os.ReadFile(filepath.Join(dir, name))
+	require.NoError(t, err)
+	require.Equal(t, want, got, name)
+}
+
+func checkDigest(t *testing.T, r io.Reader, want []byte) {
+	t.Helper()
+	h := sha256.New()
+	_, err := io.Copy(h, r)
+	require.NoError(t, err)
+	require.Equal(t, want, h.Sum(nil))
+}
+
+// Legacy snapshots only promise proof.txt. The multi-pack fixture also
+// exercises empty directories, symlinks, exclusions and binary contents.
+func checkSnapshotArchive(t *testing.T, archive io.Reader, proof, largeDigest []byte) {
+	t.Helper()
+	gz, err := gzip.NewReader(archive)
+	require.NoError(t, err)
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	found := map[string]bool{}
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		name := filepath.Base(h.Name)
+		found[name] = true
+		switch name {
+		case "proof.txt", "data.bin":
+			want := proof
+			if name == "data.bin" {
+				require.True(t, strings.HasSuffix(h.Name, "nested/data.bin"))
+				want = []byte{0, 1, 254, 255}
+			}
+			content, err := io.ReadAll(tr)
+			require.NoError(t, err)
+			require.Equal(t, want, content, name)
+		case "large.bin":
+			checkDigest(t, tr, largeDigest)
+		case "proof-link":
+			require.Equal(t, byte(tar.TypeSymlink), h.Typeflag)
+			require.Equal(t, "proof.txt", h.Linkname)
+		case "empty":
+			require.Equal(t, byte(tar.TypeDir), h.Typeflag)
+		}
+	}
+	require.True(t, found["proof.txt"])
+	if largeDigest != nil {
+		require.False(t, found["excluded.tmp"])
+		for _, name := range []string{"large.bin", "data.bin", "empty", "proof-link"} {
+			require.True(t, found[name], name)
+		}
+	}
+}
+
+func versionedFixture(t *testing.T) s3Fixture {
+	t.Helper()
+	f := newS3Fixture(t)
+	require.NoError(t, f.client.SetBucketVersioning(t.Context(), f.cfg.S3Config.Bucket, minio.BucketVersioningConfiguration{Status: minio.Enabled}))
+	return f
+}
+
+func (f s3Fixture) put(t *testing.T, key string) string {
+	t.Helper()
+	data := uuid.NewString()
+	_, err := f.client.PutObject(t.Context(), f.cfg.S3Config.Bucket, key, strings.NewReader(data), int64(len(data)), minio.PutObjectOptions{})
+	require.NoError(t, err)
+	return data
+}
+
+func (f s3Fixture) remove(t *testing.T, key string) {
+	t.Helper()
+	require.NoError(t, f.client.RemoveObject(t.Context(), f.cfg.S3Config.Bucket, key, minio.RemoveObjectOptions{}))
+}
+
+func TestS3RepositoryDestroyUsesAuthoritativeNativePurge(t *testing.T) {
+	f := versionedFixture(t)
+	ctx, bucket := t.Context(), f.cfg.S3Config.Bucket
+	for _, root := range []string{f.root, f.legacy} {
+		// Corrupt metadata plus hidden versions must still be removable.
+		f.put(t, root+"/config")
+		f.put(t, root+"/config")
+		key := root + "/data/pack"
+		f.put(t, key)
+		f.remove(t, key)
+	}
+	sibling := f.root + "-sibling/keep"
+	f.put(t, sibling)
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	marker := filepath.Join(bin, "called")
+	t.Setenv("RUSTIC_MARKER", marker)
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "rustic"), []byte("#!/bin/sh\n: > \"$RUSTIC_MARKER\"\nexit 97\n"), 0700))
+
+	bad := *f.cfg.S3Config
+	bad.SecretAccessKey = uuid.NewString()
+	cfg := f.cfg
+	cfg.S3Config = &bad
+	require.Error(t, openTestS3(t, cfg).Destroy(ctx))
+	require.NoError(t, openTestS3(t, f.cfg).Destroy(ctx))
+	require.NoFileExists(t, marker, "native deletion must not invoke Rustic")
+	for _, root := range []string{f.root, f.legacy} {
+		require.NoError(t, verifyExactS3PrefixEmpty(ctx, f.client, bucket, root))
+	}
+	_, err := f.client.StatObject(ctx, bucket, sibling, minio.StatObjectOptions{})
+	require.NoError(t, err)
+}
+
+func TestPurgeObsoleteS3VersionsWithMinIO(t *testing.T) {
+	f := versionedFixture(t)
+	ctx, bucket := t.Context(), f.cfg.S3Config.Bucket
+	deleted, live, sibling := f.root+"/deleted", f.root+"/live", f.root+"-sibling/deleted"
+	for _, key := range []string{deleted, live, sibling} {
+		f.put(t, key)
+		f.remove(t, key)
+	}
+	want := f.put(t, live)
+	type version struct {
+		ID              string
+		Latest, Deleted bool
+	}
+	versions := func(key string) []version {
+		t.Helper()
+		var result []version
+		opts := minio.ListObjectsOptions{Prefix: key, Recursive: true, WithVersions: true}
+		for obj := range f.client.ListObjects(ctx, bucket, opts) {
+			require.NoError(t, obj.Err)
+			if obj.Key == key {
+				result = append(result, version{obj.VersionID, obj.IsLatest, obj.IsDeleteMarker})
+			}
+		}
+		return result
+	}
+	siblingBefore := versions(sibling)
+	require.Len(t, siblingBefore, 2)
+	require.Len(t, versions(deleted), 2)
+	require.Len(t, versions(live), 3)
+	require.NoError(t, openTestS3(t, f.cfg).purgePrunedObjectVersions(ctx))
+	require.Empty(t, versions(deleted))
+	remaining := versions(live)
+	require.Len(t, remaining, 1)
+	require.True(t, remaining[0].Latest)
+	require.False(t, remaining[0].Deleted)
+	require.ElementsMatch(t, siblingBefore, versions(sibling))
+	obj, err := f.client.GetObject(ctx, bucket, live, minio.GetObjectOptions{})
+	require.NoError(t, err)
+	got, err := io.ReadAll(obj)
+	require.NoError(t, obj.Close())
+	require.NoError(t, err)
+	require.Equal(t, want, string(got))
 }

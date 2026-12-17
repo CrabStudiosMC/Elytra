@@ -3,12 +3,14 @@
 package ufs
 
 import (
+	"crypto/rand"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 )
 
@@ -20,12 +22,9 @@ func TestOpenRejectsNamedPipesWithoutBlocking(t *testing.T) {
 		t.Run(mode.name, func(t *testing.T) {
 			root := t.TempDir()
 			fs, err := NewUnixFS(root, mode.openat2)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := unix.Mkfifo(filepath.Join(root, "pipe"), 0o600); err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
+			defer fs.Close()
+			require.NoError(t, unix.Mkfifo(filepath.Join(root, "pipe"), 0o600))
 			for _, flag := range []int{O_RDONLY, O_WRONLY, O_RDWR} {
 				done := make(chan error, 1)
 				go func() {
@@ -37,8 +36,7 @@ func TestOpenRejectsNamedPipesWithoutBlocking(t *testing.T) {
 				}()
 				select {
 				case err := <-done:
-					// A FIFO opened only for writing without a reader returns
-					// ENXIO before its type can be checked.
+					// A write-only open without a reader can fail before the type check.
 					if !errors.Is(err, ErrNotRegular) && !errors.Is(err, unix.ENXIO) {
 						t.Fatalf("expected named pipe rejection for flag %d, got %v", flag, err)
 					}
@@ -47,60 +45,65 @@ func TestOpenRejectsNamedPipesWithoutBlocking(t *testing.T) {
 				}
 			}
 			f, err := fs.Create("regular")
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
 			defer f.Close()
-			if _, err := f.Write([]byte("data")); err != nil {
-				t.Fatal(err)
-			}
+			_, err = f.Write([]byte(rand.Text()))
+			require.NoError(t, err)
 			flags, err := unix.FcntlInt(f.Fd(), unix.F_GETFL, 0)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if flags&unix.O_NONBLOCK != 0 {
-				t.Fatal("regular files must retain blocking I/O")
-			}
+			require.NoError(t, err)
+			require.Zero(t, flags&unix.O_NONBLOCK, "regular files must retain blocking I/O")
 		})
 	}
 }
 
 func TestQuotaRemovalOnlyCreditsLastHardlink(t *testing.T) {
-	for _, recursive := range []bool{false, true} {
-		t.Run(map[bool]string{false: "remove", true: "removeall"}[recursive], func(t *testing.T) {
+	for _, op := range []string{"remove", "removeall"} {
+		t.Run(op, func(t *testing.T) {
 			root := t.TempDir()
 			fs, err := NewUnixFS(root, false)
-			if err != nil {
-				t.Fatal(err)
-			}
+			require.NoError(t, err)
+			defer fs.Close()
 			q := NewQuota(fs, 100)
-			if err := os.Mkdir(filepath.Join(root, "dir"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.WriteFile(filepath.Join(root, "dir", "original"), []byte("data"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Link(filepath.Join(root, "dir", "original"), filepath.Join(root, "alias")); err != nil {
-				t.Fatal(err)
-			}
-			q.SetUsage(4)
-			if recursive {
-				err = q.RemoveAll("dir")
+			content := []byte(rand.Text())
+			original := filepath.Join(root, "dir/original")
+			require.NoError(t, os.Mkdir(filepath.Dir(original), 0o700))
+			require.NoError(t, os.WriteFile(original, content, 0o600))
+			require.NoError(t, os.Link(original, filepath.Join(root, "alias")))
+			q.SetUsage(int64(len(content)))
+			if op == "removeall" {
+				require.NoError(t, q.RemoveAll("dir"))
 			} else {
-				err = q.Remove("dir/original")
+				require.NoError(t, q.Remove("dir/original"))
 			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if q.Usage() != 4 {
-				t.Fatalf("removing one hardlink freed no data, usage = %d", q.Usage())
-			}
-			if err := q.Remove("alias"); err != nil {
-				t.Fatal(err)
-			}
-			if q.Usage() != 0 {
-				t.Fatalf("removing the final link must credit its bytes, usage = %d", q.Usage())
-			}
+			require.Equal(t, int64(len(content)), q.Usage())
+			require.NoError(t, q.Remove("alias"))
+			require.Zero(t, q.Usage())
 		})
 	}
+}
+
+type failingUnlinkFS struct{ *UnixFS }
+
+func (fs failingUnlinkFS) unlinkat(dirfd int, name string, flags int) error {
+	if name == "keep" {
+		return unix.EBUSY
+	}
+	return fs.UnixFS.unlinkat(dirfd, name, flags)
+}
+
+func TestRemoveReportsEntriesThatCouldNotBeRemoved(t *testing.T) {
+	root := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(root, "dir"), 0o755))
+	for _, path := range []string{"dir/keep", "dir/remove"} {
+		require.NoError(t, os.WriteFile(filepath.Join(root, path), nil, 0o600))
+	}
+	unixFS, err := NewUnixFS(root, false)
+	require.NoError(t, err)
+	defer unixFS.Close()
+	fs := failingUnlinkFS{unixFS}
+	require.ErrorIs(t, removeContents(fs, "dir"), unix.EBUSY)
+	require.ErrorIs(t, removeAll(fs, "dir"), unix.EBUSY)
+	require.FileExists(t, filepath.Join(root, "dir/keep"))
+	_, err = os.Stat(filepath.Join(root, "dir/remove"))
+	require.ErrorIs(t, err, os.ErrNotExist)
 }

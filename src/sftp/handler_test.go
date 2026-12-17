@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,24 +16,28 @@ import (
 	pkgsftp "github.com/pkg/sftp"
 	"github.com/stretchr/testify/require"
 
-	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/internal/models"
 	"github.com/pyrohost/elytra/src/server"
 	"github.com/pyrohost/elytra/src/server/filesystem"
 )
 
-func newHandlerTest(t *testing.T, diskLimit int64) (*Handler, string, *atomic.Int32) {
+type testFilesystemAccess struct {
+	fs      *filesystem.Filesystem
+	release func()
+	once    sync.Once
+}
+
+func (a *testFilesystemAccess) Filesystem() *filesystem.Filesystem { return a.fs }
+func (a *testFilesystemAccess) Release() {
+	a.once.Do(a.release)
+}
+
+func newHandlerTest(t *testing.T, diskLimit int64, denylist ...string) (*Handler, *filesystem.Filesystem, *atomic.Int32) {
 	t.Helper()
-	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
+	setSFTPTestConfig(t)
+	fsys, err := filesystem.New(t.TempDir(), diskLimit, denylist)
 	require.NoError(t, err)
-	cfg.AuthenticationToken = "sftp-handler-test"
-	cfg.System.RootDirectory = t.TempDir()
-	cfg.System.User.Uid = os.Getuid()
-	cfg.System.User.Gid = os.Getgid()
-	config.Set(cfg)
-	root := t.TempDir()
-	fsys, err := filesystem.New(root, diskLimit, nil)
-	require.NoError(t, err)
+	t.Cleanup(func() { _ = fsys.UnixFS().Close() })
 	srv, err := server.New(nil)
 	require.NoError(t, err)
 	leases := new(atomic.Int32)
@@ -46,12 +51,12 @@ func newHandlerTest(t *testing.T, diskLimit int64) (*Handler, string, *atomic.In
 		logger:      log.WithField("test", t.Name()),
 		logEvent:    func(models.Event, FileAction) {},
 	}
-	return h, root, leases
+	return h, fsys, leases
 }
 
 func TestReadAndWriteHandlesShareLimitAndReleaseLeases(t *testing.T) {
-	h, root, leases := newHandlerTest(t, 0)
-	require.NoError(t, os.WriteFile(filepath.Join(root, "existing.txt"), []byte("data"), 0o644))
+	h, fsys, leases := newHandlerTest(t, 0)
+	require.NoError(t, os.WriteFile(filepath.Join(fsys.Path(), "existing.txt"), []byte("data"), 0o644))
 	var handles []io.Closer
 	t.Cleanup(func() {
 		for _, handle := range handles {
@@ -70,7 +75,7 @@ func TestReadAndWriteHandlesShareLimitAndReleaseLeases(t *testing.T) {
 	require.ErrorIs(t, err, pkgsftp.ErrSSHFxFailure)
 	_, err = h.Filewrite(pkgsftp.NewRequest("Put", "rejected.txt"))
 	require.ErrorIs(t, err, pkgsftp.ErrSSHFxFailure)
-	_, err = os.Stat(filepath.Join(root, "rejected.txt"))
+	_, err = os.Stat(filepath.Join(fsys.Path(), "rejected.txt"))
 	require.ErrorIs(t, err, os.ErrNotExist)
 	require.EqualValues(t, maxOpenFiles, leases.Load())
 
@@ -78,6 +83,9 @@ func TestReadAndWriteHandlesShareLimitAndReleaseLeases(t *testing.T) {
 	require.NoError(t, handles[0].Close())
 	require.EqualValues(t, maxOpenFiles-1, h.open.Load())
 	require.EqualValues(t, maxOpenFiles-1, leases.Load())
+	reader, err := h.Fileread(pkgsftp.NewRequest("Get", "existing.txt"))
+	require.NoError(t, err)
+	require.NoError(t, reader.(io.Closer).Close())
 	writer, err := h.Filewrite(pkgsftp.NewRequest("Put", "released.txt"))
 	require.NoError(t, err)
 	handles = append(handles, writer.(io.Closer))
@@ -105,7 +113,7 @@ func TestFailedFileOpensReleaseSlotsAndLeases(t *testing.T) {
 }
 
 func TestSFTPWriteEnforcesQuotaAndPreservesSuccessfulBytes(t *testing.T) {
-	h, root, _ := newHandlerTest(t, 4)
+	h, fsys, _ := newHandlerTest(t, 4)
 	writer, err := h.Filewrite(pkgsftp.NewRequest("Put", "limited.txt"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = writer.(io.Closer).Close() })
@@ -115,7 +123,7 @@ func TestSFTPWriteEnforcesQuotaAndPreservesSuccessfulBytes(t *testing.T) {
 	n, err = writer.WriteAt([]byte("x"), 4)
 	require.ErrorIs(t, err, ErrSSHQuotaExceeded)
 	require.Zero(t, n)
-	content, err := os.ReadFile(filepath.Join(root, "limited.txt"))
+	content, err := os.ReadFile(filepath.Join(fsys.Path(), "limited.txt"))
 	require.NoError(t, err)
 	require.Equal(t, "data", string(content))
 }
@@ -129,7 +137,7 @@ func TestSFTPHandleRejectsWritesDuringProtectedState(t *testing.T) {
 	}
 	for name, setState := range states {
 		t.Run(name, func(t *testing.T) {
-			h, root, _ := newHandlerTest(t, 0)
+			h, fsys, _ := newHandlerTest(t, 0)
 			writer, err := h.Filewrite(pkgsftp.NewRequest("Put", "protected.txt"))
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = writer.(io.Closer).Close() })
@@ -138,7 +146,7 @@ func TestSFTPHandleRejectsWritesDuringProtectedState(t *testing.T) {
 			n, err := writer.WriteAt([]byte("rejected"), 0)
 			require.ErrorIs(t, err, pkgsftp.ErrSSHFxPermissionDenied)
 			require.Zero(t, n)
-			info, err := os.Stat(filepath.Join(root, "protected.txt"))
+			info, err := os.Stat(filepath.Join(fsys.Path(), "protected.txt"))
 			require.NoError(t, err)
 			require.Zero(t, info.Size())
 		})
@@ -146,8 +154,8 @@ func TestSFTPHandleRejectsWritesDuringProtectedState(t *testing.T) {
 }
 
 func TestSetstatMode(t *testing.T) {
-	h, root, _ := newHandlerTest(t, 0)
-	path := filepath.Join(root, "file.txt")
+	h, fsys, _ := newHandlerTest(t, 0)
+	path := filepath.Join(fsys.Path(), "file.txt")
 	require.NoError(t, os.WriteFile(path, nil, 0o600))
 
 	clientConn, serverConn := net.Pipe()
@@ -190,4 +198,73 @@ func TestSetstatMode(t *testing.T) {
 	info, err = os.Stat(path)
 	require.NoError(t, err)
 	require.EqualValues(t, 0o644, info.Mode().Perm())
+}
+
+func TestDenylistSFTPProtectsEntries(t *testing.T) {
+	h, fsys, leases := newHandlerTest(t, 0, "/folder/marker.txt")
+	require.NoError(t, os.Mkdir(filepath.Join(fsys.Path(), "folder"), 0o755))
+	marker := filepath.Join(fsys.Path(), "folder", "marker.txt")
+	require.NoError(t, os.WriteFile(marker, []byte("fixture"), 0o644))
+
+	_, err := h.Fileread(pkgsftp.NewRequest("Get", "folder/marker.txt"))
+	require.ErrorIs(t, err, pkgsftp.ErrSSHFxPermissionDenied)
+	_, err = h.Filewrite(pkgsftp.NewRequest("Put", "folder/marker.txt"))
+	require.ErrorIs(t, err, pkgsftp.ErrSSHFxPermissionDenied)
+	_, err = h.Filelist(pkgsftp.NewRequest("Stat", "folder/marker.txt"))
+	require.ErrorIs(t, err, pkgsftp.ErrSSHFxPermissionDenied)
+
+	for _, method := range []string{"Rmdir", "Remove"} {
+		err := h.Filecmd(pkgsftp.NewRequest(method, "folder"))
+		require.ErrorIs(t, err, pkgsftp.ErrSSHFxPermissionDenied)
+		require.FileExists(t, marker)
+	}
+	rename := pkgsftp.NewRequest("Rename", "folder")
+	rename.Target = "other"
+	require.ErrorIs(t, h.Filecmd(rename), pkgsftp.ErrSSHFxPermissionDenied)
+	require.FileExists(t, marker)
+	require.ErrorIs(t, h.Filecmd(pkgsftp.NewRequest("Mkdir", "allowed")), pkgsftp.ErrSSHFxOk)
+	require.DirExists(t, filepath.Join(fsys.Path(), "allowed"))
+	require.Zero(t, leases.Load())
+	require.Zero(t, h.open.Load())
+}
+
+func TestSFTPHandlesPinGenerationAndSubsequentOperationsRebind(t *testing.T) {
+	h, original, _ := newHandlerTest(t, 0)
+	replacement, err := filesystem.New(t.TempDir(), 0, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = replacement.UnixFS().Close() })
+	require.NoError(t, os.WriteFile(filepath.Join(replacement.Path(), "generation.txt"), []byte("new-generation"), 0o644))
+
+	var gate sync.RWMutex
+	current := original
+	h.acquireFilesystem = func(context.Context) (filesystemAccess, error) {
+		gate.RLock()
+		return &testFilesystemAccess{fs: current, release: gate.RUnlock}, nil
+	}
+
+	writer, err := h.Filewrite(pkgsftp.NewRequest("Put", "held-open.txt"))
+	require.NoError(t, err)
+	require.False(t, gate.TryLock(), "restore must wait for the open writer")
+	_, err = writer.WriteAt([]byte("acknowledged"), 0)
+	require.NoError(t, err)
+	require.NoError(t, writer.(io.Closer).Close())
+
+	require.True(t, gate.TryLock(), "closing the writer must release its lease")
+	current = replacement
+	gate.Unlock()
+
+	reader, err := h.Fileread(pkgsftp.NewRequest("Get", "generation.txt"))
+	require.NoError(t, err)
+	require.False(t, gate.TryLock(), "restore must wait for the open reader")
+	buf := make([]byte, len("new-generation"))
+	_, err = reader.ReadAt(buf, 0)
+	require.NoError(t, err)
+	require.Equal(t, "new-generation", string(buf))
+	require.NoError(t, reader.(io.Closer).Close())
+	require.True(t, gate.TryLock(), "closing the reader must release its lease")
+	gate.Unlock()
+
+	contents, err := os.ReadFile(filepath.Join(original.Path(), "held-open.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "acknowledged", string(contents))
 }

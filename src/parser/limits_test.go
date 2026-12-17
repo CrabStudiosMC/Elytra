@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -42,8 +43,7 @@ func TestConfigurationFileRequiresNonNullFields(t *testing.T) {
 			data, err := json.Marshal(fields)
 			require.NoError(t, err)
 			var cf ConfigurationFile
-			require.NotPanics(t, func() { err = json.Unmarshal(data, &cf) })
-			require.Error(t, err, string(data))
+			require.Error(t, json.Unmarshal(data, &cf), string(data))
 		}
 	}
 	var cf ConfigurationFile
@@ -103,6 +103,19 @@ func TestTextOutputLimitPreservesOriginal(t *testing.T) {
 	cf := ConfigurationFile{Replace: []ConfigurationFileReplacement{stringReplacement("key", "", strings.Repeat("x", 64*1024))}}
 	require.Error(t, cf.parseTextFile(f))
 	require.Equal(t, content, configurationContents(t, f))
+}
+
+func TestRegexpExpansionBudgetRejectsBeforeRewriting(t *testing.T) {
+	content := `{"key":"` + strings.Repeat("a", 1024*1024) + `"}`
+	f := configurationTestFile(t, content)
+	cf := ConfigurationFile{Replace: []ConfigurationFileReplacement{stringReplacement("key", "regex:a", strings.Repeat("x", 128))}}
+	require.Error(t, cf.parseJsonFile(f))
+	require.Equal(t, content, configurationContents(t, f))
+
+	// A capture repeated by a single replacement must also be checked before
+	// its bytes are appended, rather than only counting replacement literals.
+	_, err := replaceRegexpBounded(regexp.MustCompile(`(a+)`), strings.Repeat("a", 1024*1024), strings.Repeat("$1", 65))
+	require.Error(t, err)
 }
 
 func TestXMLLimitsPreserveOriginal(t *testing.T) {

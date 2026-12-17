@@ -1,13 +1,19 @@
 package router
 
 import (
+	"archive/tar"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,23 +21,98 @@ import (
 	"github.com/gbrlsnchs/jwt/v3"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 
 	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/remote"
 	"github.com/pyrohost/elytra/src/router/middleware"
 	"github.com/pyrohost/elytra/src/router/tokens"
-	"github.com/pyrohost/elytra/src/server"
 	"github.com/pyrohost/elytra/src/server/backup"
 )
 
+func TestBackupDownloadLimits(t *testing.T) {
+	policy := newBackupDownloadPolicy(config.Backups{})
+	require.Equal(t, defaultConcurrentBackupDownloads, cap(policy.guard.slots))
+	require.Equal(t, defaultBackupDownloadAdmissionTimeout, policy.admissionTimeout)
+	require.Equal(t, defaultBackupDownloadTimeout, policy.downloadTimeout)
+	require.Equal(t, defaultBackupDownloadWriteIdleTimeout, policy.writeIdleTimeout)
+	policy = newBackupDownloadPolicy(config.Backups{DownloadConcurrency: 1000, DownloadAdmissionTimeout: 1000, DownloadTimeout: 60 * 24 * 3600, DownloadWriteIdleTimeout: 10000})
+	require.Equal(t, 64, cap(policy.guard.slots))
+	require.Equal(t, 5*time.Minute, policy.admissionTimeout)
+	require.Equal(t, maxBackupDownloadTimeout, policy.downloadTimeout)
+	require.Equal(t, time.Hour, policy.writeIdleTimeout)
+}
+
+func TestBackupDownloadGuard(t *testing.T) {
+	guard := newBackupDownloadGuard(0)
+	first, err := guard.Acquire(t.Context())
+	require.NoError(t, err)
+	second, ok := guard.TryAcquire()
+	require.True(t, ok)
+	defer second.Release()
+	started := time.Now()
+	rejected, ok := guard.TryAcquire()
+	require.False(t, ok)
+	require.Nil(t, rejected)
+	require.Less(t, time.Since(started), 100*time.Millisecond)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer cancel()
+	_, err = guard.Acquire(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	ctx, stop := context.WithCancel(t.Context())
+	stop()
+	_, err = guard.Acquire(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+
+	first.Release()
+	first.Release()
+	replacement, ok := guard.TryAcquire()
+	require.True(t, ok)
+	defer replacement.Release()
+	_, ok = guard.TryAcquire()
+	require.False(t, ok, "double release freed another slot")
+}
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+	err       error
+}
+
+func (r *deadlineRecorder) SetWriteDeadline(deadline time.Time) error {
+	r.deadlines = append(r.deadlines, deadline)
+	return r.err
+}
+
+func TestBackupDownloadWriteDeadline(t *testing.T) {
+	recorder := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	writer := newBackupDownloadResponseWriter(recorder, recorder, 2*time.Minute)
+	before := time.Now().Add(2 * time.Minute)
+	for _, chunk := range []string{"first", "second"} {
+		_, err := writer.Write([]byte(chunk))
+		require.NoError(t, err)
+	}
+	writer.clearDeadline()
+	require.Len(t, recorder.deadlines, 3)
+	require.False(t, recorder.deadlines[0].Before(before))
+	require.False(t, recorder.deadlines[1].Before(recorder.deadlines[0]))
+	require.True(t, recorder.deadlines[2].IsZero())
+
+	recorder.err = errors.New("deadline failure")
+	_, err := writer.Write([]byte("blocked"))
+	require.ErrorIs(t, err, recorder.err)
+	require.Equal(t, "firstsecond", recorder.Body.String())
+}
+
 type rusticDownloadPreparerStub struct {
-	events     *[]string
+	events     []string
 	prepareErr error
 	closeErr   error
 }
 
 func (s *rusticDownloadPreparerStub) PrepareDownload(context.Context, []string) (*backup.PreparedRusticDownload, error) {
-	*s.events = append(*s.events, "prepare")
+	s.events = append(s.events, "prepare")
 	if s.prepareErr != nil {
 		return nil, s.prepareErr
 	}
@@ -39,7 +120,7 @@ func (s *rusticDownloadPreparerStub) PrepareDownload(context.Context, []string) 
 }
 
 func (s *rusticDownloadPreparerStub) Close() error {
-	*s.events = append(*s.events, "repository-close")
+	s.events = append(s.events, "repository-close")
 	return s.closeErr
 }
 
@@ -55,277 +136,222 @@ func TestBackupDownloadPreStreamFailureIsJSONNotAttachment(t *testing.T) {
 		middleware.CaptureAndAbort(c, errors.New("rustic failed before stdout"))
 	})
 
-	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodGet, "/download", nil)
-	engine.ServeHTTP(recorder, request)
+	res := sendRequest(engine, httptest.NewRequest(http.MethodGet, "/download", nil))
+	require.Equal(t, http.StatusInternalServerError, res.Code)
+	require.Empty(t, res.Header().Get("Content-Disposition"))
+	require.Contains(t, res.Header().Get("Content-Type"), "application/json")
+	require.Contains(t, res.Body.String(), `"error"`)
+}
 
-	if recorder.Code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want 500", recorder.Code)
-	}
-	if disposition := recorder.Header().Get("Content-Disposition"); disposition != "" {
-		t.Fatalf("pre-stream error retained attachment header %q", disposition)
-	}
-	if contentType := recorder.Header().Get("Content-Type"); !strings.HasPrefix(contentType, "application/json") {
-		t.Fatalf("content type = %q, want application/json", contentType)
-	}
-	if !strings.Contains(recorder.Body.String(), `"error"`) {
-		t.Fatalf("response is not an error object: %s", recorder.Body.String())
+func TestBackupDownloadBusyResponses(t *testing.T) {
+	for _, tc := range []struct {
+		abort   func(*gin.Context, time.Duration)
+		message string
+	}{
+		{abortBackupRepositoryBusy, "repository is busy with another operation"},
+		{abortBackupDownloadAdmission, "download capacity is currently busy"},
+	} {
+		res := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(res)
+		tc.abort(c, 30*time.Second)
+		require.Equal(t, http.StatusServiceUnavailable, res.Code)
+		require.Equal(t, "30", res.Header().Get("Retry-After"))
+		require.Contains(t, res.Body.String(), tc.message)
 	}
 }
 
-func TestBackupDownloadBusyResponsesDistinguishRepositoryFromNodeCapacity(t *testing.T) {
-	gin.SetMode(gin.TestMode)
-	tests := []struct {
-		name    string
-		handler func(*gin.Context, time.Duration)
-		want    string
+func TestPrepareRusticBackupDownload(t *testing.T) {
+	failure := errors.New("failed")
+	released := []string{"prepare", "repository-close", "lease-release"}
+	for _, tc := range []struct {
+		name                 string
+		prepareErr, closeErr error
+		events               []string
 	}{
-		{name: "repository", handler: abortBackupRepositoryBusy, want: "repository is busy with another operation"},
-		{name: "node capacity", handler: abortBackupDownloadAdmission, want: "download capacity is currently busy"},
-	}
-	for _, tc := range tests {
+		{"ready", nil, nil, released},
+		{"staging failed", failure, nil, []string{"prepare"}},
+		{"cleanup failed", nil, failure, released},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			engine := gin.New()
-			engine.GET("/download", func(c *gin.Context) { tc.handler(c, 30*time.Second) })
-			recorder := httptest.NewRecorder()
-			engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/download", nil))
-			if recorder.Code != http.StatusServiceUnavailable {
-				t.Fatalf("status = %d, want %d", recorder.Code, http.StatusServiceUnavailable)
+			source := &rusticDownloadPreparerStub{prepareErr: tc.prepareErr, closeErr: tc.closeErr}
+			prepared, err := prepareRusticBackupDownload(t.Context(), source, nil, func() { source.events = append(source.events, "lease-release") })
+			require.Equal(t, tc.events, source.events)
+			if tc.prepareErr != nil || tc.closeErr != nil {
+				require.ErrorIs(t, err, failure)
+				require.Nil(t, prepared)
+				return
 			}
-			if retryAfter := recorder.Header().Get("Retry-After"); retryAfter != "30" {
-				t.Fatalf("Retry-After = %q, want 30", retryAfter)
-			}
-			if !strings.Contains(recorder.Body.String(), tc.want) {
-				t.Fatalf("response %q does not contain %q", recorder.Body.String(), tc.want)
-			}
+			require.NoError(t, err)
+			require.NotNil(t, prepared)
+			defer prepared.Close()
 		})
 	}
 }
 
-func TestPrepareRusticBackupDownloadReleasesRepositoryBeforeDelivery(t *testing.T) {
-	events := []string{}
-	source := &rusticDownloadPreparerStub{events: &events}
-	prepared, err := prepareRusticBackupDownload(context.Background(), source, nil, func() {
-		events = append(events, "lease-release")
-	})
-	if err != nil {
-		t.Fatalf("prepare failed: %v", err)
-	}
-	defer prepared.Close()
-
-	want := []string{"prepare", "repository-close", "lease-release"}
-	if strings.Join(events, ",") != strings.Join(want, ",") {
-		t.Fatalf("events = %v, want %v", events, want)
-	}
-}
-
-func TestPrepareRusticBackupDownloadDoesNotReleaseBeforeStagingSucceeds(t *testing.T) {
-	events := []string{}
-	prepareErr := errors.New("restore failed")
-	source := &rusticDownloadPreparerStub{events: &events, prepareErr: prepareErr}
-	prepared, err := prepareRusticBackupDownload(context.Background(), source, nil, func() {
-		events = append(events, "lease-release")
-	})
-	if !errors.Is(err, prepareErr) {
-		t.Fatalf("error = %v, want %v", err, prepareErr)
-	}
-	if prepared != nil {
-		t.Fatal("failed preparation returned a staged download")
-	}
-	if got := strings.Join(events, ","); got != "prepare" {
-		t.Fatalf("events = %v, want preparation only", events)
-	}
-}
-
-func TestPrepareRusticBackupDownloadReleasesLeaseWhenRepositoryCloseFails(t *testing.T) {
-	events := []string{}
-	closeErr := errors.New("repository cleanup failed")
-	source := &rusticDownloadPreparerStub{events: &events, closeErr: closeErr}
-	prepared, err := prepareRusticBackupDownload(context.Background(), source, nil, func() {
-		events = append(events, "lease-release")
-	})
-	if !errors.Is(err, closeErr) {
-		t.Fatalf("error = %v, want %v", err, closeErr)
-	}
-	if prepared != nil {
-		t.Fatal("repository close failure returned a staged download")
-	}
-	want := []string{"prepare", "repository-close", "lease-release"}
-	if strings.Join(events, ",") != strings.Join(want, ",") {
-		t.Fatalf("events = %v, want %v", events, want)
-	}
-}
-
-func TestConfigureRegistersSeparateSelectiveBackupDownloadRoute(t *testing.T) {
-	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.AuthenticationToken = uuid.NewString()
-	config.Set(cfg)
-	engine := Configure(server.NewEmptyManager(nil), nil, nil)
-	wanted := map[string]bool{
-		"/download/backup":       false,
-		"/download/backup/files": false,
-	}
-	for _, route := range engine.Routes() {
-		if route.Method == http.MethodGet {
-			if _, ok := wanted[route.Path]; ok {
-				wanted[route.Path] = true
-			}
-		}
-	}
-	for path, found := range wanted {
-		if !found {
-			t.Fatalf("Configure did not register GET %s", path)
-		}
-	}
-}
-
-func TestBackupDownloadRoutesRequireDistinctScopesWithoutBurningWrongRouteToken(t *testing.T) {
-	engine, manager, secret := newBackupDownloadScopeTestRouter(t, remote.New("http://127.0.0.1"))
-	serverID := manager.Keys()[0]
-
-	tests := []struct {
-		name         string
-		scope        tokens.JwtScope
-		wrongPath    string
-		correctPath  string
-		wrongQuery   string
-		correctQuery string
+func TestBackupDownloadScopeAndReplay(t *testing.T) {
+	manager, s := newRouterServer(t, newRouterConfig(t), 0)
+	engine := Configure(manager, remote.New("http://127.0.0.1"), nil)
+	const full = "/download/backup"
+	const files = full + "/files"
+	for _, tc := range []struct {
+		scope          tokens.JwtScope
+		wrong, correct string
 	}{
-		{
-			name:         "selection token cannot download files on stable route",
-			scope:        tokens.BackupFiles,
-			wrongPath:    "/download/backup",
-			correctPath:  "/download/backup/files",
-			wrongQuery:   "snapshot_path=ignored",
-			correctQuery: "browse=true",
-		},
-		{
-			name:         "full token cannot use files route",
-			scope:        tokens.BackupDownload,
-			wrongPath:    "/download/backup/files",
-			correctPath:  "/download/backup",
-			wrongQuery:   "browse=true",
-			correctQuery: "snapshot_path=ignored",
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			signed := signBackupDownloadScopeTestToken(t, secret, serverID, tc.scope)
-			wrong := performBackupDownloadScopeRequest(engine, tc.wrongPath, signed, tc.wrongQuery, "")
-			if wrong.Code != http.StatusNotFound {
-				t.Fatalf("wrong-route status = %d, want 404: %s", wrong.Code, wrong.Body.String())
+		{tokens.BackupFiles, full, files},
+		{tokens.BackupDownload, files, full},
+	} {
+		t.Run(string(tc.scope), func(t *testing.T) {
+			signed, err := jwt.Sign(tokens.BackupPayload{
+				Payload: jwt.Payload{IssuedAt: jwt.NumericDate(time.Now().Add(2 * time.Second)), ExpirationTime: jwt.NumericDate(time.Now().Add(time.Minute))},
+				Scoped:  tokens.Scoped{Scope: string(tc.scope)}, ServerUuid: s.ID(), UserUuid: uuid.NewString(), UniqueId: uuid.NewString(),
+				BackupUuid: "invalid-backup-uuid-test-sentinel",
+			}, config.GetJwtAlgorithm())
+			require.NoError(t, err)
+			get := func(route, byteRange string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(http.MethodGet, route+"?token="+url.QueryEscape(string(signed))+"&browse=true&snapshot_path=ignored", nil)
+				if byteRange != "" {
+					req.Header.Set("Range", byteRange)
+				}
+				return sendRequest(engine, req)
 			}
-
-			// The wrong endpoint and unsigned mode query must not consume or
-			// reinterpret the token. The correct endpoint reaches UUID validation.
-			correct := performBackupDownloadScopeRequest(engine, tc.correctPath, signed, tc.correctQuery, "")
-			if correct.Code != http.StatusInternalServerError {
-				t.Fatalf("correct-route status = %d, want 500 validation sentinel: %s", correct.Code, correct.Body.String())
+			require.Equal(t, http.StatusNotFound, get(tc.wrong, "").Code)
+			if tc.scope == tokens.BackupFiles {
+				ranged := get(tc.correct, "bytes=0-1023")
+				require.Equal(t, http.StatusRequestedRangeNotSatisfiable, ranged.Code)
+				require.Equal(t, "none", ranged.Header().Get("Accept-Ranges"))
 			}
-			replay := performBackupDownloadScopeRequest(engine, tc.correctPath, signed, "", "")
-			if replay.Code != http.StatusNotFound {
-				t.Fatalf("replay status = %d, want 404: %s", replay.Code, replay.Body.String())
-			}
+			// Only the correct request reaches UUID validation and consumes the token.
+			require.Equal(t, http.StatusInternalServerError, get(tc.correct, "").Code)
+			require.Equal(t, http.StatusNotFound, get(tc.correct, "").Code)
 		})
 	}
 }
 
-func TestSelectiveBackupDownloadRejectsRangeWithoutBurningToken(t *testing.T) {
-	engine, manager, secret := newBackupDownloadScopeTestRouter(t, remote.New("http://127.0.0.1"))
-	signed := signBackupDownloadScopeTestToken(t, secret, manager.Keys()[0], tokens.BackupFiles)
-
-	ranged := performBackupDownloadScopeRequest(engine, "/download/backup/files", signed, "", "bytes=0-1023")
-	if ranged.Code != http.StatusRequestedRangeNotSatisfiable {
-		t.Fatalf("range status = %d, want 416: %s", ranged.Code, ranged.Body.String())
-	}
-	if got := ranged.Header().Get("Accept-Ranges"); got != "none" {
-		t.Fatalf("Accept-Ranges = %q, want none", got)
-	}
-	accepted := performBackupDownloadScopeRequest(engine, "/download/backup/files", signed, "", "")
-	if accepted.Code != http.StatusInternalServerError {
-		t.Fatalf("full retry status = %d, want validation sentinel 500: %s", accepted.Code, accepted.Body.String())
-	}
+type snapshotPanel struct {
+	remote.Client
+	repo remote.RusticBackupRequest
 }
 
-func newBackupDownloadScopeTestRouter(t *testing.T, client remote.Client) (*gin.Engine, *server.Manager, string) {
-	t.Helper()
-	secret := uuid.NewString()
-	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.AuthenticationToken = secret
-	config.Set(cfg)
-
-	serverID := uuid.NewString()
-	settings, err := json.Marshal(map[string]any{"uuid": serverID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv, err := server.New(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := srv.SyncWithConfiguration(remote.ServerConfigurationResponse{
-		Settings:             settings,
-		ProcessConfiguration: &remote.ProcessConfiguration{},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	manager := server.NewEmptyManager(nil)
-	manager.Add(srv)
-	policy := newBackupDownloadPolicy(config.Backups{})
-	engine := gin.New()
-	engine.Use(
-		middleware.AttachRequestID(),
-		middleware.CaptureErrors(),
-		middleware.AttachServerManager(manager),
-		middleware.AttachApiClient(client),
-	)
-	engine.GET("/download/backup", func(c *gin.Context) { getDownloadBackup(c, policy) })
-	engine.Match([]string{"GET", "POST"}, "/download/backup/files", func(c *gin.Context) { getBackupFiles(c, policy) })
-	return engine, manager, secret
+func (p snapshotPanel) GetServerRusticConfig(context.Context, string, string) (remote.RusticBackupRequest, error) {
+	return p.repo, nil
 }
 
-func signBackupDownloadScopeTestToken(t *testing.T, secret, serverID string, scope tokens.JwtScope) string {
-	t.Helper()
-	// config.GetJwtAlgorithm reads the active configuration. Keep the explicit
-	// secret argument as an assertion that the helper is using the intended one.
-	if config.Get().AuthenticationToken != secret {
-		t.Fatal("unexpected JWT signing secret")
+func TestSelectiveRusticDownloads(t *testing.T) {
+	if _, err := exec.LookPath("rustic"); err != nil {
+		t.Skip("requires rustic")
 	}
-	now := time.Now().Add(2 * time.Second)
-	payload := tokens.BackupPayload{
-		Payload: jwt.Payload{
-			IssuedAt:       jwt.NumericDate(now),
-			ExpirationTime: jwt.NumericDate(now.Add(time.Hour)),
-		},
-		Scoped:     tokens.Scoped{Scope: string(scope)},
-		ServerUuid: serverID,
-		UserUuid:   uuid.NewString(),
-		BackupUuid: "invalid-backup-uuid-test-sentinel",
-		UniqueId:   uuid.NewString(),
+	panel := snapshotPanel{repo: remote.RusticBackupRequest{RepositoryPath: t.TempDir(), RepositoryPassword: uuid.NewString()}}
+	cfg := newRouterConfig(t)
+	cfg.System.TmpDirectory = t.TempDir()
+	cfg.System.Backups.Rustic.Local.RepositoryPath = panel.repo.RepositoryPath
+	manager, s := newRouterServer(t, cfg, 0)
+	engine := Configure(manager, panel, nil)
+	serverID, backupID := s.ID(), uuid.NewString()
+	repo, err := backup.NewLocalRepository(backup.Config{LocalPath: panel.repo.RepositoryPath, Password: panel.repo.RepositoryPassword, ServerUUID: serverID, BackupType: "local"})
+	require.NoError(t, err)
+	defer repo.Close()
+	ctx := t.Context()
+	require.NoError(t, repo.Initialize(ctx))
+	source := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(source, "world/region"), 0700))
+	nested := "world/region/" + uuid.NewString() + ".mca"
+	second := uuid.NewString()
+	require.NoError(t, os.MkdirAll(filepath.Join(source, second), 0700))
+	other := uuid.NewString()
+	files := map[string]string{nested: uuid.NewString(), "world/level.dat": uuid.NewString(), other: uuid.NewString(), second + "/level.dat": uuid.NewString()}
+	for name, contents := range files {
+		require.NoError(t, os.WriteFile(filepath.Join(source, name), []byte(contents), 0600))
 	}
-	signed, err := jwt.Sign(payload, config.GetJwtAlgorithm())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(signed)
-}
+	snapshot, err := repo.CreateSnapshot(ctx, source, map[string]string{"server_uuid": serverID, "backup_uuid": backupID, "type": "server_backup"}, "")
+	require.NoError(t, err)
+	// The source has changed since the snapshot and must stay untouched.
+	changed := []byte(uuid.NewString())
+	require.NoError(t, os.WriteFile(filepath.Join(source, nested), changed, 0600))
 
-func performBackupDownloadScopeRequest(engine *gin.Engine, path, signed, extraQuery, rangeHeader string) *httptest.ResponseRecorder {
-	query := "token=" + url.QueryEscape(signed)
-	if extraQuery != "" {
-		query += "&" + extraQuery
+	request := func(scope tokens.JwtScope, selection string, browse bool, more ...string) *httptest.ResponseRecorder {
+		t.Helper()
+		endpoint := "/download/backup"
+		if scope == tokens.BackupFiles {
+			endpoint += "/files"
+		}
+		signed, err := jwt.Sign(tokens.BackupPayload{
+			Payload:        jwt.Payload{IssuedAt: jwt.NumericDate(time.Now().Add(2 * time.Second)), ExpirationTime: jwt.NumericDate(time.Now().Add(time.Minute))},
+			Scoped:         tokens.Scoped{Scope: string(scope)},
+			ServerUuid:     serverID,
+			BackupUuid:     backupID,
+			UserUuid:       uuid.NewString(),
+			UniqueId:       uuid.NewString(),
+			SnapshotId:     snapshot.ID,
+			BackupDisk:     "rustic_local",
+			RepositoryType: "local",
+			SnapshotPaths:  append([]string{selection}, more...),
+			Browse:         browse,
+		}, config.GetJwtAlgorithm())
+		require.NoError(t, err)
+		if scope == tokens.BackupFiles && !browse {
+			form := url.Values{"token": {string(signed)}}
+			req := httptest.NewRequest(http.MethodPost, endpoint+"?snapshot_path="+other, strings.NewReader(form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			return sendRequest(engine, req)
+		}
+		return sendRequest(engine, httptest.NewRequest(http.MethodGet, endpoint+"?token="+url.QueryEscape(string(signed))+"&snapshot_path="+other, nil))
 	}
-	request := httptest.NewRequest(http.MethodGet, path+"?"+query, nil)
-	if rangeHeader != "" {
-		request.Header.Set("Range", rangeHeader)
+	for dir, child := range map[string]string{"": "world", "world": "region", "world/region": filepath.Base(nested)} {
+		res := request(tokens.BackupFiles, dir, true)
+		require.Equal(t, 200, res.Code, res.Body.String())
+		var entries []backup.SnapshotEntry
+		require.NoError(t, json.Unmarshal(res.Body.Bytes(), &entries))
+		require.True(t, slices.ContainsFunc(entries, func(entry backup.SnapshotEntry) bool { return entry.Name == child }))
 	}
-	recorder := httptest.NewRecorder()
-	engine.ServeHTTP(recorder, request)
-	return recorder
+	res := request(tokens.BackupFiles, nested, false)
+	require.Equal(t, 200, res.Code, res.Body.String())
+	require.Equal(t, files[nested], res.Body.String())
+	require.Contains(t, res.Header().Get("Content-Disposition"), filepath.Base(nested))
+
+	archive := func(res *httptest.ResponseRecorder) map[string]string {
+		t.Helper()
+		require.Equal(t, 200, res.Code)
+		gz, err := gzip.NewReader(res.Body)
+		require.NoError(t, err)
+		tr := tar.NewReader(gz)
+		got := map[string]string{}
+		for {
+			h, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			require.NoError(t, err)
+			if h.FileInfo().IsDir() {
+				continue
+			}
+			data, err := io.ReadAll(tr)
+			require.NoError(t, err)
+			require.NotContains(t, got, h.Name)
+			got[h.Name] = string(data)
+		}
+		require.NoError(t, gz.Close())
+		return got
+	}
+	world := map[string]string{nested: files[nested], "world/level.dat": files["world/level.dat"]}
+	require.Equal(t, world, archive(request(tokens.BackupFiles, "world", false)))
+	require.Equal(t, files, archive(request(tokens.BackupDownload, "", false)))
+	// A parent supersedes an already selected child. Both folders have a
+	// level.dat and the unrelated root file must stay out of the archive.
+	world[second+"/level.dat"] = files[second+"/level.dat"]
+	require.Equal(t, world, archive(request(tokens.BackupFiles, nested, false, "world", second)))
+	require.Equal(t, map[string]string{nested: files[nested], second + "/level.dat": files[second+"/level.dat"]},
+		archive(request(tokens.BackupFiles, nested, false, second)))
+	require.Equal(t, 404, request(tokens.BackupFiles, second, false, "../"+other).Code)
+	require.Equal(t, 400, request(tokens.BackupFiles, "../", true).Code)
+	require.Equal(t, 404, request(tokens.BackupFiles, "world/../"+other, false).Code)
+	require.Equal(t, 404, request(tokens.BackupFiles, "/"+other, false).Code)
+	require.Equal(t, 400, request(tokens.BackupFiles, "", false).Code)
+	backupID = uuid.NewString()
+	require.Equal(t, 404, request(tokens.BackupFiles, "world", true).Code)
+	current, err := os.ReadFile(filepath.Join(source, nested))
+	require.NoError(t, err)
+	require.Equal(t, changed, current)
+	stages, err := filepath.Glob(filepath.Join(cfg.System.TmpDirectory, "*", "*", "payload"))
+	require.NoError(t, err)
+	require.Empty(t, stages)
 }

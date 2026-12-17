@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,8 +15,18 @@ import (
 	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/environment"
 	"github.com/pyrohost/elytra/src/remote"
+	"github.com/pyrohost/elytra/src/server/backup"
 	serverfs "github.com/pyrohost/elytra/src/server/filesystem"
 )
+
+type offlineRestoreEnvironment struct {
+	environment.ProcessEnvironment
+}
+
+func (offlineRestoreEnvironment) State() string { return environment.ProcessOfflineState }
+func (offlineRestoreEnvironment) IsRunning(context.Context) (bool, error) {
+	return false, nil
+}
 
 type actuallyRunningRecoveryEnvironment struct {
 	environment.ProcessEnvironment
@@ -72,11 +84,9 @@ func (r *restoreRecorderStub) CommitRusticRestore() error {
 	return nil
 }
 
-func newRestoreRecoveryTestServer(t *testing.T, liveRoot string, diskMiB int64, suspended bool, client remote.Client) *Server {
+func newFilesystemServer(t *testing.T, liveRoot string, diskMiB int64, suspended bool, client remote.Client) *Server {
 	t.Helper()
-	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
-	require.NoError(t, err)
-	cfg.AuthenticationToken = "restore-recovery-test"
+	cfg := testConfig(t)
 	cfg.System.RootDirectory = t.TempDir()
 	cfg.System.User.Uid = os.Getuid()
 	cfg.System.User.Gid = os.Getgid()
@@ -84,8 +94,7 @@ func newRestoreRecoveryTestServer(t *testing.T, liveRoot string, diskMiB int64, 
 
 	fsys, err := serverfs.New(liveRoot, diskMiB*1024*1024, nil)
 	require.NoError(t, err)
-	s, err := New(client)
-	require.NoError(t, err)
+	s := testServer(t, client)
 	s.cfg.Uuid = "server-1"
 	s.cfg.Suspended = suspended
 	s.cfg.Build.DiskSpace = diskMiB
@@ -102,11 +111,8 @@ func newRestoreRecoveryTestServer(t *testing.T, liveRoot string, diskMiB int64, 
 
 func createRestoreRoots(t *testing.T) (string, string, RusticRestoreOperation) {
 	t.Helper()
-	parent := t.TempDir()
-	live := filepath.Join(parent, "server")
-	require.NoError(t, os.Mkdir(live, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(live, "old.txt"), []byte("old"), 0o644))
-	stage, err := os.MkdirTemp(parent, ".server.restore-")
+	live := oldServerRoot(t)
+	stage, err := os.MkdirTemp(filepath.Dir(live), ".server.restore-")
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(stage, "snapshot.txt"), []byte("snapshot"), 0o644))
 	liveIdentity, err := serverfs.ReadDirectoryIdentity(live)
@@ -130,7 +136,7 @@ func TestRecoverRusticRestoreAfterProcessCrashCompletesCommittedExchange(t *test
 	// after the process stopped between exchange and terminal job persistence.
 	// The Panel has since lifted the checkpoint's administrative suspension.
 	operation.WasSuspended = true
-	s := newRestoreRecoveryTestServer(t, live, 0, false, &restoreRecoveryClient{})
+	s := newFilesystemServer(t, live, 0, false, &restoreRecoveryClient{})
 	outcome, err := s.RecoverRusticRestore(context.Background(), operation)
 	require.NoError(t, err)
 	require.Equal(t, RusticRestoreRecoveryCompleted, outcome.Disposition)
@@ -138,7 +144,7 @@ func TestRecoverRusticRestoreAfterProcessCrashCompletesCommittedExchange(t *test
 	restoredInfo, err := os.Stat(filepath.Join(live, "snapshot.txt"))
 	require.NoError(t, err)
 	require.NotZero(t, restoredInfo.Mode()&os.ModeSetuid, "recovery verification must not mutate committed metadata")
-	require.NoFileExists(t, stage)
+	require.NoDirExists(t, stage)
 	require.False(t, s.IsSuspended(), "the current administrative suspension must be preserved")
 	require.False(t, s.IsRestoring())
 
@@ -152,16 +158,7 @@ func TestRecoverRusticRestoreAfterProcessCrashCompletesCommittedExchange(t *test
 func TestRecoverRusticRestorePreservesCurrentAdministrativeSuspension(t *testing.T) {
 	for _, committed := range []bool{false, true} {
 		for _, suspended := range []bool{false, true} {
-			name := "before_exchange"
-			if committed {
-				name = "after_exchange"
-			}
-			if suspended {
-				name += "/suspended"
-			} else {
-				name += "/unsuspended"
-			}
-			t.Run(name, func(t *testing.T) {
+			t.Run(fmt.Sprintf("committed=%t/suspended=%t", committed, suspended), func(t *testing.T) {
 				live, stage, operation := createRestoreRoots(t)
 				operation.WasSuspended = !suspended
 				disposition := RusticRestoreRecoveryRetrySafe
@@ -170,92 +167,113 @@ func TestRecoverRusticRestorePreservesCurrentAdministrativeSuspension(t *testing
 					require.NoError(t, serverfs.FsyncDirectory(filepath.Dir(live)))
 					disposition = RusticRestoreRecoveryCompleted
 				}
-				s := newRestoreRecoveryTestServer(t, live, 0, suspended, &restoreRecoveryClient{})
+				s := newFilesystemServer(t, live, 0, suspended, &restoreRecoveryClient{})
 
 				outcome, err := s.RecoverRusticRestore(context.Background(), operation)
 				require.NoError(t, err)
 				require.Equal(t, disposition, outcome.Disposition)
 				require.Equal(t, suspended, s.IsSuspended(), "a stale checkpoint must not override the current administrative suspension")
 				require.False(t, s.IsRestoring())
+
+				require.NoDirExists(t, stage)
+				if !committed {
+					require.FileExists(t, filepath.Join(live, "old.txt"))
+				}
 			})
 		}
 	}
 }
 
-type suspensionUpdateRecoveryEnvironment struct {
-	offlineRestoreEnvironment
-	entered chan struct{}
-	resume  chan struct{}
+type suspensionTestBackup struct{ backup.BackupInterface }
+
+func (suspensionTestBackup) Identifier() string { return "backup-1" }
+func (suspensionTestBackup) Restore(context.Context, io.Reader, backup.RestoreCallback) error {
+	return nil
 }
 
-func (e *suspensionUpdateRecoveryEnvironment) IsRunning(ctx context.Context) (bool, error) {
+// Stop a restore at the container check so an administrative change lands
+// while the temporary restore suspension is in force.
+type pausedRestoreEnvironment struct {
+	environment.ProcessEnvironment
+	recovery        bool
+	entered, resume chan struct{}
+}
+
+func (e *pausedRestoreEnvironment) State() string {
+	if e.recovery {
+		return environment.ProcessOfflineState
+	}
+	return environment.ProcessRunningState
+}
+func (e *pausedRestoreEnvironment) IsRunning(ctx context.Context) (bool, error) {
+	return false, e.WaitForStop(ctx, 0, false)
+}
+func (e *pausedRestoreEnvironment) WaitForStop(ctx context.Context, _ time.Duration, _ bool) error {
 	close(e.entered)
 	select {
 	case <-e.resume:
-		return false, nil
+		return nil
 	case <-ctx.Done():
-		return false, ctx.Err()
+		return ctx.Err()
 	}
 }
 
-func TestRecoverRusticRestorePreservesConcurrentAdministrativeSuspensionUpdate(t *testing.T) {
-	for _, suspended := range []bool{false, true} {
-		name := "unsuspend"
-		if suspended {
-			name = "suspend"
+func TestRestorePreservesConcurrentAdministrativeSuspension(t *testing.T) {
+	for _, mode := range []string{"legacy", "rustic", "recovery"} {
+		for _, suspended := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/suspended=%t", mode, suspended), func(t *testing.T) {
+				live, _, op := createRestoreRoots(t)
+				op.WasSuspended = !suspended
+				s := newFilesystemServer(t, live, 0, !suspended, &restoreRecoveryClient{})
+				env := &pausedRestoreEnvironment{recovery: mode == "recovery", entered: make(chan struct{}), resume: make(chan struct{})}
+				s.Environment = env
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() {
+					switch mode {
+					case "legacy":
+						done <- s.RestoreBackup(suspensionTestBackup{}, nil)
+					case "rustic":
+						done <- s.RestoreRusticBackup(ctx, staticDirectoryRestore{}, nil, true, nil)
+					case "recovery":
+						outcome, err := s.RecoverRusticRestore(ctx, op)
+						if err == nil && outcome.Disposition != RusticRestoreRecoveryRetrySafe {
+							err = fmt.Errorf("unexpected recovery status %s", outcome.Disposition)
+						}
+						done <- err
+					}
+				}()
+				select {
+				case <-env.entered:
+				case err := <-done:
+					t.Fatalf("restore finished before the barrier: %v", err)
+				case <-ctx.Done():
+					t.Fatal("restore never reached the barrier")
+				}
+				s.cfg.mu.RLock()
+				adminSuspended := s.cfg.Suspended
+				s.cfg.mu.RUnlock()
+				require.Equal(t, !suspended, adminSuspended)
+				s.Config().SetSuspended(suspended)
+				require.True(t, s.IsSuspended(), "the restore remains protected during an administrative update")
+				close(env.resume)
+				select {
+				case err := <-done:
+					require.NoError(t, err)
+				case <-ctx.Done():
+					t.Fatal("restore did not finish")
+				}
+				require.False(t, s.IsRestoring())
+				require.Equal(t, suspended, s.IsSuspended())
+			})
 		}
-		t.Run(name, func(t *testing.T) {
-			live, _, operation := createRestoreRoots(t)
-			operation.WasSuspended = !suspended
-			s := newRestoreRecoveryTestServer(t, live, 0, !suspended, &restoreRecoveryClient{})
-			env := &suspensionUpdateRecoveryEnvironment{entered: make(chan struct{}), resume: make(chan struct{})}
-			s.Environment = env
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			type result struct {
-				outcome RusticRestoreRecoveryOutcome
-				err     error
-			}
-			done := make(chan result, 1)
-			finished := make(chan struct{})
-			go func() {
-				defer close(finished)
-				outcome, err := s.RecoverRusticRestore(ctx, operation)
-				done <- result{outcome: outcome, err: err}
-			}()
-			defer func() {
-				cancel()
-				<-finished
-			}()
-			select {
-			case <-env.entered:
-			case <-ctx.Done():
-				t.Fatal("recovery did not reach the container check")
-			}
-
-			s.cfg.mu.RLock()
-			adminSuspended := s.cfg.Suspended
-			s.cfg.mu.RUnlock()
-			require.Equal(t, !suspended, adminSuspended, "temporary restore suspension must not alter administrative configuration")
-			s.Config().SetSuspended(suspended)
-			require.True(t, s.IsSuspended(), "recovery must remain effectively suspended during administrative updates")
-			close(env.resume)
-
-			select {
-			case recovered := <-done:
-				require.NoError(t, recovered.err)
-				require.Equal(t, RusticRestoreRecoveryRetrySafe, recovered.outcome.Disposition)
-			case <-ctx.Done():
-				t.Fatal("recovery did not finish")
-			}
-			require.Equal(t, suspended, s.IsSuspended(), "recovery completion must preserve the concurrent administrative update")
-			require.False(t, s.IsRestoring())
-		})
 	}
 }
 
 func TestRecoverRusticRestoreStopsActuallyRunningContainerBeforeReconciliation(t *testing.T) {
 	live, stage, operation := createRestoreRoots(t)
-	s := newRestoreRecoveryTestServer(t, live, 0, false, &restoreRecoveryClient{})
+	s := newFilesystemServer(t, live, 0, false, &restoreRecoveryClient{})
 	env := &actuallyRunningRecoveryEnvironment{}
 	s.Environment = env
 
@@ -263,7 +281,7 @@ func TestRecoverRusticRestoreStopsActuallyRunningContainerBeforeReconciliation(t
 	require.NoError(t, err)
 	require.Equal(t, RusticRestoreRecoveryRetrySafe, outcome.Disposition)
 	require.True(t, env.waitedForStop, "recovery must drain the actual container even when cached state says offline")
-	require.NoFileExists(t, stage)
+	require.NoDirExists(t, stage)
 }
 
 func TestRecoverRusticRestoreAfterOldRootCleanupCompletesPreparedResult(t *testing.T) {
@@ -272,78 +290,56 @@ func TestRecoverRusticRestoreAfterOldRootCleanupCompletesPreparedResult(t *testi
 	require.NoError(t, serverfs.FsyncDirectory(filepath.Dir(live)))
 	require.NoError(t, removeProvenRestoreDirectory(stage, operation.LiveIdentity))
 
-	s := newRestoreRecoveryTestServer(t, live, 0, false, &restoreRecoveryClient{})
+	s := newFilesystemServer(t, live, 0, false, &restoreRecoveryClient{})
 	outcome, err := s.RecoverRusticRestore(context.Background(), operation)
 	require.NoError(t, err)
 	require.Equal(t, RusticRestoreRecoveryCompleted, outcome.Disposition)
 	require.FileExists(t, filepath.Join(live, "snapshot.txt"))
-	require.NoFileExists(t, stage)
+	require.NoDirExists(t, stage)
 	require.False(t, s.IsFilesystemQuarantined())
 }
 
-func TestRecoverRusticRestorePreExchangeCleansOnlyRecordedStageAndRetries(t *testing.T) {
-	live, stage, operation := createRestoreRoots(t)
-	s := newRestoreRecoveryTestServer(t, live, 0, false, &restoreRecoveryClient{})
-
-	outcome, err := s.RecoverRusticRestore(context.Background(), operation)
-	require.NoError(t, err)
-	require.Equal(t, RusticRestoreRecoveryRetrySafe, outcome.Disposition)
-	require.FileExists(t, filepath.Join(live, "old.txt"))
-	require.NoFileExists(t, stage)
-	require.False(t, s.IsSuspended())
-	require.False(t, s.IsRestoring())
+func TestRecoverRusticRestoreUnprovenStageStaysSuspended(t *testing.T) {
+	for _, kind := range []string{"missing", "foreign"} {
+		t.Run(kind, func(t *testing.T) {
+			live, stage, op := createRestoreRoots(t)
+			// Keep the original inode allocated so a replacement cannot reuse it.
+			require.NoError(t, os.Rename(stage, stage+".displaced"))
+			if kind == "foreign" {
+				require.NoError(t, os.Mkdir(stage, 0o755))
+				require.NoError(t, os.WriteFile(filepath.Join(stage, "foreign.txt"), []byte("foreign"), 0o644))
+			}
+			s := newFilesystemServer(t, live, 0, false, &restoreRecoveryClient{})
+			outcome, err := s.RecoverRusticRestore(t.Context(), op)
+			require.NoError(t, err)
+			require.Equal(t, RusticRestoreRecoveryUnresolved, outcome.Disposition)
+			require.FileExists(t, filepath.Join(live, "old.txt"))
+			if kind == "foreign" {
+				require.FileExists(t, filepath.Join(stage, "foreign.txt"))
+			} else {
+				require.NoDirExists(t, stage)
+			}
+			require.True(t, s.IsSuspended())
+			require.True(t, s.IsRestoring())
+			require.False(t, s.Config().Suspended)
+			_, err = s.AcquireFilesystemLease()
+			require.ErrorIs(t, err, ErrFilesystemQuarantined)
+		})
+	}
 }
 
-func TestRecoverRusticRestoreForeignIdentityStaysSuspended(t *testing.T) {
-	live, stage, operation := createRestoreRoots(t)
-	// Keep the recorded inode allocated while replacing the path. Removing the
-	// directory first allows Linux filesystems to immediately reuse that inode,
-	// which makes the replacement indistinguishable from the recorded directory
-	// and turns this safety test into an allocator-dependent race.
-	require.NoError(t, os.Rename(stage, stage+".displaced"))
-	require.NoError(t, os.Mkdir(stage, 0o755))
-	foreignIdentity, err := serverfs.ReadDirectoryIdentity(stage)
-	require.NoError(t, err)
-	require.False(t, operation.StageIdentity.Equal(foreignIdentity), "test replacement must have a foreign identity")
-	require.NoError(t, os.WriteFile(filepath.Join(stage, "foreign.txt"), []byte("foreign"), 0o644))
-	s := newRestoreRecoveryTestServer(t, live, 0, false, &restoreRecoveryClient{})
-
-	outcome, err := s.RecoverRusticRestore(context.Background(), operation)
-	require.NoError(t, err)
-	require.Equal(t, RusticRestoreRecoveryUnresolved, outcome.Disposition)
-	require.FileExists(t, filepath.Join(live, "old.txt"))
-	require.FileExists(t, filepath.Join(stage, "foreign.txt"))
-	require.True(t, s.IsSuspended())
-	require.True(t, s.IsRestoring())
-	require.False(t, s.Config().Suspended, "unresolved recovery must not alter administrative suspension")
-	_, err = s.AcquireFilesystemLease()
-	require.ErrorIs(t, err, ErrFilesystemQuarantined)
-}
-
-func TestRecoverRusticRestoreMissingStageEvidenceStaysSuspended(t *testing.T) {
-	live, stage, operation := createRestoreRoots(t)
-	require.NoError(t, os.RemoveAll(stage))
-	s := newRestoreRecoveryTestServer(t, live, 0, false, &restoreRecoveryClient{})
-
-	outcome, err := s.RecoverRusticRestore(context.Background(), operation)
-	require.NoError(t, err)
-	require.Equal(t, RusticRestoreRecoveryUnresolved, outcome.Disposition)
-	require.FileExists(t, filepath.Join(live, "old.txt"))
-	require.NoFileExists(t, stage)
-	require.True(t, s.IsSuspended())
-	require.True(t, s.IsRestoring())
-	require.False(t, s.Config().Suspended, "unresolved recovery must not alter administrative suspension")
-	_, err = s.AcquireFilesystemLease()
-	require.ErrorIs(t, err, ErrFilesystemQuarantined)
+func oldServerRoot(t *testing.T) string {
+	t.Helper()
+	live := filepath.Join(t.TempDir(), "server")
+	require.NoError(t, os.Mkdir(live, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(live, "old.txt"), []byte("old"), 0o644))
+	return live
 }
 
 func TestDurableRusticRestoreRecorderBracketsCommitAndSuppressesLegacyCallback(t *testing.T) {
-	parent := t.TempDir()
-	live := filepath.Join(parent, "server")
-	require.NoError(t, os.Mkdir(live, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(live, "old.txt"), []byte("old"), 0o644))
+	live := oldServerRoot(t)
 	client := &restoreRecoveryClient{}
-	s := newRestoreRecoveryTestServer(t, live, 0, false, client)
+	s := newFilesystemServer(t, live, 0, false, client)
 	recorder := &restoreRecorderStub{}
 	recorder.prepare = func(operation RusticRestoreOperation) error {
 		actualLive, err := serverfs.ReadDirectoryIdentity(operation.LivePath)
@@ -374,93 +370,63 @@ func TestDurableRusticRestoreRecorderBracketsCommitAndSuppressesLegacyCallback(t
 	shared.Release()
 }
 
-func TestDurableRusticRestorePrepareFailureQuarantinesUntilClassified(t *testing.T) {
-	parent := t.TempDir()
-	live := filepath.Join(parent, "server")
-	require.NoError(t, os.Mkdir(live, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(live, "old.txt"), []byte("old"), 0o644))
-	client := &restoreRecoveryClient{}
-	s := newRestoreRecoveryTestServer(t, live, 0, false, client)
-	recorder := &restoreRecorderStub{prepare: func(RusticRestoreOperation) error {
-		return errors.New("checkpoint storage unavailable")
-	}}
+func TestDurableRusticRestoreQuarantinesUntilClassified(t *testing.T) {
+	for _, tc := range []struct {
+		name, message, stagedFile string
+		prepare                   func(RusticRestoreOperation) error
+	}{
+		{"storage error", "failed to persist atomic restore checkpoint", "snapshot.txt", func(RusticRestoreOperation) error { return errors.New("checkpoint storage unavailable") }},
+		{"stage changed", "post-checkpoint stage revalidation", "too-large.bin", func(op RusticRestoreOperation) error {
+			return os.WriteFile(filepath.Join(op.StagePath, "too-large.bin"), make([]byte, 2*1024*1024), 0o644)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			live := oldServerRoot(t)
+			client := &restoreRecoveryClient{}
+			s := newFilesystemServer(t, live, 1, false, client)
+			recorder := &restoreRecorderStub{prepare: tc.prepare}
+			err := s.RestoreRusticBackup(t.Context(), staticDirectoryRestore{}, nil, true, recorder)
+			require.ErrorContains(t, err, tc.message)
+			require.True(t, recorder.prepared)
+			require.False(t, recorder.committed)
+			require.Empty(t, client.legacyCallbacks)
+			require.FileExists(t, filepath.Join(live, "old.txt"))
+			require.FileExists(t, filepath.Join(recorder.operation.StagePath, tc.stagedFile))
+			require.True(t, s.IsSuspended())
+			require.True(t, s.IsRestoring())
+			require.True(t, s.IsFilesystemQuarantined())
+			_, leaseErr := s.AcquireFilesystemLease()
+			require.ErrorIs(t, leaseErr, ErrFilesystemQuarantined)
 
-	err := s.RestoreRusticBackup(context.Background(), staticDirectoryRestore{}, nil, true, recorder)
-	require.ErrorContains(t, err, "failed to persist atomic restore checkpoint")
-	require.True(t, recorder.prepared)
-	require.False(t, recorder.committed)
-	require.FileExists(t, filepath.Join(live, "old.txt"))
-	require.FileExists(t, filepath.Join(recorder.operation.StagePath, "snapshot.txt"))
-	require.True(t, s.IsFilesystemQuarantined())
-	_, err = s.AcquireFilesystemLease()
-	require.ErrorIs(t, err, ErrFilesystemQuarantined)
-	require.Empty(t, client.legacyCallbacks)
+			actualLive, err := serverfs.ReadDirectoryIdentity(live)
+			require.NoError(t, err)
+			actualStage, err := serverfs.ReadDirectoryIdentity(recorder.operation.StagePath)
+			require.NoError(t, err)
+			state, err := serverfs.ClassifyRestoreExchange(recorder.operation.LiveIdentity, recorder.operation.StageIdentity, &actualLive, &actualStage)
+			require.NoError(t, err)
+			require.Equal(t, serverfs.RestoreExchangeNotCommitted, state)
 
-	// If preparation was durable despite the returned storage error, recovery
-	// sees the exact pre-exchange identities, cleans only that stage, and reopens
-	// admission. The same classification is safe for an operator-triggered
-	// retry when preparation was not durable.
-	outcome, err := s.RecoverRusticRestore(context.Background(), recorder.operation)
-	require.NoError(t, err)
-	require.Equal(t, RusticRestoreRecoveryRetrySafe, outcome.Disposition)
-	require.False(t, s.IsFilesystemQuarantined())
-}
-
-func TestDurableRusticRestoreRevalidatesRecorderMutationBeforeExchange(t *testing.T) {
-	parent := t.TempDir()
-	live := filepath.Join(parent, "server")
-	require.NoError(t, os.Mkdir(live, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(live, "old.txt"), []byte("old"), 0o644))
-	client := &restoreRecoveryClient{}
-	s := newRestoreRecoveryTestServer(t, live, 1, false, client)
-	recorder := &restoreRecorderStub{prepare: func(operation RusticRestoreOperation) error {
-		// The staged tree passed its first durability check. Growing it from the
-		// recorder hook must be caught and synced/rejected before any exchange.
-		return os.WriteFile(filepath.Join(operation.StagePath, "too-large.bin"), make([]byte, 2*1024*1024), 0o644)
-	}}
-
-	err := s.RestoreRusticBackup(context.Background(), staticDirectoryRestore{}, nil, true, recorder)
-	require.ErrorContains(t, err, "post-checkpoint stage revalidation")
-	require.True(t, recorder.prepared)
-	require.False(t, recorder.committed)
-	require.Empty(t, client.legacyCallbacks)
-	require.FileExists(t, filepath.Join(live, "old.txt"))
-	require.FileExists(t, filepath.Join(recorder.operation.StagePath, "too-large.bin"))
-	require.True(t, s.IsSuspended())
-	require.True(t, s.IsRestoring())
-	require.True(t, s.IsFilesystemQuarantined())
-	_, leaseErr := s.AcquireFilesystemLease()
-	require.ErrorIs(t, leaseErr, ErrFilesystemQuarantined)
-
-	actualLive, err := serverfs.ReadDirectoryIdentity(live)
-	require.NoError(t, err)
-	actualStage, err := serverfs.ReadDirectoryIdentity(recorder.operation.StagePath)
-	require.NoError(t, err)
-	state, err := serverfs.ClassifyRestoreExchange(recorder.operation.LiveIdentity, recorder.operation.StageIdentity, &actualLive, &actualStage)
-	require.NoError(t, err)
-	require.Equal(t, serverfs.RestoreExchangeNotCommitted, state)
-
-	outcome, err := s.RecoverRusticRestore(context.Background(), recorder.operation)
-	require.NoError(t, err)
-	require.Equal(t, RusticRestoreRecoveryRetrySafe, outcome.Disposition)
-	require.NoFileExists(t, recorder.operation.StagePath)
-	require.False(t, s.IsSuspended())
-	require.False(t, s.IsRestoring())
-	require.False(t, s.IsFilesystemQuarantined())
-	shared, err := s.AcquireFilesystemLease()
-	require.NoError(t, err)
-	shared.Release()
+			outcome, err := s.RecoverRusticRestore(context.Background(), recorder.operation)
+			require.NoError(t, err)
+			require.Equal(t, RusticRestoreRecoveryRetrySafe, outcome.Disposition)
+			require.NoDirExists(t, recorder.operation.StagePath)
+			require.False(t, s.IsSuspended())
+			require.False(t, s.IsRestoring())
+			require.False(t, s.IsFilesystemQuarantined())
+			shared, err := s.AcquireFilesystemLease()
+			require.NoError(t, err)
+			shared.Release()
+		})
+	}
 }
 
 func TestDurableRusticRestoreRejectsRecorderLiveRootSwapBeforeExchange(t *testing.T) {
-	parent := t.TempDir()
-	live := filepath.Join(parent, "server")
+	live := oldServerRoot(t)
+	parent := filepath.Dir(live)
 	replacement := filepath.Join(parent, "replacement")
-	require.NoError(t, os.Mkdir(live, 0o755))
 	require.NoError(t, os.Mkdir(replacement, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(live, "old.txt"), []byte("old"), 0o644))
 	require.NoError(t, os.WriteFile(filepath.Join(replacement, "foreign.txt"), []byte("foreign"), 0o644))
-	s := newRestoreRecoveryTestServer(t, live, 0, false, &restoreRecoveryClient{})
+	s := newFilesystemServer(t, live, 0, false, &restoreRecoveryClient{})
 	recorder := &restoreRecorderStub{prepare: func(RusticRestoreOperation) error {
 		return serverfs.AtomicExchangeDirectories(live, replacement)
 	}}
@@ -481,11 +447,8 @@ func TestDurableRusticRestoreRejectsRecorderLiveRootSwapBeforeExchange(t *testin
 }
 
 func TestRusticRestoreSyncFailureLeavesLiveTreeUntouched(t *testing.T) {
-	parent := t.TempDir()
-	live := filepath.Join(parent, "server")
-	require.NoError(t, os.Mkdir(live, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(live, "old.txt"), []byte("old"), 0o644))
-	s := newRestoreRecoveryTestServer(t, live, 0, false, &restoreRecoveryClient{})
+	live := oldServerRoot(t)
+	s := newFilesystemServer(t, live, 0, false, &restoreRecoveryClient{})
 
 	originalSync := syncRestoreTreeForCommit
 	syncRestoreTreeForCommit = func(string) error { return errors.New("injected sync failure") }
@@ -496,7 +459,7 @@ func TestRusticRestoreSyncFailureLeavesLiveTreeUntouched(t *testing.T) {
 	require.FileExists(t, filepath.Join(live, "old.txt"))
 	require.NoFileExists(t, filepath.Join(live, "snapshot.txt"))
 	require.False(t, s.IsFilesystemQuarantined())
-	entries, readErr := os.ReadDir(parent)
+	entries, readErr := os.ReadDir(filepath.Dir(live))
 	require.NoError(t, readErr)
 	require.Len(t, entries, 1, "failed pre-exchange staging should be cleaned")
 }
@@ -509,11 +472,8 @@ func (oversizedDirectoryRestore) RestoreToDirectory(_ context.Context, target st
 }
 
 func TestRusticRestoreQuotaFailureOccursBeforeLiveMutation(t *testing.T) {
-	parent := t.TempDir()
-	live := filepath.Join(parent, "server")
-	require.NoError(t, os.Mkdir(live, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(live, "old.txt"), []byte("old"), 0o644))
-	s := newRestoreRecoveryTestServer(t, live, 1, false, &restoreRecoveryClient{})
+	live := oldServerRoot(t)
+	s := newFilesystemServer(t, live, 1, false, &restoreRecoveryClient{})
 
 	err := s.RestoreRusticBackup(context.Background(), oversizedDirectoryRestore{}, nil, true, nil)
 	require.ErrorContains(t, err, "exceeding the 1048576 byte quota")

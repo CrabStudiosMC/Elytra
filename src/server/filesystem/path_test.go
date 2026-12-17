@@ -1,172 +1,253 @@
 package filesystem
 
 import (
-	"bytes"
-	"crypto/rand"
+	"context"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
+	"time"
 
 	"emperror.dev/errors"
-	. "github.com/franela/goblin"
+	"github.com/stretchr/testify/require"
 
 	"github.com/pyrohost/elytra/src/internal/ufs"
 )
 
-func TestFilesystem_Path(t *testing.T) {
-	g := Goblin(t)
-	fs, rfs := NewFs()
-
-	g.Describe("Path", func() {
-		g.It("returns the root path for the instance", func() {
-			g.Assert(fs.Path()).Equal(filepath.Join(rfs.root, "/server"))
-		})
-	})
+func TestFilesystemPathErrors(t *testing.T) {
+	type stackTracer interface{ StackTrace() errors.StackTrace }
+	for _, cause := range []error{nil, io.EOF} {
+		err := newFilesystemError(ErrCodeUnknownError, cause)
+		require.Implements(t, (*stackTracer)(nil), err)
+		require.IsType(t, &Error{}, errors.Unwrap(err))
+		require.Equal(t, cause, errors.Unwrap(errors.Unwrap(err)))
+	}
+	err := NewBadPathResolution("foo", "bar")
+	require.True(t, IsErrorCode(err, ErrCodePathResolution))
+	require.False(t, IsErrorCode(err, ErrCodeIsDirectory))
+	require.ErrorContains(t, err, "server path [foo] resolves to a location outside the server root: bar")
+	require.ErrorContains(t, NewBadPathResolution("foo", ""), "<empty>")
 }
 
-// We test against accessing files outside the root directory in the tests, however it
-// is still possible for someone to mess up and not properly use this safe path call. In
-// order to truly confirm this, we'll try to pass in a symlinked malicious file to all of
-// the calls and ensure they all fail with the same reason.
-func TestFilesystem_Blocks_Symlinks(t *testing.T) {
-	g := Goblin(t)
-	fs, rfs := NewFs()
+func TestFilesystemRejectsTraversal(t *testing.T) {
+	fs := testFilesystem(t)
+	writeText(t, fs.Path(), "source.txt", "text content")
+	writeText(t, fs.Path(), "../nested/ext.txt", "external content")
+	for _, bad := range []string{"/", "../nested/ext.txt"} {
+		require.ErrorIs(t, fs.Rename("source.txt", bad), ufs.ErrBadPathResolution)
+		require.ErrorIs(t, fs.Rename(bad, "target.txt"), ufs.ErrBadPathResolution)
+		require.ErrorIs(t, fs.Delete(bad), ufs.ErrBadPathResolution)
+	}
+	require.ErrorIs(t, fs.Write("/some/../foo/../../test.txt", strings.NewReader("testing"), 7, 0o644), ufs.ErrBadPathResolution)
+	require.ErrorIs(t, fs.CreateDirectory("test", "e/../../something"), ufs.ErrBadPathResolution)
+	for _, bad := range []string{"../nested/ext.txt", "nested/in/../../../nested/ext.txt"} {
+		require.ErrorIs(t, fs.Copy(bad), ufs.ErrBadPathResolution)
+	}
+}
 
-	if err := rfs.CreateServerFileFromString("/../malicious.txt", "external content"); err != nil {
-		panic(err)
+func TestFilesystemDoesNotFollowSymlinks(t *testing.T) {
+	fs := testFilesystem(t)
+	root, outside := fs.Path(), t.TempDir()
+	writeText(t, outside, "source.txt", "external content")
+	writeText(t, root, "source.txt", "internal content")
+	for name, target := range map[string]string{
+		"file":     filepath.Join(outside, "source.txt"),
+		"dangling": filepath.Join(outside, "missing"),
+		"chain":    filepath.Join(root, "dangling"),
+		"external": outside,
+		"internal": filepath.Join(root, "source.txt"),
+	} {
+		require.NoError(t, os.Symlink(target, filepath.Join(root, name)))
+	}
+	for _, name := range []string{"file", "dangling", "chain"} {
+		require.ErrorIs(t, fs.Writefile(name, strings.NewReader("testing")), ufs.ErrBadPathResolution, name)
+	}
+	require.ErrorIs(t, fs.Writefile("external/foo.txt", strings.NewReader("testing")), ufs.ErrNotDirectory)
+	require.ErrorIs(t, fs.CreateDirectory("my_dir", "external"), ufs.ErrNotDirectory)
+	require.ErrorIs(t, fs.CreateDirectory("my/nested/dir", "external/foo/bar"), ufs.ErrNotDirectory)
+	require.ErrorIs(t, fs.Rename("source.txt", "external/target.txt"), ufs.ErrNotDirectory)
+	require.NoFileExists(t, filepath.Join(outside, "target.txt"))
+	require.ErrorIs(t, fs.Copy("file"), ufs.ErrBadPathResolution)
+	for _, name := range []string{"external/source.txt", "external/missing.txt"} {
+		require.ErrorIs(t, fs.Delete(name), ufs.ErrBadPathResolution)
 	}
 
-	if err := os.Mkdir(filepath.Join(rfs.root, "/malicious_dir"), 0o777); err != nil {
-		panic(err)
+	// Renames and deletions operate on the link itself.
+	for _, name := range []string{"file", "external", "internal"} {
+		require.NoError(t, fs.Rename(name, "moved"))
+		_, err := os.Readlink(filepath.Join(root, "moved"))
+		require.NoError(t, err)
+		require.NoError(t, fs.Delete("moved"))
+		_, err = os.Lstat(filepath.Join(root, "moved"))
+		require.ErrorIs(t, err, os.ErrNotExist)
 	}
+	require.Equal(t, "external content", readText(t, filepath.Join(outside, "source.txt")))
+	require.Equal(t, "internal content", readText(t, filepath.Join(root, "source.txt")))
+	require.NoFileExists(t, filepath.Join(outside, "missing"))
+}
 
-	if err := os.Symlink(filepath.Join(rfs.root, "malicious.txt"), filepath.Join(rfs.root, "/server/symlinked.txt")); err != nil {
-		panic(err)
+func TestIsIgnoredMatchesTheResolvedPath(t *testing.T) {
+	fs := testFilesystem(t, "/server.jar", "config/")
+	for _, p := range []string{
+		"server.jar", "./server.jar", "/./server.jar", "//server.jar",
+		"/sub/../server.jar", "../server.jar", "config/a.yml", "/x/../config/a.yml",
+		"config/", "/x/../config/",
+	} {
+		require.True(t, IsErrorCode(fs.IsIgnored(p), ErrCodeDenylistFile), p)
 	}
-
-	if err := os.Symlink(filepath.Join(rfs.root, "malicious_does_not_exist.txt"), filepath.Join(rfs.root, "/server/symlinked_does_not_exist.txt")); err != nil {
-		panic(err)
+	for _, p := range []string{"sub/server.jar", "/server.jar.bak", "/configs/a.yml"} {
+		require.NoError(t, fs.IsIgnored(p), p)
 	}
+}
 
-	if err := os.Symlink(filepath.Join(rfs.root, "/server/symlinked_does_not_exist.txt"), filepath.Join(rfs.root, "/server/symlinked_does_not_exist2.txt")); err != nil {
-		panic(err)
+func TestDenylistDirectoryRenamesCheckBothTrees(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		pattern string
+		denied  bool
+	}{
+		{name: "check source", pattern: "/source/marker.txt", denied: true},
+		{name: "check destination", pattern: "/target/marker.txt", denied: true},
+		{name: "check directory rules", pattern: "/target/", denied: true},
+		{name: "move allowed directory", pattern: "/elsewhere", denied: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fsys := testFilesystem(t, test.pattern)
+			root := fsys.Path()
+			writeText(t, root, "source/marker.txt", "fixture")
+
+			err := fsys.Rename("source", "target")
+			if test.denied {
+				require.True(t, IsErrorCode(err, ErrCodeDenylistFile), "%v", err)
+				require.FileExists(t, filepath.Join(root, "source", "marker.txt"))
+				require.NoDirExists(t, filepath.Join(root, "target"))
+			} else {
+				require.NoError(t, err)
+				require.FileExists(t, filepath.Join(root, "target", "marker.txt"))
+				require.NoDirExists(t, filepath.Join(root, "source"))
+			}
+		})
 	}
+}
 
-	if err := os.Symlink(filepath.Join(rfs.root, "/malicious_dir"), filepath.Join(rfs.root, "/server/external_dir")); err != nil {
-		panic(err)
+func TestDenylistDeletePreservesEntriesAndUpdatesQuota(t *testing.T) {
+	fsys := testFilesystem(t, "/folder/keep.txt")
+	root := fsys.Path()
+	writeText(t, root, "folder/keep.txt", "keep")
+	writeText(t, root, "folder/drop.txt", "drop")
+	fsys.unixFS.SetUsage(8)
+
+	err := fsys.Delete("folder")
+	require.True(t, IsErrorCode(err, ErrCodeDenylistFile), "%v", err)
+	require.FileExists(t, filepath.Join(root, "folder", "keep.txt"))
+	require.NoFileExists(t, filepath.Join(root, "folder", "drop.txt"))
+	require.EqualValues(t, 4, fsys.CachedUsage())
+}
+
+func TestDenylistEntriesAreHiddenBeforePagination(t *testing.T) {
+	fsys := testFilesystem(t, "/b.txt", "/private/")
+	root := fsys.Path()
+	writeText(t, root, "a.txt", "first")
+	writeText(t, root, "b.txt", "hidden")
+	writeText(t, root, "c.txt", "second")
+	writeText(t, root, "private/d.txt", "hidden")
+
+	page, count, err := fsys.ListDirectoryPaged(context.Background(), "/", 1, 1)
+	require.NoError(t, err)
+	require.Equal(t, 2, count)
+	require.Len(t, page, 1)
+	require.Equal(t, "c.txt", page[0].Name())
+
+	_, _, err = fsys.File("b.txt")
+	require.True(t, IsErrorCode(err, ErrCodeDenylistFile), "%v", err)
+	_, err = fsys.TouchAllowed("b.txt", os.O_RDWR|os.O_TRUNC)
+	require.True(t, IsErrorCode(err, ErrCodeDenylistFile), "%v", err)
+	err = fsys.Chmod("b.txt", 0o644)
+	require.True(t, IsErrorCode(err, ErrCodeDenylistFile), "%v", err)
+	err = fsys.CreateDirectory("private", "/")
+	require.True(t, IsErrorCode(err, ErrCodeDenylistFile), "%v", err)
+}
+
+func TestDenylistDirectoryCreationStaysWithinOpenParents(t *testing.T) {
+	fsys := testFilesystem(t, "/private/")
+	root := fsys.Path()
+
+	require.NoError(t, fsys.CreateDirectory("projects/world", "/"))
+	require.DirExists(t, filepath.Join(root, "projects", "world"))
+
+	require.NoError(t, os.Symlink("projects", filepath.Join(root, "linked")))
+	require.Error(t, fsys.CreateDirectory("extra", "linked"))
+	require.NoDirExists(t, filepath.Join(root, "projects", "extra"))
+
+	err := fsys.CreateDirectory("world", "private")
+	require.True(t, IsErrorCode(err, ErrCodeDenylistFile), "%v", err)
+	require.NoDirExists(t, filepath.Join(root, "private"))
+}
+
+func TestIgnorePatternLimits(t *testing.T) {
+	require.NoError(t, ValidateIgnore("# comment\n\nlogs/\n*.log\n**/cache/**\n!important.log\nworld (copy)/\r\n"))
+	require.NoError(t, ValidateIgnore(strings.Repeat("a", MaxIgnoreLength)))
+	require.Error(t, ValidateIgnore(strings.Repeat("a", MaxIgnoreLength+1)))
+	lines := strings.Repeat("file\n\n# comment\n", MaxIgnorePatterns)
+	require.NoError(t, ValidateIgnore(lines))
+	require.Error(t, ValidateIgnore(lines+"file"))
+	require.NoError(t, ValidateIgnore(strings.Repeat("*a", MaxIgnorePatternWildcards)))
+	require.NoError(t, ValidateIgnore(strings.Repeat("\\*a", MaxIgnorePatternWildcards+1)))
+	_, err := compileIgnore(strings.Repeat("*a", MaxIgnorePatternWildcards+1))
+	require.Error(t, err)
+}
+
+func TestIgnorePatternEscapes(t *testing.T) {
+	escaped, wildcards := escapeIgnorePattern("\\#not-a-comment\\*[^a-z]*.log")
+	require.Equal(t, "\\#not-a-comment\\*[^a-z]*.log", escaped)
+	require.Equal(t, 1, wildcards)
+	i, err := compileIgnore("world (copy)/\nc++/\n*.log\n!keep.log\n(a{100}){10}\n")
+	require.NoError(t, err)
+	for _, name := range []string{"world (copy)/level.dat", "c++/main.cpp", "logs/latest.log", "(a{100}){10}"} {
+		require.True(t, i.MatchesPath(name), name)
 	}
+	for _, name := range []string{"world copy/level.dat", "logs/keep.log", strings.Repeat("a", 1000)} {
+		require.False(t, i.MatchesPath(name), name)
+	}
+}
 
-	g.Describe("Writefile", func() {
-		g.It("cannot write to a file symlinked outside the root", func() {
-			r := bytes.NewReader([]byte("testing"))
+func TestIgnoreMatchBudget(t *testing.T) {
+	b := &ignoreMatchBudget{base: 10 * time.Millisecond, perFile: time.Millisecond}
+	require.NoError(t, b.track(9*time.Millisecond))
+	require.ErrorContains(t, b.track(2*time.Millisecond), "11ms spent over 2 files")
+	b = &ignoreMatchBudget{base: 10 * time.Millisecond, perFile: time.Millisecond}
+	for range 100 {
+		require.NoError(t, b.track(900*time.Microsecond))
+	}
+	require.Error(t, b.track(20*time.Millisecond))
+}
 
-			err := fs.Writefile("symlinked.txt", r)
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrBadPathResolution)).IsTrue("err is not ErrBadPathResolution")
-		})
-
-		g.It("cannot write to a non-existent file symlinked outside the root", func() {
-			r := io.LimitReader(rand.Reader, 21)
-
-			err := fs.Writefile("symlinked_does_not_exist.txt", r)
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrBadPathResolution)).IsTrue("err is not ErrBadPathResolution")
-		})
-
-		g.It("cannot write to chained symlinks with target that does not exist outside the root", func() {
-			r := io.LimitReader(rand.Reader, 21)
-
-			err := fs.Writefile("symlinked_does_not_exist2.txt", r)
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrBadPathResolution)).IsTrue("err is not ErrBadPathResolution")
-		})
-
-		g.It("cannot write a file to a directory symlinked outside the root", func() {
-			r := bytes.NewReader([]byte("testing"))
-
-			err := fs.Writefile("external_dir/foo.txt", r)
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrNotDirectory)).IsTrue("err is not ErrNotDirectory")
-		})
-	})
-
-	g.Describe("CreateDirectory", func() {
-		g.It("cannot create a directory outside the root", func() {
-			err := fs.CreateDirectory("my_dir", "external_dir")
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrNotDirectory)).IsTrue("err is not ErrNotDirectory")
-		})
-
-		g.It("cannot create a nested directory outside the root", func() {
-			err := fs.CreateDirectory("my/nested/dir", "external_dir/foo/bar")
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrNotDirectory)).IsTrue("err is not ErrNotDirectory")
-		})
-
-		g.It("cannot create a nested directory outside the root", func() {
-			err := fs.CreateDirectory("my/nested/dir", "external_dir/server")
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrNotDirectory)).IsTrue("err is not ErrNotDirectory")
-		})
-	})
-
-	g.Describe("Rename", func() {
-		g.It("can rename a file symlinked outside the directory root", func() {
-			_, err := os.Lstat(filepath.Join(rfs.root, "server", "symlinked.txt"))
-			g.Assert(err).IsNil()
-			err = fs.Rename("symlinked.txt", "foo.txt")
-			g.Assert(err).IsNil()
-			_, err = os.Lstat(filepath.Join(rfs.root, "server", "foo.txt"))
-			g.Assert(err).IsNil()
-		})
-
-		g.It("can rename a symlinked directory outside the root", func() {
-			_, err := os.Lstat(filepath.Join(rfs.root, "server", "external_dir"))
-			g.Assert(err).IsNil()
-			err = fs.Rename("external_dir", "foo")
-			g.Assert(err).IsNil()
-			_, err = os.Lstat(filepath.Join(rfs.root, "server", "foo"))
-			g.Assert(err).IsNil()
-		})
-
-		g.It("cannot rename a file to a location outside the directory root", func() {
-			_ = rfs.CreateServerFileFromString("my_file.txt", "internal content")
-			t.Log(rfs.root)
-
-			st, err := os.Lstat(filepath.Join(rfs.root, "server", "foo"))
-			g.Assert(err).IsNil()
-			g.Assert(st.Mode()&ufs.ModeSymlink != 0).IsTrue()
-
-			err = fs.Rename("my_file.txt", "foo/my_file.txt")
-			g.Assert(errors.Is(err, ufs.ErrNotDirectory)).IsTrue()
-
-			st, err = os.Lstat(filepath.Join(rfs.root, "malicious_dir", "my_file.txt"))
-			g.Assert(errors.Is(err, ufs.ErrNotExist)).IsTrue()
-		})
-	})
-
-	g.Describe("Copy", func() {
-		g.It("cannot copy a file symlinked outside the directory root", func() {
-			err := fs.Copy("symlinked.txt")
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrNotExist)).IsTrue("err is not ErrNotExist")
-		})
-	})
-
-	g.Describe("Delete", func() {
-		g.It("deletes the symlinked file but leaves the source", func() {
-			err := fs.Delete("symlinked.txt")
-			g.Assert(err).IsNil()
-
-			_, err = os.Stat(filepath.Join(rfs.root, "malicious.txt"))
-			g.Assert(err).IsNil()
-
-			_, err = rfs.StatServerFile("symlinked.txt")
-			g.Assert(err).IsNotNil()
-			g.Assert(errors.Is(err, ufs.ErrNotExist)).IsTrue("err is not ErrNotExist")
-		})
-	})
-
-	_ = fs.TruncateRootDirectory()
+func TestIgnorePatternCosts(t *testing.T) {
+	cost := func(lines []string, path string) time.Duration {
+		i, err := compileIgnore(strings.Join(lines, "\n"))
+		require.NoError(t, err)
+		start := time.Now()
+		for range 20 {
+			i.MatchesPath(path)
+		}
+		return time.Since(start) / 20
+	}
+	worst, ordinary := make([]string, MaxIgnorePatterns), make([]string, MaxIgnorePatterns)
+	for n := range worst {
+		id := strconv.Itoa(n)
+		worst[n] = "*" + strings.Repeat("a*", MaxIgnorePatternWildcards-1) + id
+		ordinary[n] = []string{"dir" + id + "/", "*.ext" + id, "plugins/*/cache" + id + "/"}[n%3]
+	}
+	const path = "aaaaaaaaaaaaaaaaaaaa/aaaaaaaaaaaaaaaaaaaa"
+	budget := newIgnoreMatchBudget(len(worst)).perFile
+	worstCost := cost(worst, path)
+	require.Greater(t, worstCost, budget)
+	// The race detector raises absolute costs even for ordinary patterns.
+	if !raceEnabled {
+		require.LessOrEqual(t, cost(ordinary, "plugins/Essentials/userdata/0123456789abcdef.yml"), budget)
+	}
+	typical := []string{"*.log", "logs/", "cache/", "*.tmp", "world/region/*.mca", "plugins/*/data/", "!plugins/keep/data/"}
+	require.LessOrEqual(t, cost(typical, path)*50, worstCost)
 }

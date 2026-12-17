@@ -48,7 +48,7 @@
           pname = "elytra";
           version = inputs.self.rev or "dirty";
           src = inputs.self;
-          vendorHash = "sha256-R2IdAXQB0/YPg8Oglqn5WplZro1eQCzJSRXkxl3JEbU=";
+          vendorHash = "sha256-qU+7H3PPvfAvEw0AvZ7SuOf8EDBXrXtIEA0D/gopOss=";
           ldflags = [
             "-s"
             "-w"

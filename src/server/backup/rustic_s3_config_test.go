@@ -1,190 +1,180 @@
 package backup
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	elytraconfig "github.com/pyrohost/elytra/src/config"
 )
 
-func TestS3RepositoryRootHonorsPanelPrefixAndServerScope(t *testing.T) {
-	const serverID = "5109824c-7d9e-456d-83c7-7c7b5c0b0822"
-
-	root, err := s3RepositoryRoot("backups", "backups/production/custom/"+serverID, serverID)
-	if err != nil {
-		t.Fatalf("valid custom root rejected: %v", err)
+func TestS3RepositoryScope(t *testing.T) {
+	id := uuid.NewString()
+	custom, legacy := "custom/"+id, "rustic-repos/"+id
+	root, err := s3RepositoryRoot("backups", "backups/"+custom, id)
+	require.NoError(t, err)
+	require.Equal(t, custom, root)
+	root, err = s3RepositoryRoot("backups", "", id)
+	require.NoError(t, err)
+	require.Equal(t, legacy, root)
+	for _, invalid := range []string{"other/" + custom, "backups/" + uuid.NewString(), "backups/../" + id, "s3://backups/" + custom, "backups\\" + id} {
+		_, err := s3RepositoryRoot("backups", invalid, id)
+		require.Error(t, err, invalid)
 	}
-	if root != "production/custom/"+serverID {
-		t.Fatalf("unexpected custom root: %q", root)
+	for _, key := range []string{custom, custom + "/config", custom + "/data/aa/blob"} {
+		require.True(t, exactS3RepositoryKey(custom, key), key)
 	}
-
-	legacy, err := s3RepositoryRoot("backups", "", serverID)
-	if err != nil || legacy != "rustic-repos/"+serverID {
-		t.Fatalf("empty path did not retain the legacy root: root=%q err=%v", legacy, err)
-	}
-
-	for _, repositoryPath := range []string{
-		"other-bucket/production/" + serverID,
-		"backups/production/a-different-server",
-		"backups/../" + serverID,
-		"s3://backups/production/" + serverID,
-		"backups\\production\\" + serverID,
-	} {
-		if _, err := s3RepositoryRoot("backups", repositoryPath, serverID); err == nil {
-			t.Fatalf("unsafe repository path accepted: %q", repositoryPath)
-		}
+	for _, key := range []string{custom + "-sibling/config", custom + "0/config", custom[:len(custom)-1] + "/config"} {
+		require.False(t, exactS3RepositoryKey(custom, key), key)
 	}
 }
 
 func TestSelectS3RepositoryRootIsMigrationSafe(t *testing.T) {
-	const configured = "custom/server"
-	const legacy = "rustic-repos/server"
-
-	tests := []struct {
-		name             string
-		configuredExists bool
-		legacyExists     bool
-		want             string
-		wantErr          bool
+	const custom, legacy = "custom/server", "rustic-repos/server"
+	for _, tc := range []struct {
+		current, previous bool
+		want              string
 	}{
-		{name: "fresh repositories use configured root", want: configured},
-		{name: "configured repository remains configured", configuredExists: true, want: configured},
-		{name: "legacy repository remains legacy", legacyExists: true, want: legacy},
-		{name: "split history is refused", configuredExists: true, legacyExists: true, wantErr: true},
+		{false, false, custom}, {true, false, custom}, {false, true, legacy},
+	} {
+		got, err := selectS3RepositoryRoot(custom, legacy, tc.current, tc.previous)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := selectS3RepositoryRoot(configured, legacy, tt.configuredExists, tt.legacyExists)
-			if (err != nil) != tt.wantErr {
-				t.Fatalf("unexpected selection error: %v", err)
-			}
-			if got != tt.want {
-				t.Fatalf("selected %q, want %q", got, tt.want)
-			}
-		})
+	_, err := selectS3RepositoryRoot(custom, legacy, true, true)
+	require.Error(t, err, "refuse split histories")
+}
+
+func TestRusticS3RepositoryAbsenceClassification(t *testing.T) {
+	for _, msg := range []string{"No repository config file found", "fatal: repository does not exist"} {
+		require.True(t, rusticS3RepositoryIsAbsent(msg), msg)
+	}
+	for _, msg := range []string{"dial tcp: host not found", "authentication provider not found", "404 Not Found", "AccessDenied", "exit status 1"} {
+		require.False(t, rusticS3RepositoryIsAbsent(msg), msg)
 	}
 }
 
-func TestRusticS3EndpointHonorsDisableSSL(t *testing.T) {
-	tests := []struct {
-		name       string
+func TestS3Endpoints(t *testing.T) {
+	for _, tc := range []struct {
 		raw        string
 		disableSSL bool
-		want       string
+		host       string
+		secure     bool
+		url        string
 	}{
-		{name: "empty endpoint uses provider default", want: ""},
-		{name: "host defaults to TLS", raw: "minio.internal:9000", want: "https://minio.internal:9000"},
-		{name: "disable SSL selects HTTP", raw: "minio.internal:9000", disableSSL: true, want: "http://minio.internal:9000"},
-		{name: "explicit HTTP remains HTTP", raw: "http://minio.internal:9000", want: "http://minio.internal:9000"},
-		{name: "disable SSL overrides explicit HTTPS", raw: "https://minio.internal:9000", disableSSL: true, want: "http://minio.internal:9000"},
+		{"", false, "s3.amazonaws.com", true, ""},
+		{"store:9000", false, "store:9000", true, "https://store:9000"},
+		{"store:9000", true, "store:9000", false, "http://store:9000"},
+		{"http://store:9000", false, "store:9000", false, "http://store:9000"},
+		{"https://store/", false, "store", true, "https://store"},
+		{"https://store", true, "store", false, "http://store"},
+	} {
+		host, secure, err := normalizeS3PurgeEndpoint(tc.raw, tc.disableSSL)
+		require.NoError(t, err)
+		require.Equal(t, tc.host, host, tc.raw)
+		require.Equal(t, tc.secure, secure, tc.raw)
+		url, err := rusticS3Endpoint(tc.raw, tc.disableSSL)
+		require.NoError(t, err)
+		require.Equal(t, tc.url, url, tc.raw)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := rusticS3Endpoint(tt.raw, tt.disableSSL)
-			if err != nil {
-				t.Fatalf("endpoint rejected: %v", err)
-			}
-			if got != tt.want {
-				t.Fatalf("endpoint = %q, want %q", got, tt.want)
-			}
-		})
+	for _, invalid := range []string{"https://store/base", "https://user@store"} {
+		_, _, err := normalizeS3PurgeEndpoint(invalid, false)
+		require.Error(t, err)
 	}
 }
 
-func TestS3ProfilesContainConfiguredAndLegacyRootsAndStringOptions(t *testing.T) {
-	const serverID = "5109824c-7d9e-456d-83c7-7c7b5c0b0822"
-	repository, err := NewS3Repository(Config{
-		ServerUUID: serverID,
-		Password:   "repository-password",
-		BackupType: "s3",
-		LocalPath:  "backups/production/custom/" + serverID,
-		S3Config: &S3Config{
-			Bucket:          "backups",
-			Region:          "us-east-1",
-			Endpoint:        "http://minio:9000",
-			AccessKeyID:     "access-key",
-			SecretAccessKey: "secret-key",
-			SessionToken:    "temporary-token",
-			ForcePathStyle:  true,
-		},
-	})
-	if err != nil {
-		t.Fatalf("failed to create repository profiles: %v", err)
-	}
-	defer repository.Close()
-
-	configured := readS3TestProfile(t, filepath.Join(repository.tempDir, repository.configuredProfile+".toml"))
-	legacy := readS3TestProfile(t, filepath.Join(repository.tempDir, repository.legacyProfile+".toml"))
-	for needle, body := range map[string]string{
-		`root = "production/custom/` + serverID + `"`: configured,
-		`root = "rustic-repos/` + serverID + `"`:      legacy,
-		`session_token = "temporary-token"`:           configured,
-		`endpoint = "http://minio:9000"`:              configured,
-		`enable_virtual_host_style = "false"`:         configured,
-	} {
-		if !strings.Contains(body, needle) {
-			t.Fatalf("profile does not contain %q:\n%s", needle, body)
+func TestS3Profiles(t *testing.T) {
+	for _, readEndpoint := range []string{"", "https://reader.example.test"} {
+		id := uuid.NewString()
+		s3 := &S3Config{
+			Bucket: "backups", Region: "us-east-1", Endpoint: "http://minio:9000",
+			ReadEndpoint: readEndpoint, ForcePathStyle: readEndpoint == "",
+			AccessKeyID: uuid.NewString(), SecretAccessKey: uuid.NewString(), SessionToken: uuid.NewString(),
 		}
-	}
-	if strings.Contains(configured, `enable_virtual_host_style = false`) {
-		t.Fatal("OpenDAL repository option was emitted as a TOML boolean; rustic requires option values to be strings")
-	}
-}
-
-func readS3TestProfile(t *testing.T, name string) string {
-	t.Helper()
-	info, err := os.Stat(name)
-	if err != nil {
-		t.Fatalf("failed to stat profile: %v", err)
-	}
-	if info.Mode().Perm() != SecureFileMode {
-		t.Fatalf("profile mode is %o, want %o", info.Mode().Perm(), SecureFileMode)
-	}
-	contents, err := os.ReadFile(name)
-	if err != nil {
-		t.Fatalf("failed to read profile: %v", err)
-	}
-	return string(contents)
-}
-
-func TestS3ReadEndpointProfilesPreserveRepositoryIdentityAndOrigin(t *testing.T) {
-	const serverID = "5109824c-7d9e-456d-83c7-7c7b5c0b0822"
-	s3 := &S3Config{
-		Bucket: "backups", Region: "us-east-1",
-		Endpoint: "http://minio:9000", ReadEndpoint: "https://reader.example.test",
-		AccessKeyID: "access-key", SecretAccessKey: "secret-key",
-	}
-	repository, err := NewS3Repository(Config{
-		ServerUUID: serverID, Password: "repository-password", BackupType: "s3",
-		LocalPath: "backups/production/custom/" + serverID, S3Config: s3,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer repository.Close()
-	if repository.readProxy == nil {
-		t.Fatal("read endpoint did not start a local proxy")
-	}
-	for profile, root := range map[string]string{
-		repository.configuredProfile: "production/custom/" + serverID,
-		repository.legacyProfile:     "rustic-repos/" + serverID,
-	} {
-		contents := readS3TestProfile(t, filepath.Join(repository.tempDir, profile+".toml"))
-		for _, expected := range []string{
-			`endpoint = "` + repository.readProxy.endpoint + `"`,
-			`root = "` + root + `"`, `bucket = "backups"`,
-			`enable_virtual_host_style = "false"`,
-		} {
-			if !strings.Contains(contents, expected) {
-				t.Fatalf("missing %q from proxy profile", expected)
+		repo := openTestS3(t, Config{ServerUUID: id, Password: uuid.NewString(), BackupType: "s3", LocalPath: s3.Bucket + "/custom/" + id, S3Config: s3})
+		endpoint := s3.Endpoint
+		if readEndpoint != "" {
+			require.NotNil(t, repo.readProxy)
+			endpoint = repo.readProxy.endpoint
+			client, err := newRepositoryPurgeClient(s3)
+			require.NoError(t, err)
+			require.Equal(t, "http://minio:9000", client.EndpointURL().String())
+			require.False(t, s3.ForcePathStyle)
+		}
+		for profile, root := range map[string]string{repo.configuredProfile: "custom/" + id, repo.legacyProfile: "rustic-repos/" + id} {
+			path := filepath.Join(repo.tempDir, profile+".toml")
+			info, err := os.Stat(path)
+			require.NoError(t, err)
+			require.Equal(t, os.FileMode(SecureFileMode), info.Mode().Perm())
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			for key, want := range map[string]string{"root": root, "endpoint": endpoint, "enable_virtual_host_style": "false", "bucket": s3.Bucket, "session_token": s3.SessionToken} {
+				require.True(t, strings.Contains(string(data), key+" = \""+want+"\""), "missing or invalid %s in profile %s", key, profile)
 			}
 		}
 	}
-	client, err := newRepositoryPurgeClient(s3)
-	if err != nil {
-		t.Fatal(err)
+}
+
+func TestCleanupRusticS3Profiles(t *testing.T) {
+	base, err := resolveRusticS3ProfileBase(t.TempDir())
+	require.NoError(t, err)
+	cfg := &elytraconfig.Configuration{Uuid: uuid.NewString()}
+	cfg.System.RootDirectory = filepath.Join(base, "state")
+	// Use the real profile creator, then simulate interrupted prior sessions.
+	profile := func(node *elytraconfig.Configuration, session string) string {
+		t.Helper()
+		dir, err := createRusticS3ProfileDirectoryAt(base, node)
+		require.NoError(t, err)
+		if session != rusticS3ProfileSessionID {
+			path := filepath.Join(dir, rusticS3ProfileMarkerName)
+			marker, err := readRusticS3ProfileMarker(path)
+			require.NoError(t, err)
+			marker.Session = session
+			data, err := json.Marshal(marker)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path, data, SecureFileMode))
+		}
+		return dir
 	}
-	if client.EndpointURL().String() != "http://minio:9000" || s3.ForcePathStyle {
-		t.Fatal("read routing changed the native S3 origin configuration")
+	active := profile(cfg, rusticS3ProfileSessionID)
+	require.NoError(t, validateRusticS3ProfileDirectory(active, rusticS3ProfileOwner(cfg, base), rusticS3ProfileSessionID))
+	entries, err := os.ReadDir(active)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, rusticS3ProfileMarkerName, entries[0].Name())
+
+	stale := profile(cfg, uuid.NewString())
+	for _, dir := range []string{active, stale} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, "profile.toml"), []byte(uuid.NewString()), SecureFileMode))
 	}
+	other := &elytraconfig.Configuration{Uuid: uuid.NewString()}
+	other.System.RootDirectory = cfg.System.RootDirectory
+	foreign := profile(other, uuid.NewString())
+	invalid := profile(cfg, "invalid-session")
+	weak := profile(cfg, uuid.NewString())
+	require.NoError(t, os.Chmod(filepath.Join(weak, rusticS3ProfileMarkerName), 0644))
+	malformed := profile(cfg, uuid.NewString())
+	require.NoError(t, os.WriteFile(filepath.Join(malformed, rusticS3ProfileMarkerName), []byte("{"), SecureFileMode))
+	unmarked, err := os.MkdirTemp(base, rusticS3ProfilePrefix)
+	require.NoError(t, err)
+	outside := cfg.System.RootDirectory
+	require.NoError(t, os.Mkdir(outside, SecureDirMode))
+	link := filepath.Join(base, rusticS3ProfilePrefix+"123456")
+	require.NoError(t, os.Symlink(outside, link))
+
+	result, err := cleanupRusticS3ProfilesAt(base, cfg)
+	require.NoError(t, err)
+	require.Equal(t, RusticS3ProfileCleanupResult{Removed: 1, Preserved: 1, Skipped: 6}, result)
+	require.NoDirExists(t, stale)
+	for _, dir := range []string{active, foreign, invalid, weak, malformed, unmarked, outside} {
+		require.DirExists(t, dir)
+	}
+	target, err := os.Readlink(link)
+	require.NoError(t, err)
+	require.Equal(t, outside, target)
 }

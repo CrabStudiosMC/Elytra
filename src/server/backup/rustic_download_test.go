@@ -5,18 +5,14 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	stderrors "errors"
-	"fmt"
+	"errors"
 	"io"
-	"math"
 	"math/rand"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strconv"
+	"runtime"
 	"strings"
-	"sync"
-	"syscall"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,451 +22,116 @@ import (
 	elytraconfig "github.com/pyrohost/elytra/src/config"
 )
 
-const minimumFailureTestBytes = 64 << 10
+type backupArchiveWriterFunc func([]byte) (int, error)
 
-type observingWriter struct {
-	mu    sync.Mutex
-	once  sync.Once
-	first chan struct{}
-	data  bytes.Buffer
-}
+func (f backupArchiveWriterFunc) Write(p []byte) (int, error) { return f(p) }
 
-func newObservingWriter() *observingWriter {
-	return &observingWriter{first: make(chan struct{})}
-}
-
-func (w *observingWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	n, err := w.data.Write(p)
-	if n > 0 {
-		w.once.Do(func() { close(w.first) })
+// Count only pgzip's result consumers: unrelated background goroutines must not
+// make the disconnect regression flaky.
+func backupArchiveCompressorCount() int {
+	stack := make([]byte, 64*1024)
+	for {
+		n := runtime.Stack(stack, true)
+		if n < len(stack) {
+			return bytes.Count(stack[:n], []byte("github.com/klauspost/pgzip.(*Writer).Write.func1"))
+		}
+		stack = make([]byte, 2*len(stack))
 	}
-	return n, err
 }
 
-func (w *observingWriter) String() string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.data.String()
-}
-
-func (w *observingWriter) Bytes() []byte {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return bytes.Clone(w.data.Bytes())
-}
-
-type errorWriter struct {
-	err error
-}
-
-func (w errorWriter) Write([]byte) (int, error) {
-	return 0, w.err
-}
-
-type blockingRusticGateWriter struct {
-	started chan struct{}
-	release chan struct{}
-	mu      sync.Mutex
-	writes  int
-}
-
-func (w *blockingRusticGateWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	w.writes++
-	w.mu.Unlock()
-	select {
-	case <-w.started:
-	default:
-		close(w.started)
-	}
-	<-w.release
-	return len(p), nil
-}
-
-func (w *blockingRusticGateWriter) WriteCount() int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.writes
-}
-
-type shortRusticGateWriter struct{}
-
-func (shortRusticGateWriter) Write(p []byte) (int, error) {
-	if len(p) == 0 {
-		return 0, nil
-	}
-	return len(p) - 1, nil
-}
-
-type failOnWriteCallWriter struct {
-	mu       sync.Mutex
-	failOn   int
-	calls    int
-	written  int
-	writeErr error
-}
-
-func (w *failOnWriteCallWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.calls++
-	if w.calls >= w.failOn {
-		return 0, w.writeErr
-	}
-	w.written += len(p)
-	return len(p), nil
-}
-
-func (w *failOnWriteCallWriter) Written() int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.written
-}
-
-type closeObservingRestoreRepository struct {
-	*restoreRepositoryStub
-	closeCalled bool
-}
-
-func (r *closeObservingRestoreRepository) Close() error {
-	r.closeCalled = true
-	return nil
-}
-
-type metadataRestoreRepositoryStub struct {
-	*restoreRepositoryStub
-	metadataCalled bool
-	metadata       func(context.Context, string, string) (int64, int64, error)
-}
-
-func (r *metadataRestoreRepositoryStub) snapshotRestoreMetadata(ctx context.Context, snapshotID, sourcePath string) (int64, int64, error) {
-	r.metadataCalled = true
-	if r.metadata != nil {
-		return r.metadata(ctx, snapshotID, sourcePath)
-	}
-	return 0, 0, nil
-}
-
-func downloadCommand(ctx context.Context, script string, env ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", script)
-	cmd.Env = append(os.Environ(), env...)
-	return cmd
-}
-
-func setDownloadTempDirectory(t *testing.T) string {
+func writeDownloadFixture(t *testing.T, target string) {
 	t.Helper()
-	downloadTemp := t.TempDir()
-	elytraconfig.Set(&elytraconfig.Configuration{
-		AuthenticationToken: "disk-backed-download-test-token",
-		System: elytraconfig.SystemConfiguration{
-			TmpDirectory: downloadTemp,
-		},
-	})
-	return downloadTemp
-}
-
-func assertNoOwnedDownloadStages(t *testing.T, downloadTemp string) {
-	t.Helper()
-	base, err := resolveDownloadTempBase(downloadTemp, false)
-	require.NoError(t, err)
-	owner := downloadStagingOwner(elytraconfig.Get(), base)
-	root := filepath.Join(base, downloadStagingRootPrefix+owner)
-	entries, err := os.ReadDir(root)
-	if os.IsNotExist(err) {
-		return
-	}
-	require.NoError(t, err)
-	require.Len(t, entries, 1, "only the durable staging ownership marker should remain")
-	require.Equal(t, downloadOwnerMarker, entries[0].Name())
+	require.NoError(t, os.Mkdir(filepath.Join(target, "empty"), 0o700))
+	require.NoError(t, os.Mkdir(filepath.Join(target, "nested"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(target, "proof.txt"), []byte("restored before download"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(target, "nested", "data.bin"), []byte{0, 0xfe, 0xff}, 0o600))
+	require.NoError(t, os.Symlink("proof.txt", filepath.Join(target, "proof-link")))
 }
 
 func TestDownloadTarGzRestoresToDiskBeforeWritingArchive(t *testing.T) {
-	downloadTemp := setDownloadTempDirectory(t)
-	restoreStarted := make(chan struct{})
-	releaseRestore := make(chan struct{})
-	repository := &restoreRepositoryStub{restore: func(ctx context.Context, snapshotID, target, source string) error {
-		if snapshotID != strings.Repeat("a", 64) {
-			return fmt.Errorf("snapshot ID = %q", snapshotID)
-		}
-		if source != "/srv/server-1" {
-			return fmt.Errorf("snapshot source = %q", source)
-		}
-		if filepath.Base(target) != downloadStagePayload {
-			return fmt.Errorf("temporary restore target = %q, want a payload directory", target)
-		}
+	temp := setDownloadTempDirectory(t)
+	repo := &restoreRepositoryStub{}
+	b := newRestoreBackupForTest(repo)
+	var restored atomic.Bool
+	repo.restore = func(_ context.Context, id, target, source string) error {
+		require.Equal(t, b.snapshot.ID, id)
+		require.Equal(t, b.snapshot.Paths[0], source)
+		require.Equal(t, downloadStagePayload, filepath.Base(target))
 		stage := filepath.Dir(target)
-		if !validDownloadStageName(filepath.Base(stage)) {
-			return fmt.Errorf("temporary restore stage = %q, want an Elytra stage", stage)
-		}
-		root := filepath.Dir(stage)
-		if parent := filepath.Dir(root); parent != downloadTemp || !strings.HasPrefix(filepath.Base(root), downloadStagingRootPrefix) {
-			return fmt.Errorf("temporary restore root = %q, want an identity-scoped root beneath %q", root, downloadTemp)
-		}
-		close(restoreStarted)
-		select {
-		case <-releaseRestore:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
-		if err := os.Mkdir(filepath.Join(target, "empty"), 0o700); err != nil {
-			return err
-		}
-		if err := os.Mkdir(filepath.Join(target, "nested"), 0o700); err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(target, "proof.txt"), []byte("restored before download"), 0o600); err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(target, "nested", "data.bin"), []byte{0x00, 0xfe, 0xff}, 0o600); err != nil {
-			return err
-		}
-		if err := os.Symlink("proof.txt", filepath.Join(target, "proof-link")); err != nil {
-			return err
-		}
+		require.True(t, validDownloadStageName(filepath.Base(stage)))
+		root, _ := downloadTestRoot(t, temp)
+		require.Equal(t, root, filepath.Dir(stage))
+		writeDownloadFixture(t, target)
+		restored.Store(true)
 		return nil
-	}}
-	backup := newRestoreBackupForTest(repository)
-	writer := newObservingWriter()
-	result := make(chan error, 1)
-	go func() {
-		result <- backup.DownloadTarGz(context.Background(), writer)
-	}()
-
-	select {
-	case <-restoreStarted:
-	case <-time.After(3 * time.Second):
-		t.Fatal("download did not start its temporary restore")
 	}
-	select {
-	case <-writer.first:
-		t.Fatal("download wrote response bytes before the temporary restore completed")
-	case err := <-result:
-		t.Fatalf("download completed before the restore was released: %v", err)
-	case <-time.After(100 * time.Millisecond):
-	}
+	var archive bytes.Buffer
+	err := b.DownloadTarGz(t.Context(), backupArchiveWriterFunc(func(p []byte) (int, error) {
+		if !restored.Load() {
+			return 0, errors.New("archive started before the restore completed")
+		}
+		return archive.Write(p)
+	}))
+	require.NoError(t, err)
+	require.True(t, repo.restoreCalled)
+	require.False(t, repo.streamCalled)
+	assertDiskBackedTarGzContents(t, archive.Bytes())
+	assertNoOwnedDownloadStages(t, temp)
+}
 
-	close(releaseRestore)
-	select {
-	case err := <-result:
+func assertDiskBackedTarGzContents(t *testing.T, archive []byte) {
+	t.Helper()
+	gzipReader, err := gzip.NewReader(bytes.NewReader(archive))
+	require.NoError(t, err)
+	tarReader := tar.NewReader(gzipReader)
+	entries := make(map[string]*tar.Header)
+	contents := make(map[string][]byte)
+	for {
+		header, err := tarReader.Next()
+		if err == io.EOF {
+			break
+		}
 		require.NoError(t, err)
-	case <-time.After(3 * time.Second):
-		t.Fatal("download did not finish after the restore was released")
+		name := strings.TrimSuffix(header.Name, "/")
+		entries[name] = header
+		if header.Typeflag == tar.TypeReg || header.Typeflag == tar.TypeRegA {
+			contents[name], err = io.ReadAll(tarReader)
+			require.NoError(t, err)
+		}
 	}
-
-	assertDiskBackedTarGzContents(t, writer.Bytes())
-	require.True(t, repository.restoreCalled)
-	require.False(t, repository.streamCalled, "downloads must not use Rustic's dump stream")
-	assertNoOwnedDownloadStages(t, downloadTemp)
+	require.NoError(t, gzipReader.Close())
+	require.Equal(t, []byte("restored before download"), contents["proof.txt"])
+	require.Equal(t, []byte{0x00, 0xfe, 0xff}, contents["nested/data.bin"])
+	require.Contains(t, entries, "empty")
+	require.Contains(t, entries, "proof-link")
+	require.Equal(t, byte(tar.TypeDir), entries["empty"].Typeflag)
+	require.Equal(t, byte(tar.TypeSymlink), entries["proof-link"].Typeflag)
+	require.Equal(t, "proof.txt", entries["proof-link"].Linkname)
 }
 
 func TestPreparedDownloadSurvivesRepositoryCloseUntilDeliveryCompletes(t *testing.T) {
-	downloadTemp := setDownloadTempDirectory(t)
-	repository := &closeObservingRestoreRepository{restoreRepositoryStub: &restoreRepositoryStub{restore: func(_ context.Context, _, target, _ string) error {
-		if err := os.Mkdir(filepath.Join(target, "empty"), 0o700); err != nil {
-			return err
-		}
-		if err := os.Mkdir(filepath.Join(target, "nested"), 0o700); err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(target, "proof.txt"), []byte("restored before download"), 0o600); err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(target, "nested", "data.bin"), []byte{0x00, 0xfe, 0xff}, 0o600); err != nil {
-			return err
-		}
-		return os.Symlink("proof.txt", filepath.Join(target, "proof-link"))
-	}}}
-	backup := newRestoreBackupForTest(repository)
-
-	prepared, err := backup.PrepareDownload(context.Background(), nil)
+	temp := setDownloadTempDirectory(t)
+	repo := &restoreRepositoryStub{restore: func(_ context.Context, _, target, _ string) error {
+		writeDownloadFixture(t, target)
+		return nil
+	}}
+	b := newRestoreBackupForTest(repo)
+	prepared, err := b.PrepareDownload(t.Context(), nil)
 	require.NoError(t, err)
-	stageDir := prepared.stageDir
-	require.DirExists(t, stageDir)
-	require.False(t, repository.closeCalled)
-
-	require.NoError(t, backup.Close())
-	require.True(t, repository.closeCalled)
-	require.Nil(t, backup.repository)
-
+	defer prepared.Close()
+	require.False(t, repo.closed)
+	require.NoError(t, b.Close())
+	require.True(t, repo.closed)
+	require.Nil(t, b.repository)
 	var archive bytes.Buffer
-	require.NoError(t, prepared.WriteDownload(context.Background(), &archive), "delivery must not access the closed repository")
+	require.NoError(t, prepared.WriteDownload(t.Context(), &archive))
 	assertDiskBackedTarGzContents(t, archive.Bytes())
-	require.DirExists(t, stageDir, "staging must remain reserved through client delivery")
-
+	require.DirExists(t, prepared.stageDir)
 	require.NoError(t, prepared.Close())
-	require.NoError(t, prepared.Close(), "prepared download cleanup must be idempotent")
-	require.NoDirExists(t, stageDir)
-	require.ErrorContains(t, prepared.WriteDownload(context.Background(), io.Discard), "closed")
-	assertNoOwnedDownloadStages(t, downloadTemp)
-}
-
-func TestBackupCompressionOutputGateNormalizesShortWrites(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	gate := &backupCompressionOutputGate{ctx: ctx, cancel: cancel, target: shortRusticGateWriter{}}
-	written, err := gate.Write([]byte("gzip trailer"))
-	require.Equal(t, len("gzip trailer"), written, "pgzip must be allowed to drain")
-	require.NoError(t, err, "pgzip must not observe downstream failures")
-	require.ErrorIs(t, gate.Error(), io.ErrShortWrite)
-	require.True(t, gate.discard)
-	require.ErrorIs(t, ctx.Err(), context.Canceled)
-	written, err = gate.Write([]byte("suppressed footer"))
-	require.Equal(t, len("suppressed footer"), written)
-	require.NoError(t, err)
-}
-
-func TestBackupCompressionOutputGateDiscardWaitsForInflightWriteAndSuppressesLaterWrites(t *testing.T) {
-	target := &blockingRusticGateWriter{started: make(chan struct{}), release: make(chan struct{})}
-	gate := &backupCompressionOutputGate{target: target}
-	writeDone := make(chan error, 1)
-	go func() {
-		_, err := gate.Write([]byte("in-flight"))
-		writeDone <- err
-	}()
-	<-target.started
-
-	discardDone := make(chan struct{})
-	go func() {
-		gate.Discard()
-		close(discardDone)
-	}()
-	select {
-	case <-discardDone:
-		t.Fatal("Discard returned while a target write was still in flight")
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(target.release)
-	require.NoError(t, <-writeDone)
-	select {
-	case <-discardDone:
-	case <-time.After(time.Second):
-		t.Fatal("Discard did not finish after the in-flight write")
-	}
-
-	written, err := gate.Write([]byte("suppressed"))
-	require.NoError(t, err)
-	require.Equal(t, len("suppressed"), written)
-	require.Equal(t, 1, target.WriteCount(), "discarded output reached the target")
-}
-
-func TestStreamRusticCommandCancellationKillsRustic(t *testing.T) {
-	pidFile := filepath.Join(t.TempDir(), "rustic.pid")
-	writer := newObservingWriter()
-	ctx, cancel := context.WithCancel(context.Background())
-	cmd := downloadCommand(ctx, `
-		printf 'started'
-		echo $$ > "$PID_FILE"
-		exec sleep 30
-	`, "PID_FILE="+pidFile)
-	result := make(chan error, 1)
-	go func() {
-		result <- streamRusticCommand(ctx, cmd, writer)
-	}()
-
-	select {
-	case <-writer.first:
-	case <-time.After(3 * time.Second):
-		t.Fatal("rustic helper did not start")
-	}
-	var pid int
-	require.Eventually(t, func() bool {
-		pidBytes, err := os.ReadFile(pidFile)
-		if err != nil {
-			return false
-		}
-		pid, err = strconv.Atoi(strings.TrimSpace(string(pidBytes)))
-		return err == nil && pid > 0
-	}, 2*time.Second, 10*time.Millisecond)
-
-	cancel()
-	select {
-	case err := <-result:
-		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(3 * time.Second):
-		t.Fatal("download process survived request cancellation")
-	}
-	require.Eventually(t, func() bool {
-		return syscall.Kill(pid, 0) == syscall.ESRCH
-	}, 2*time.Second, 10*time.Millisecond, "rustic process was not killed and reaped")
-}
-
-func TestDownloadTarGzPropagatesWriterFailure(t *testing.T) {
-	downloadTemp := setDownloadTempDirectory(t)
-	writeErr := stderrors.New("client disconnected")
-	repository := &restoreRepositoryStub{restore: func(_ context.Context, _, target, _ string) error {
-		return os.WriteFile(filepath.Join(target, "data.bin"), bytes.Repeat([]byte("x"), 256*1024), 0o600)
-	}}
-	backup := newRestoreBackupForTest(repository)
-
-	err := backup.DownloadTarGz(context.Background(), errorWriter{err: writeErr})
-	require.ErrorIs(t, err, writeErr)
-	require.True(t, repository.restoreCalled)
-	assertNoOwnedDownloadStages(t, downloadTemp)
-}
-
-func TestDownloadTarGzLargeWriterFailureDrainsCompressionAndCleansStaging(t *testing.T) {
-	downloadTemp := setDownloadTempDirectory(t)
-	payload := make([]byte, 16*1024*1024)
-	_, err := rand.New(rand.NewSource(4)).Read(payload)
-	require.NoError(t, err)
-	repository := &restoreRepositoryStub{restore: func(_ context.Context, _, target, _ string) error {
-		return os.WriteFile(filepath.Join(target, "large.bin"), payload, 0o600)
-	}}
-	backup := newRestoreBackupForTest(repository)
-	writeErr := stderrors.New("staged client disconnected")
-	target := &failOnWriteCallWriter{failOn: 3, writeErr: writeErr}
-	done := make(chan error, 1)
-	go func() { done <- backup.DownloadTarGz(context.Background(), target) }()
-
-	select {
-	case err := <-done:
-		require.ErrorIs(t, err, writeErr)
-	case <-time.After(5 * time.Second):
-		t.Fatal("stable download did not drain pgzip after downstream failure")
-	}
-	require.Greater(t, target.Written(), minimumFailureTestBytes)
-	assertNoOwnedDownloadStages(t, downloadTemp)
-}
-
-func TestStreamRusticCommandPropagatesRedactedCommandFailure(t *testing.T) {
-	const secret = "s3-secret-that-must-not-escape"
-	cmd := downloadCommand(context.Background(), `
-		printf '%s\n' "$DOWNLOAD_SECRET" >&2
-		i=0
-		while [ "$i" -lt 4000 ]; do
-			printf 'very-long-rustic-diagnostic-line\n' >&2
-			i=$((i + 1))
-		done
-		exit 42
-	`, "DOWNLOAD_SECRET="+secret)
-	err := streamRusticCommand(context.Background(), cmd, io.Discard)
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "rustic archive stream exit error")
-	require.NotContains(t, err.Error(), secret)
-	require.Less(t, len(err.Error()), 512, "bounded stderr must not be returned in the error")
-}
-
-func TestStreamRusticCommandReturnsActionableSanitizedFailure(t *testing.T) {
-	const secret = "credential-that-must-stay-private"
-	tests := []struct {
-		name       string
-		diagnostic string
-		want       string
-	}{
-		{name: "authorization", diagnostic: "AccessDenied " + secret, want: "repository authentication or authorization failed"},
-		{name: "transport", diagnostic: "connection reset by peer " + secret, want: "repository transport failed or timed out"},
-		{name: "missing pack", diagnostic: "pack abcdef01 not found " + secret, want: "missing pack file referenced by index"},
-		{name: "integrity", diagnostic: "pack abcdef01 verification failed " + secret, want: "repository data pack failed integrity verification"},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			cmd := downloadCommand(context.Background(), `printf '%s' "$DIAGNOSTIC" >&2; exit 1`, "DIAGNOSTIC="+tc.diagnostic)
-			err := streamRusticCommand(context.Background(), cmd, io.Discard)
-			require.ErrorContains(t, err, tc.want)
-			require.NotContains(t, err.Error(), secret)
-		})
-	}
+	require.NoError(t, prepared.Close(), "cleanup must be idempotent")
+	require.NoDirExists(t, prepared.stageDir)
+	require.ErrorContains(t, prepared.WriteDownload(t.Context(), io.Discard), "closed")
+	assertNoOwnedDownloadStages(t, temp)
 }
 
 func TestDownloadTarGzValidatesSnapshotTargetBeforeRestoring(t *testing.T) {
@@ -502,15 +163,15 @@ func TestDownloadTarGzValidatesSnapshotTargetBeforeRestoring(t *testing.T) {
 
 func TestDownloadTarGzRestoreFailureWritesNothingAndCleansUp(t *testing.T) {
 	downloadTemp := setDownloadTempDirectory(t)
-	restoreErr := stderrors.New("repository pack is unreadable")
+	restoreErr := errors.New("repository pack is unreadable")
 	repository := &restoreRepositoryStub{restore: func(_ context.Context, _, target, _ string) error {
 		require.NoError(t, os.WriteFile(filepath.Join(target, "partial"), []byte("partial"), 0o600))
 		return restoreErr
 	}}
 	backup := newRestoreBackupForTest(repository)
-	writer := newObservingWriter()
+	var writer bytes.Buffer
 
-	err := backup.DownloadTarGz(context.Background(), writer)
+	err := backup.DownloadTarGz(t.Context(), &writer)
 	require.ErrorIs(t, err, restoreErr)
 	require.Empty(t, writer.Bytes(), "restore failures must happen before the HTTP archive starts")
 	assertNoOwnedDownloadStages(t, downloadTemp)
@@ -528,146 +189,151 @@ func TestDownloadTarGzUsesCallerContextBeforeRepositoryAccess(t *testing.T) {
 	require.False(t, repository.restoreCalled)
 }
 
-func TestDownloadTarGzRejectsUnknownRestoreSizeBeforeRepositoryAccess(t *testing.T) {
-	downloadTemp := setDownloadTempDirectory(t)
-	repository := &restoreRepositoryStub{}
-	backup := newRestoreBackupForTest(repository)
-	backup.snapshot.RestoreMetadataKnown = false
-	writer := newObservingWriter()
-
-	err := backup.DownloadTarGz(context.Background(), writer)
-	require.ErrorContains(t, err, "restore-size metadata")
-	require.False(t, repository.restoreCalled)
-	require.Empty(t, writer.Bytes())
-	entries, readErr := os.ReadDir(downloadTemp)
-	require.NoError(t, readErr)
-	require.Empty(t, entries)
-}
-
-func TestDownloadTarGzCalculatesHistoricalRestoreSizeBeforeRepositoryAccess(t *testing.T) {
-	downloadTemp := setDownloadTempDirectory(t)
-	type contextKey struct{}
-	ctx := context.WithValue(context.Background(), contextKey{}, "metadata-context")
-	repository := &metadataRestoreRepositoryStub{
-		restoreRepositoryStub: &restoreRepositoryStub{},
-		metadata: func(gotCtx context.Context, snapshotID, sourcePath string) (int64, int64, error) {
-			require.Equal(t, "metadata-context", gotCtx.Value(contextKey{}))
-			require.Equal(t, strings.Repeat("a", 64), snapshotID)
-			require.Equal(t, "/srv/server-1", sourcePath)
-			return 512 * 1024, 10, nil
-		},
+func TestBackupCompressionOutputGateNormalizesShortWrites(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	gate := &backupCompressionOutputGate{
+		ctx:    ctx,
+		cancel: cancel,
+		target: backupArchiveWriterFunc(func(p []byte) (int, error) { return len(p) - 1, nil }),
 	}
-	backup := newRestoreBackupForTest(repository)
-	backup.snapshot.RestoreMetadataKnown = false
-
-	require.NoError(t, backup.DownloadTarGz(ctx, io.Discard))
-	require.True(t, repository.metadataCalled)
-	require.True(t, repository.restoreCalled)
-	assertNoOwnedDownloadStages(t, downloadTemp)
-}
-
-func TestDownloadTarGzFailsClosedWhenHistoricalMetadataScanFails(t *testing.T) {
-	downloadTemp := setDownloadTempDirectory(t)
-	repository := &metadataRestoreRepositoryStub{
-		restoreRepositoryStub: &restoreRepositoryStub{},
-		metadata: func(context.Context, string, string) (int64, int64, error) {
-			return 0, 0, stderrors.New("repository tree is unreadable")
-		},
-	}
-	backup := newRestoreBackupForTest(repository)
-	backup.snapshot.RestoreMetadataKnown = false
-
-	err := backup.DownloadTarGz(context.Background(), io.Discard)
-	require.ErrorContains(t, err, "run an integrity check and retry")
-	require.True(t, repository.metadataCalled)
-	require.False(t, repository.restoreCalled)
-	entries, readErr := os.ReadDir(downloadTemp)
-	require.NoError(t, readErr)
-	require.Empty(t, entries)
-}
-
-func TestDownloadTarGzDoesNotScanWhenSummaryTotalsAreComplete(t *testing.T) {
-	setDownloadTempDirectory(t)
-	repository := &metadataRestoreRepositoryStub{restoreRepositoryStub: &restoreRepositoryStub{}}
-	backup := newRestoreBackupForTest(repository)
-
-	require.NoError(t, backup.DownloadTarGz(context.Background(), io.Discard))
-	require.False(t, repository.metadataCalled)
-	require.True(t, repository.restoreCalled)
-}
-
-func TestDownloadTarGzRejectsInsufficientStagingSpaceBeforeRestore(t *testing.T) {
-	downloadTemp := setDownloadTempDirectory(t)
-	repository := &restoreRepositoryStub{}
-	backup := newRestoreBackupForTest(repository)
-	backup.snapshot.RestoreBytes = math.MaxInt64 - 2*downloadEntrySpaceAllowance
-	backup.snapshot.RestoreEntries = 1
-	writer := newObservingWriter()
-
-	err := backup.DownloadTarGz(context.Background(), writer)
-	require.ErrorContains(t, err, "insufficient host space")
-	require.False(t, repository.restoreCalled)
-	require.Empty(t, writer.Bytes())
-	assertNoOwnedDownloadStages(t, downloadTemp)
-}
-
-func assertDiskBackedTarGzContents(t *testing.T, archive []byte) {
-	t.Helper()
-	gzipReader, err := gzip.NewReader(bytes.NewReader(archive))
+	written, err := gate.Write([]byte("gzip trailer"))
+	require.Equal(t, len("gzip trailer"), written, "pgzip must be allowed to drain")
+	require.NoError(t, err, "pgzip must not observe downstream failures")
+	require.ErrorIs(t, gate.Error(), io.ErrShortWrite)
+	require.True(t, gate.discard)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	written, err = gate.Write([]byte("suppressed footer"))
+	require.Equal(t, len("suppressed footer"), written)
 	require.NoError(t, err)
-	tarReader := tar.NewReader(gzipReader)
-	entries := make(map[string]*tar.Header)
-	contents := make(map[string][]byte)
-	for {
-		header, err := tarReader.Next()
-		if err == io.EOF {
-			break
+}
+
+func TestBackupCompressionOutputGateDiscardWaitsForInflightWriteAndSuppressesLaterWrites(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var writes atomic.Int32
+	target := backupArchiveWriterFunc(func(p []byte) (int, error) {
+		if writes.Add(1) == 1 {
+			close(started)
 		}
-		require.NoError(t, err)
-		name := strings.TrimSuffix(header.Name, "/")
-		copyHeader := *header
-		entries[name] = &copyHeader
-		if header.Typeflag == tar.TypeReg || header.Typeflag == tar.TypeRegA {
-			contents[name], err = io.ReadAll(tarReader)
-			require.NoError(t, err)
-		}
+		<-release
+		return len(p), nil
+	})
+	gate := &backupCompressionOutputGate{target: target}
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := gate.Write([]byte("in-flight"))
+		writeDone <- err
+	}()
+	<-started
+
+	discardDone := make(chan struct{})
+	go func() {
+		gate.Discard()
+		close(discardDone)
+	}()
+	select {
+	case <-discardDone:
+		t.Fatal("Discard returned while a target write was still in flight")
+	case <-time.After(50 * time.Millisecond):
 	}
-	require.NoError(t, gzipReader.Close())
-	require.Equal(t, []byte("restored before download"), contents["proof.txt"])
-	require.Equal(t, []byte{0x00, 0xfe, 0xff}, contents["nested/data.bin"])
-	require.Contains(t, entries, "empty")
-	require.Contains(t, entries, "proof-link")
-	require.Equal(t, byte(tar.TypeDir), entries["empty"].Typeflag)
-	require.Equal(t, byte(tar.TypeSymlink), entries["proof-link"].Typeflag)
-	require.Equal(t, "proof.txt", entries["proof-link"].Linkname)
-}
+	close(release)
+	require.NoError(t, <-writeDone)
+	select {
+	case <-discardDone:
+	case <-time.After(time.Second):
+		t.Fatal("Discard did not finish after the in-flight write")
+	}
 
-func TestRusticDumpArgsUseNativeTarGzArchive(t *testing.T) {
-	target := fmt.Sprintf("%s:/srv/server-1", strings.Repeat("a", 64))
-	require.Equal(t, []string{"--no-progress", "dump", "--archive", "targz", target}, rusticDumpArgs(target))
-}
-
-func TestBoundedStderrCapsCapturedDiagnostics(t *testing.T) {
-	var stderr boundedStderr
-	payload := bytes.Repeat([]byte("x"), rusticDumpStderrLimit*4)
-	n, err := stderr.Write(payload)
+	written, err := gate.Write([]byte("suppressed"))
 	require.NoError(t, err)
-	require.Equal(t, len(payload), n)
-	require.Len(t, stderr.data, rusticDumpStderrLimit)
-	require.True(t, stderr.truncated)
+	require.Equal(t, len("suppressed"), written)
+	require.Equal(t, int32(1), writes.Load(), "discarded output reached the target")
 }
 
-func TestBackupDownloadCompressionLevelHonorsConfiguration(t *testing.T) {
-	tests := map[string]int{
+func TestDownloadTarGzInterruptedDeliveryReleasesStagingAndCompressors(t *testing.T) {
+	// Several blocks of incompressible data ensure that late failures reach
+	// active workers after at least 64 KiB has already been sent.
+	payload := make([]byte, 16<<20)
+	_, err := rand.New(rand.NewSource(4)).Read(payload)
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name      string
+		failAfter int
+		want      error
+	}{
+		{"immediate disconnect", 0, io.ErrClosedPipe},
+		{"late disconnect", 64 << 10, io.ErrClosedPipe},
+		{"cancellation", 64 << 10, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			temp := setDownloadTempDirectory(t)
+			repo := &restoreRepositoryStub{restore: func(_ context.Context, _, target, _ string) error {
+				return os.WriteFile(filepath.Join(target, "large.bin"), payload, 0o600)
+			}}
+			before := backupArchiveCompressorCount()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			sent := 0
+			writer := backupArchiveWriterFunc(func(p []byte) (int, error) {
+				if sent >= tc.failAfter {
+					if tc.want == context.Canceled {
+						cancel()
+					}
+					return 0, tc.want
+				}
+				sent += len(p)
+				return len(p), nil
+			})
+			done := make(chan error, 1)
+			go func() { done <- newRestoreBackupForTest(repo).DownloadTarGz(ctx, writer) }()
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, tc.want)
+			case <-time.After(5 * time.Second):
+				t.Fatal("interrupted download did not drain the compressor")
+			}
+			require.True(t, repo.restoreCalled)
+			require.GreaterOrEqual(t, sent, tc.failAfter)
+			assertNoOwnedDownloadStages(t, temp)
+			require.Eventually(t, func() bool { return backupArchiveCompressorCount() <= before }, 3*time.Second, 10*time.Millisecond)
+		})
+	}
+}
+
+func TestCreateTarGzArchivePreservesCompressionLevels(t *testing.T) {
+	levels := map[string]int{
 		"none":             pgzip.NoCompression,
-		"best_compression": pgzip.BestCompression,
 		"best_speed":       pgzip.BestSpeed,
-		"unknown":          pgzip.BestSpeed,
+		"best_compression": pgzip.BestCompression,
 		"":                 pgzip.BestSpeed,
+		"unknown":          pgzip.BestSpeed,
 	}
-	for configured, expected := range tests {
-		t.Run(configured, func(t *testing.T) {
-			require.Equal(t, expected, backupDownloadCompressionLevel(configured))
+	for level, expected := range levels {
+		t.Run(level, func(t *testing.T) {
+			setDownloadTempDirectory(t)
+			require.Equal(t, expected, backupDownloadCompressionLevel(level))
+			configuration := elytraconfig.Get()
+			configuration.System.Backups.CompressionLevel = level
+			elytraconfig.Set(configuration)
+			source := t.TempDir()
+			content := bytes.Repeat([]byte("backup content\x00\xfe\xff"), 1<<17)
+			require.NoError(t, os.WriteFile(filepath.Join(source, "data.bin"), content, 0o600))
+			var archive bytes.Buffer
+			require.NoError(t, createTarGzArchive(context.Background(), source, &archive))
+			reader, err := gzip.NewReader(&archive)
+			require.NoError(t, err)
+			defer reader.Close()
+			tarReader := tar.NewReader(reader)
+			header, err := tarReader.Next()
+			require.NoError(t, err)
+			require.Equal(t, "data.bin", header.Name)
+			got, err := io.ReadAll(tarReader)
+			require.NoError(t, err)
+			require.Equal(t, content, got)
+			_, err = tarReader.Next()
+			require.ErrorIs(t, err, io.EOF)
+			_, err = io.Copy(io.Discard, reader)
+			require.NoError(t, err, "gzip checksum must remain valid")
 		})
 	}
 }

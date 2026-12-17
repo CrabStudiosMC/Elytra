@@ -7,45 +7,85 @@ import (
 	"errors"
 	"net"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	pkgsftp "github.com/pkg/sftp"
+	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/ssh"
 
+	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/server"
 )
 
-func startTestServer(t *testing.T, limits connectionLimits) string {
+func setSFTPTestConfig(t *testing.T) {
 	t.Helper()
-	return startTestServerWithAuth(t, limits, func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) {
-		return nil, errors.New("denied")
-	})
+	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
+	require.NoError(t, err)
+	cfg.AuthenticationToken = rand.Text()
+	cfg.System.RootDirectory = t.TempDir()
+	cfg.System.DiskCheckInterval = 150
+	cfg.System.User.Uid = os.Getuid()
+	cfg.System.User.Gid = os.Getgid()
+	config.Set(cfg)
 }
 
-func startTestServerWithAuth(t *testing.T, limits connectionLimits, auth func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error)) string {
+func startTestServer(t *testing.T, srv *SFTPServer, auth func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error)) string {
 	t.Helper()
 	_, key, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	signer, err := ssh.NewSignerFromKey(key)
-	if err != nil {
-		t.Fatal(err)
+	require.NoError(t, err)
+	if auth == nil {
+		auth = func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) {
+			return nil, errors.New("denied")
+		}
 	}
 	conf := &ssh.ServerConfig{PasswordCallback: auth}
 	conf.AddHostKey(signer)
-
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
-	srv := &SFTPServer{limits: limits, manager: server.NewEmptyManager(nil)}
-	go func() {
-		_ = srv.serve(listener, conf)
-	}()
+	go func() { _ = srv.serve(listener, conf) }()
 	return listener.Addr().String()
+}
+
+func dialSSH(t *testing.T, addr, user string) (*ssh.Client, error) {
+	t.Helper()
+	client, err := ssh.Dial("tcp", addr, &ssh.ClientConfig{
+		User:            user,
+		Auth:            []ssh.AuthMethod{ssh.Password(rand.Text())},
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+		Timeout:         5 * time.Second,
+	})
+	if err == nil {
+		t.Cleanup(func() { _ = client.Close() })
+	}
+	return client, err
+}
+
+func requireSSHClient(t *testing.T, addr, user string) *ssh.Client {
+	t.Helper()
+	client, err := dialSSH(t, addr, user)
+	require.NoError(t, err)
+	requireSFTPTransportReady(t, client)
+	return client
+}
+
+func TestConfiguredLimits(t *testing.T) {
+	require.Equal(t, defaultLimits, configuredLimits(config.SftpConfiguration{}))
+	// A single proxy may account for all pending handshakes.
+	limits := configuredLimits(config.SftpConfiguration{MaxConnectionsPerUser: 64, MaxAuthenticatingConnectionsPerIP: 200})
+	require.Equal(t, connectionLimits{
+		handshakeTimeout: defaultLimits.handshakeTimeout,
+		maxPending:       200,
+		maxPendingPerIP:  200,
+		maxPerUser:       64,
+	}, limits)
 }
 
 // dial opens a connection from the given loopback address and reports whether
@@ -65,7 +105,9 @@ func dial(t *testing.T, addr string, from string) (net.Conn, bool) {
 }
 
 func TestUnauthenticatedConnectionsAreClosedAfterTimeout(t *testing.T) {
-	addr := startTestServer(t, connectionLimits{handshakeTimeout: time.Millisecond * 250, maxPending: 128, maxPendingPerIP: 16})
+	limits := defaultLimits
+	limits.handshakeTimeout = 250 * time.Millisecond
+	addr := startTestServer(t, &SFTPServer{limits: limits}, nil)
 
 	conn, ok := dial(t, addr, "127.0.0.1")
 	if !ok {
@@ -82,40 +124,29 @@ func TestUnauthenticatedConnectionsAreClosedAfterTimeout(t *testing.T) {
 }
 
 func TestUnauthenticatedConnectionsAreLimited(t *testing.T) {
-	addr := startTestServer(t, connectionLimits{handshakeTimeout: time.Minute, maxPending: 3, maxPendingPerIP: 2})
+	limits := connectionLimits{handshakeTimeout: time.Minute, maxPending: 3, maxPendingPerIP: 2}
+	addr := startTestServer(t, &SFTPServer{limits: limits}, nil)
 
-	// Two connections from one address are accepted, the third is not.
 	first, ok := dial(t, addr, "127.0.0.1")
-	if !ok {
-		t.Fatal("expected first connection to be accepted")
-	}
-	if _, ok := dial(t, addr, "127.0.0.1"); !ok {
-		t.Fatal("expected second connection to be accepted")
-	}
-	if _, ok := dial(t, addr, "127.0.0.1"); ok {
-		t.Fatal("expected third connection from the same address to be dropped")
-	}
+	require.True(t, ok)
+	_, ok = dial(t, addr, "127.0.0.1")
+	require.True(t, ok)
+	_, ok = dial(t, addr, "127.0.0.1")
+	require.False(t, ok, "per-address limit")
+	_, ok = dial(t, addr, "127.0.0.2")
+	require.True(t, ok, "another address has its own limit")
+	_, ok = dial(t, addr, "127.0.0.3")
+	require.False(t, ok, "global limit")
 
-	// Another address has its own limit, until the total limit is reached.
-	if _, ok := dial(t, addr, "127.0.0.2"); !ok {
-		t.Fatal("expected connection from another address to be accepted")
-	}
-	if _, ok := dial(t, addr, "127.0.0.3"); ok {
-		t.Fatal("expected connection to be dropped once the total limit is reached")
-	}
-
-	// Closing a pending connection frees up its slot.
-	_ = first.Close()
-	deadline := time.Now().Add(time.Second * 5)
-	for {
-		if _, ok := dial(t, addr, "127.0.0.1"); ok {
-			break
+	require.NoError(t, first.Close())
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, accepted := dial(t, addr, "127.0.0.1"); accepted {
+			return
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("expected slot to be released when a pending connection closes")
-		}
-		time.Sleep(time.Millisecond * 50)
+		time.Sleep(50 * time.Millisecond)
 	}
+	t.Fatal("closing a pending connection must free its slot")
 }
 
 // Every address in an IPv6 /64 network belongs to the same user, so they share a
@@ -132,73 +163,8 @@ func TestConnectionKey(t *testing.T) {
 	}
 	for addr, want := range tests {
 		a, err := net.ResolveTCPAddr("tcp", addr)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := connectionKey(a); got != want {
-			t.Errorf("connectionKey(%s) = %s, expected %s", addr, got, want)
-		}
-	}
-}
-
-// Authenticated connections are limited per user, so that a single user cannot
-// use up every connection.
-func TestAuthenticatedConnectionsAreLimitedPerUser(t *testing.T) {
-	limits := defaultLimits
-	limits.maxPerUser = 2
-	addr := startTestServerWithAuth(t, limits, func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) {
-		return &ssh.Permissions{}, nil
-	})
-	connect := func(user string) (*ssh.Client, error) {
-		return ssh.Dial("tcp", addr, &ssh.ClientConfig{
-			User:            user,
-			Auth:            []ssh.AuthMethod{ssh.Password("password")},
-			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-			Timeout:         time.Second * 5,
-		})
-	}
-	// closedWithin reports whether the server closes the connection in time.
-	closedWithin := func(c *ssh.Client, d time.Duration) bool {
-		done := make(chan struct{})
-		go func() {
-			_ = c.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-			return true
-		case <-time.After(d):
-			return false
-		}
-	}
-
-	var clients []*ssh.Client
-	for i := 0; i < 2; i++ {
-		c, err := connect("user.12345678")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = c.Close() })
-		clients = append(clients, c)
-	}
-	if c, err := connect("user.12345678"); err == nil {
-		t.Cleanup(func() { _ = c.Close() })
-		if !closedWithin(c, time.Second*3) {
-			t.Fatal("expected a third connection for the same user to be closed")
-		}
-	}
-	if closedWithin(clients[0], time.Millisecond*200) {
-		t.Fatal("expected the connections within the limit to stay open")
-	}
-
-	// Another user has their own limit.
-	other, err := connect("other.12345678")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = other.Close() })
-	if closedWithin(other, time.Millisecond*500) {
-		t.Fatal("expected a connection for another user to stay open")
+		require.NoError(t, err)
+		require.Equal(t, want, connectionKey(a), addr)
 	}
 }
 
@@ -226,5 +192,238 @@ func TestListenerErrorsBackOffAndClosureStopsServing(t *testing.T) {
 	}
 	if time.Since(started) < 35*time.Millisecond {
 		t.Fatal("repeated accept failures retried without the required backoff")
+	}
+}
+
+// The handshake may finish just before serve rejects the authenticated connection.
+func requireLoginRejected(t *testing.T, addr, user string) {
+	t.Helper()
+	if client, err := dialSSH(t, addr, user); err == nil {
+		requireSFTPTransportClosed(t, client)
+	}
+}
+
+func TestAuthenticatedConnectionsAreLimitedPerUser(t *testing.T) {
+	limits := defaultLimits
+	limits.maxPerUser = 2
+	srv := &SFTPServer{limits: limits, manager: server.NewEmptyManager(nil)}
+	addr := startTestServer(t, srv, func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) {
+		return &ssh.Permissions{}, nil
+	})
+	first := requireSSHClient(t, addr, "user.12345678")
+	second := requireSSHClient(t, addr, "user.12345678")
+	requireLoginRejected(t, addr, "user.12345678")
+	requireLoginRejected(t, addr, "USER.12345678")
+	requireSFTPTransportReady(t, first)
+	requireSFTPTransportReady(t, second)
+	requireSSHClient(t, addr, "other.12345678")
+}
+
+// The Panel's authenticated account and server identify a session even if the
+// client supplies a different login name for that same account.
+func TestPerUserLimitUsesAuthenticatedAccount(t *testing.T) {
+	limits := defaultLimits
+	limits.maxPerUser = 1
+	srv := &SFTPServer{limits: limits, manager: server.NewEmptyManager(nil)}
+	addr := startTestServer(t, srv, func(conn ssh.ConnMetadata, _ []byte) (*ssh.Permissions, error) {
+		account, serverID := "account-one", "server-one"
+		switch conn.User() {
+		case "other-account.12345678":
+			account = "account-two"
+		case "other-server.12345678":
+			serverID = "server-two"
+		}
+		return &ssh.Permissions{Extensions: map[string]string{
+			"user": account,
+			"uuid": serverID,
+		}}, nil
+	})
+
+	first := requireSSHClient(t, addr, "first-name.12345678")
+	requireLoginRejected(t, addr, "different-name.12345678")
+	requireSFTPTransportReady(t, first)
+	requireSSHClient(t, addr, "other-account.12345678")
+	requireSSHClient(t, addr, "other-server.12345678")
+}
+
+const sessionUser = "3f1c2a4e-5b6d-4e7f-8a9b-0c1d2e3f4a5b"
+
+func newSessionClient(t *testing.T, manager *server.Manager, serverID string) *ssh.Client {
+	t.Helper()
+	srv := &SFTPServer{manager: manager, limits: defaultLimits}
+	addr := startTestServer(t, srv, func(ssh.ConnMetadata, []byte) (*ssh.Permissions, error) {
+		return &ssh.Permissions{Extensions: map[string]string{
+			"user": sessionUser, "uuid": serverID, "permissions": "*",
+		}}, nil
+	})
+	return requireSSHClient(t, addr, "user.12345678")
+}
+
+func newSessionHarness(t *testing.T) (*server.Server, *ssh.Client) {
+	t.Helper()
+	setSFTPTestConfig(t)
+	srv, err := server.New(nil)
+	require.NoError(t, err)
+	srv.Config().Uuid = uuid.NewString()
+	t.Cleanup(func() { srv.Sftp().CancelAll() })
+	manager := server.NewEmptyManager(nil)
+	manager.Add(srv)
+	return srv, newSessionClient(t, manager, srv.ID())
+}
+
+// settledGoroutines waits until the goroutine count stops changing and returns it.
+func settledGoroutines() int {
+	prev := -1
+	for i := 0; i < 50; i++ {
+		time.Sleep(20 * time.Millisecond)
+		runtime.GC()
+		n := runtime.NumGoroutine()
+		if n == prev {
+			return n
+		}
+		prev = n
+	}
+	return prev
+}
+
+func TestSFTPSessionsReleaseTheirWatcherWhenClientCloses(t *testing.T) {
+	_, client := newSessionHarness(t)
+	openSession := func() {
+		t.Helper()
+
+		sess, err := client.NewSession()
+		require.NoError(t, err)
+		require.NoError(t, sess.RequestSubsystem("sftp"))
+		require.NoError(t, sess.Close())
+	}
+
+	openSession()
+	before := settledGoroutines()
+
+	for range 30 {
+		openSession()
+	}
+	require.LessOrEqual(t, settledGoroutines()-before, 5, "closed sessions must release their watchers")
+}
+
+func TestSFTPChannelsForMissingServerAreRefused(t *testing.T) {
+	setSFTPTestConfig(t)
+	client := newSessionClient(t, server.NewEmptyManager(nil), uuid.NewString())
+	for range 30 {
+		_, err := client.NewSession()
+		require.Error(t, err)
+	}
+}
+
+// A global request response confirms that handle has registered its transport
+// revocation watcher, without creating an SFTP channel first.
+func requireSFTPTransportReady(t *testing.T, client *ssh.Client) {
+	t.Helper()
+	response := make(chan error, 1)
+	go func() {
+		_, _, err := client.SendRequest("test-transport-ready", true, nil)
+		response <- err
+	}()
+	select {
+	case err := <-response:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		_ = client.Close()
+		t.Fatal("authenticated SSH transport did not respond")
+	}
+}
+
+func openSFTPSession(t *testing.T, client *ssh.Client) *pkgsftp.Client {
+	t.Helper()
+	type result struct {
+		client *pkgsftp.Client
+		err    error
+	}
+	opened := make(chan result, 1)
+	go func() {
+		session, err := pkgsftp.NewClient(client)
+		opened <- result{client: session, err: err}
+	}()
+	select {
+	case result := <-opened:
+		require.NoError(t, result.err)
+		t.Cleanup(func() { _ = result.client.Close() })
+		return result.client
+	case <-time.After(2 * time.Second):
+		_ = client.Close()
+		result := <-opened
+		if result.client != nil {
+			_ = result.client.Close()
+		}
+		t.Fatal("authenticated SSH transport did not open an SFTP session")
+		return nil
+	}
+}
+
+func requireSFTPTransportClosed(t *testing.T, client *ssh.Client) {
+	t.Helper()
+	closed := make(chan struct{})
+	go func() {
+		_ = client.Wait()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		_ = client.Close()
+		<-closed
+		t.Fatal("expected the authenticated SSH transport to close")
+	}
+	_, err := client.NewSession()
+	require.Error(t, err, "a closed transport must not create another session")
+}
+
+func TestSFTPRevocationClosesTransport(t *testing.T) {
+	for _, state := range []string{"idle", "active", "between sessions"} {
+		t.Run(state, func(t *testing.T) {
+			srv, client := newSessionHarness(t)
+			switch state {
+			case "active":
+				openSFTPSession(t, client)
+			case "between sessions":
+				for range 2 {
+					require.NoError(t, openSFTPSession(t, client).Close())
+				}
+			}
+			srv.Sftp().Cancel(sessionUser)
+			requireSFTPTransportClosed(t, client)
+		})
+	}
+}
+
+func TestSFTPRevocationOfAnotherUserPreservesTransport(t *testing.T) {
+	srv, client := newSessionHarness(t)
+	srv.Sftp().Context("another-user")
+	srv.Sftp().Cancel("another-user")
+	requireSFTPTransportReady(t, client)
+	for range 2 {
+		require.NoError(t, openSFTPSession(t, client).Close())
+	}
+}
+
+func TestSFTPProtectedLifecycleCannotReuseAuthenticatedTransport(t *testing.T) {
+	for name, transition := range map[string]func(*server.Server){
+		"transfer": func(s *server.Server) {
+			s.SetTransferring(true)
+			s.SetTransferring(false)
+		},
+		"suspension": func(s *server.Server) {
+			// Server.Sync cancels SFTP access when applying a suspension.
+			s.Config().SetSuspended(true)
+			s.Sftp().CancelAll()
+			s.Config().SetSuspended(false)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, client := newSessionHarness(t)
+			require.NoError(t, openSFTPSession(t, client).Close())
+			transition(srv)
+			requireSFTPTransportClosed(t, client)
+		})
 	}
 }

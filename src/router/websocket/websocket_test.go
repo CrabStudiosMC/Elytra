@@ -1,6 +1,7 @@
 package websocket
 
 import (
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"net"
@@ -14,18 +15,15 @@ import (
 	"time"
 
 	"github.com/gbrlsnchs/jwt/v3"
+	"github.com/google/uuid"
 	"github.com/gorilla/websocket"
+	"github.com/stretchr/testify/require"
 
 	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/environment"
 	"github.com/pyrohost/elytra/src/remote"
 	"github.com/pyrohost/elytra/src/router/tokens"
 	"github.com/pyrohost/elytra/src/server"
-)
-
-const (
-	serverUUID      = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-	otherServerUUID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
 )
 
 var errCommandSent = errors.New("command sent")
@@ -39,276 +37,143 @@ func (e *commandEnvironment) State() string { return environment.ProcessRunningS
 
 func (e *commandEnvironment) SendCommand(string) error {
 	e.commands.Add(1)
-	// Skip saving activity, which requires a database.
-	return errCommandSent
+	return errCommandSent // Stop before the activity database write.
 }
 
 func setupHandler(t *testing.T) (*Handler, *commandEnvironment) {
 	t.Helper()
-	previous := config.GetIfConfigured()
-	if previous != nil {
-		t.Cleanup(func() { config.Set(previous) })
-	}
 	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.AuthenticationToken = "test-token"
+	require.NoError(t, err)
+	cfg.AuthenticationToken = rand.Text()
 	config.Set(cfg)
-
 	s, err := server.New(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(s.CtxCancel)
-	settings, err := json.Marshal(map[string]string{"uuid": serverUUID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.SyncWithConfiguration(remote.ServerConfigurationResponse{Settings: settings, ProcessConfiguration: &remote.ProcessConfiguration{}}); err != nil {
-		t.Fatal(err)
-	}
+	settings, err := json.Marshal(map[string]string{"uuid": uuid.NewString()})
+	require.NoError(t, err)
+	require.NoError(t, s.SyncWithConfiguration(remote.ServerConfigurationResponse{
+		Settings: settings, ProcessConfiguration: &remote.ProcessConfiguration{},
+	}))
 	env := &commandEnvironment{}
 	s.Environment = env
-
-	conns := make(chan *websocket.Conn, 1)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
-		if err != nil {
-			t.Error(err)
-			return
-		}
-		conns <- conn
-	}))
-	t.Cleanup(srv.Close)
-	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	conn := <-conns
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for {
-			if _, _, err := client.ReadMessage(); err != nil {
-				return
-			}
-		}
-	}()
-	t.Cleanup(func() {
-		s.CtxCancel()
-		_ = conn.Close()
-		_ = client.Close()
-		<-done
-	})
-	return &Handler{Connection: conn, server: s, ra: s.NewRequestActivity("", "127.0.0.1")}, env
+	return &Handler{Connection: socket(t), server: s, ra: s.NewRequestActivity("", "127.0.0.1")}, env
 }
 
-func signToken(t *testing.T, forServer, user string, permissions ...string) (string, *tokens.WebsocketPayload) {
+func authenticate(t *testing.T, serverID, user string, permissions ...string) Message {
 	t.Helper()
-	// Issued times have second precision; the token must postdate daemon startup.
+	// JWT timestamps have second precision and must postdate daemon startup.
 	now := time.Now().Add(2 * time.Second)
 	payload := tokens.WebsocketPayload{
-		Payload: jwt.Payload{
-			IssuedAt:       jwt.NumericDate(now),
-			ExpirationTime: jwt.NumericDate(now.Add(10 * time.Minute)),
-		},
-		Scoped:      tokens.Scoped{Scope: string(tokens.Websocket)},
-		UserUUID:    user,
-		ServerUUID:  forServer,
-		Permissions: permissions,
+		Payload:    jwt.Payload{IssuedAt: jwt.NumericDate(now), ExpirationTime: jwt.NumericDate(now.Add(10 * time.Minute))},
+		Scoped:     tokens.Scoped{Scope: string(tokens.Websocket)},
+		ServerUUID: serverID, UserUUID: user,
+		Permissions: append([]string{PermissionConnect}, permissions...),
 	}
-	b, err := jwt.Sign(&payload, config.GetJwtAlgorithm())
-	if err != nil {
-		t.Fatal(err)
-	}
-	parsed, err := NewTokenPayload(b)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b), parsed
+	signed, err := jwt.Sign(&payload, config.GetJwtAlgorithm())
+	require.NoError(t, err)
+	return Message{Event: AuthenticationEvent, Args: []string{string(signed)}}
 }
 
-func TestAuthenticationRejectsTokenForDifferentServer(t *testing.T) {
-	for _, refresh := range []bool{false, true} {
-		name := "initial"
-		if refresh {
-			name = "refresh"
-		}
-		t.Run(name, func(t *testing.T) {
-			h, env := setupHandler(t)
-			var current *tokens.WebsocketPayload
-			if refresh {
-				_, current = signToken(t, serverUUID, "current-user", PermissionConnect)
-				h.setJwt(current)
-			}
-			var admitted atomic.Int64
-			h.OnAuthenticated(func() error { admitted.Add(1); return nil })
-			other, _ := signToken(t, otherServerUUID, "other-user", PermissionConnect, PermissionSendCommand)
-			err := h.HandleInbound(h.server.Context(), Message{Event: AuthenticationEvent, Args: []string{other}})
-			if !errors.Is(err, ErrJwtUuidMismatch) {
-				t.Fatalf("expected server UUID mismatch, got %v", err)
-			}
-			if h.GetJwt() != current {
-				t.Fatal("rejected authentication changed the socket token")
-			}
-			if admitted.Load() != 0 {
-				t.Fatal("rejected authentication consumed a connection slot")
-			}
-			if err := h.HandleInbound(h.server.Context(), Message{Event: SendCommandEvent, Args: []string{"say hello"}}); err != nil {
-				t.Fatal(err)
-			}
-			if env.commands.Load() != 0 {
-				t.Fatal("command was authorised by a token for another server")
-			}
-		})
-	}
-}
-
-func TestAuthenticationRefreshUpdatesPermissionsAndUser(t *testing.T) {
+func TestRefreshPermissionsAndActivity(t *testing.T) {
 	h, env := setupHandler(t)
+	serverID, first, second := h.server.ID(), uuid.NewString(), uuid.NewString()
 	var admitted atomic.Int64
 	h.OnAuthenticated(func() error { admitted.Add(1); return nil })
-	initial, _ := signToken(t, serverUUID, "initial-user", PermissionConnect)
-	refreshed, _ := signToken(t, serverUUID, "refreshed-user", PermissionConnect, PermissionSendCommand)
-	command := Message{Event: SendCommandEvent, Args: []string{"say hello"}}
-	for _, step := range []struct {
-		token string
-		user  string
-		want  error
-	}{
-		{initial, "initial-user", nil},
-		{refreshed, "refreshed-user", errCommandSent},
-		{initial, "initial-user", nil},
-	} {
-		if err := h.HandleInbound(h.server.Context(), Message{Event: AuthenticationEvent, Args: []string{step.token}}); err != nil {
-			t.Fatal(err)
-		}
-		if h.User() != step.user {
-			t.Fatalf("expected user %q, got %q", step.user, h.User())
-		}
-		if err := h.HandleInbound(h.server.Context(), command); !errors.Is(err, step.want) {
-			t.Fatalf("unexpected command result after refresh: got %v, want %v", err, step.want)
-		}
-	}
-	if env.commands.Load() != 1 {
-		t.Fatalf("expected exactly one authorised command, got %d", env.commands.Load())
-	}
-	if admitted.Load() != 1 {
-		t.Fatalf("refresh registered %d connections, expected one", admitted.Load())
-	}
-}
+	send := func(m Message) error { return h.HandleInbound(h.server.Context(), m) }
+	initial := authenticate(t, serverID, first)
+	command := Message{Event: SendCommandEvent, Args: []string{rand.Text()}}
 
-func TestValidatedTokenRetainsPermissionsAndActivityUserAfterRefresh(t *testing.T) {
-	h, _ := setupHandler(t)
-	_, authorising := signToken(t, serverUUID, "authorising-user", PermissionConnect, PermissionSendCommand)
-	_, other := signToken(t, serverUUID, "other-user", PermissionConnect)
-	h.setJwt(authorising)
+	require.NoError(t, send(initial))
+	require.Equal(t, first, h.User())
+	require.NoError(t, send(command))
+	require.NoError(t, send(authenticate(t, serverID, second, PermissionSendCommand)))
+	require.Equal(t, second, h.User())
+	require.ErrorIs(t, send(command), errCommandSent)
 	validated, err := h.validJwt()
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.setJwt(other)
-	if !validated.HasPermission(PermissionSendCommand) || h.GetJwt().HasPermission(PermissionSendCommand) {
-		t.Fatal("refresh did not preserve the authorising token's permission snapshot")
-	}
+	require.NoError(t, err)
+	require.NoError(t, send(initial))
+	require.Equal(t, first, h.User())
+	require.NoError(t, send(command))
+	require.EqualValues(t, 1, admitted.Load())
+	require.EqualValues(t, 1, env.commands.Load())
+
+	// Refresh must not reattribute an action already authorised by the old token.
+	require.True(t, validated.HasPermission(PermissionSendCommand))
+	require.False(t, h.GetJwt().HasPermission(PermissionSendCommand))
 	activity := h.activity(validated).Event(server.ActivityConsoleCommand, nil)
-	if activity.User.String != authorising.UserUUID {
-		t.Fatalf("expected activity user %q, got %q", authorising.UserUUID, activity.User.String)
-	}
-	if activity.Server != serverUUID || activity.IP != "127.0.0.1" {
-		t.Fatalf("activity lost request metadata: %+v", activity)
-	}
+	require.Equal(t, second, activity.User.String)
+	require.Equal(t, serverID, activity.Server)
+	require.Equal(t, "127.0.0.1", activity.IP)
 }
 
 func TestConcurrentAuthenticationRegistersOnlyOnce(t *testing.T) {
 	h, _ := setupHandler(t)
-	token, _ := signToken(t, serverUUID, "user", PermissionConnect)
+	msg := authenticate(t, h.server.ID(), uuid.NewString())
+	full := errors.New("connection limit reached")
+	h.OnAuthenticated(func() error { return full })
+	require.ErrorIs(t, h.HandleInbound(h.server.Context(), msg), full)
+	require.Nil(t, h.GetJwt())
+	require.Empty(t, h.User())
+
 	var admitted atomic.Int64
 	h.OnAuthenticated(func() error { admitted.Add(1); return nil })
-	const attempts = 32
 	start := make(chan struct{})
-	errs := make(chan error, attempts)
 	var wg sync.WaitGroup
-	for i := 0; i < attempts; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range 32 {
+		wg.Go(func() {
 			<-start
-			errs <- h.HandleInbound(h.server.Context(), Message{Event: AuthenticationEvent, Args: []string{token}})
-		}()
+			if err := h.HandleInbound(h.server.Context(), msg); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 	close(start)
 	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	if admitted.Load() != 1 {
-		t.Fatalf("concurrent authentication registered %d connections, expected one", admitted.Load())
-	}
+	require.EqualValues(t, 1, admitted.Load())
 }
 
-func TestAuthenticationAdmissionFailureDoesNotAcceptToken(t *testing.T) {
-	h, _ := setupHandler(t)
-	token, _ := signToken(t, serverUUID, "user", PermissionConnect)
-	full := errors.New("connection limit reached")
-	h.OnAuthenticated(func() error { return full })
-	if err := h.HandleInbound(h.server.Context(), Message{Event: AuthenticationEvent, Args: []string{token}}); !errors.Is(err, full) {
-		t.Fatalf("expected admission failure, got %v", err)
-	}
-	if h.GetJwt() != nil || h.User() != "" {
-		t.Fatal("failed admission left the socket authenticated")
-	}
-}
-
-func TestConcurrentCrossServerAuthenticationCannotAuthoriseCommands(t *testing.T) {
+func TestCrossServerTokenCannotAuthoriseCommands(t *testing.T) {
 	h, env := setupHandler(t)
-	_, current := signToken(t, serverUUID, "user", PermissionConnect)
-	other, _ := signToken(t, otherServerUUID, "other-user", PermissionConnect, PermissionSendCommand)
-	h.setJwt(current)
+	var admitted atomic.Int64
+	h.OnAuthenticated(func() error { admitted.Add(1); return nil })
+	other := authenticate(t, uuid.NewString(), uuid.NewString(), PermissionSendCommand)
+	send := func(m Message) error { return h.HandleInbound(h.server.Context(), m) }
+	cmd := Message{Event: SendCommandEvent, Args: []string{rand.Text()}}
+	require.ErrorIs(t, send(other), ErrJwtUuidMismatch)
+	require.Nil(t, h.GetJwt())
+	require.Zero(t, admitted.Load())
+	require.NoError(t, send(cmd))
+	require.NoError(t, send(authenticate(t, h.server.ID(), uuid.NewString())))
+	current := h.GetJwt()
 	var wg sync.WaitGroup
 	start := make(chan struct{})
-	for _, message := range []Message{
-		{Event: AuthenticationEvent, Args: []string{other}},
-		{Event: SendCommandEvent, Args: []string{"say hello"}},
-	} {
-		wg.Add(1)
-		go func(message Message) {
-			defer wg.Done()
+	for _, tc := range []struct {
+		msg  Message
+		want error
+	}{{other, ErrJwtUuidMismatch}, {cmd, nil}} {
+		wg.Go(func() {
 			<-start
-			for i := 0; i < 2000; i++ {
-				err := h.HandleInbound(h.server.Context(), message)
-				if message.Event == AuthenticationEvent && !errors.Is(err, ErrJwtUuidMismatch) {
-					t.Errorf("expected server UUID mismatch, got %v", err)
-					return
-				}
-				if message.Event == SendCommandEvent && err != nil {
-					t.Errorf("command should have been refused: %v", err)
+			for range 2000 {
+				if err := send(tc.msg); !errors.Is(err, tc.want) {
+					t.Errorf("%s returned %v, want %v", tc.msg.Event, err, tc.want)
 					return
 				}
 			}
-		}(message)
+		})
 	}
 	close(start)
 	wg.Wait()
-	if env.commands.Load() != 0 {
-		t.Fatalf("cross-server token authorised %d commands", env.commands.Load())
-	}
-	if h.GetJwt() != current {
-		t.Fatal("cross-server authentication replaced the valid token")
-	}
+	require.EqualValues(t, 1, admitted.Load())
+	require.Zero(t, env.commands.Load())
+	require.Same(t, current, h.GetJwt())
 }
 
 type heldWriteConn struct {
 	net.Conn
-	blocked   atomic.Bool
-	deadline  atomic.Int64
-	started   chan struct{}
-	release   chan struct{}
-	closeOnce sync.Once
+	blocked          atomic.Bool
+	deadline         atomic.Int64
+	started, release chan struct{}
+	closeOnce        sync.Once
 }
 
 func (c *heldWriteConn) Write(b []byte) (int, error) {
@@ -330,106 +195,97 @@ func (c *heldWriteConn) Close() error {
 	return c.Conn.Close()
 }
 
-type heldWriteListener struct {
-	net.Listener
-	accepted chan *heldWriteConn
-}
+type heldWriteListener struct{ net.Listener }
 
-func (l *heldWriteListener) Accept() (net.Conn, error) {
+func (l heldWriteListener) Accept() (net.Conn, error) {
 	conn, err := l.Listener.Accept()
 	if err != nil {
 		return nil, err
 	}
-	held := &heldWriteConn{Conn: conn, started: make(chan struct{}, 1), release: make(chan struct{})}
-	l.accepted <- held
-	return held, nil
+	return &heldWriteConn{Conn: conn, started: make(chan struct{}, 1), release: make(chan struct{})}, nil
+}
+
+func socket(t *testing.T) *websocket.Conn {
+	t.Helper()
+	conns := make(chan *websocket.Conn, 1)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		conns <- conn
+	}))
+	srv.Listener = heldWriteListener{srv.Listener}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	require.NoError(t, err)
+	conn := <-conns
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for {
+			if _, _, err := client.ReadMessage(); err != nil {
+				return
+			}
+		}
+	})
+	t.Cleanup(func() { _ = conn.Close(); _ = client.Close(); wg.Wait() })
+	return conn
+}
+
+func receive[T any](t *testing.T, ch <-chan T) T {
+	t.Helper()
+	select {
+	case value := <-ch:
+		return value
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for socket operation")
+	}
+	var zero T
+	return zero
 }
 
 func TestBlockedWriteSetsDeadlineWithoutBlockingAuthentication(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		send func(*Handler) error
-	}{
-		{"json", func(h *Handler) error { return h.unsafeSendJson(Message{Event: AuthenticationSuccessEvent}) }},
-		{"throttled", func(h *Handler) error { return h.SendThrottled("commands") }},
-		{"close", func(h *Handler) error { return h.SendClose(websocket.CloseNormalClosure, "closing") }},
+	for name, send := range map[string]func(*Handler) error{
+		"json":      func(h *Handler) error { return h.unsafeSendJson(Message{Event: AuthenticationSuccessEvent}) },
+		"throttled": func(h *Handler) error { return h.SendThrottled("commands") },
+		"close":     func(h *Handler) error { return h.SendClose(websocket.CloseNormalClosure, "closing") },
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			conns := make(chan *websocket.Conn, 1)
-			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				conns <- conn
-			}))
-			listener := &heldWriteListener{Listener: srv.Listener, accepted: make(chan *heldWriteConn, 1)}
-			srv.Listener = listener
-			srv.Start()
-			t.Cleanup(srv.Close)
-			client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http"), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = client.Close() })
-			conn := <-conns
-			t.Cleanup(func() { _ = conn.Close() })
-			held := <-listener.accepted
+		t.Run(name, func(t *testing.T) {
+			h := &Handler{Connection: socket(t)}
+			held := h.Connection.NetConn().(*heldWriteConn)
 			held.blocked.Store(true)
-			h := &Handler{Connection: conn}
-			h.setJwt(&tokens.WebsocketPayload{UserUUID: "initial-user"})
-			startedAt := time.Now()
+			h.setJwt(&tokens.WebsocketPayload{UserUUID: uuid.NewString()})
+			start := time.Now()
 			written := make(chan error, 1)
-			go func() { written <- tc.send(h) }()
-			select {
-			case <-held.started:
-			case <-time.After(5 * time.Second):
-				t.Fatal("write did not reach the socket")
-			}
+			go func() { written <- send(h) }()
+			receive(t, held.started)
 			deadline := time.Unix(0, held.deadline.Load())
-			if deadline.Before(startedAt) || deadline.After(startedAt.Add(11*time.Second)) {
-				t.Fatalf("expected a bounded write deadline, got %v", deadline)
-			}
+			require.WithinRange(t, deadline, start, start.Add(11*time.Second))
+
+			user := uuid.NewString()
 			updated := make(chan string, 1)
 			go func() {
-				h.setJwt(&tokens.WebsocketPayload{UserUUID: "refreshed-user"})
+				h.setJwt(&tokens.WebsocketPayload{UserUUID: user})
 				updated <- h.User()
 			}()
-			select {
-			case user := <-updated:
-				if user != "refreshed-user" {
-					t.Fatalf("expected refreshed identity, got %q", user)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("blocked socket write held the authentication lock")
-			}
-			// A router notice must share the same writer as a pending event or
-			// close frame. Any overlap would panic inside Gorilla.
-			concurrent := make(chan interface{}, 1)
+			require.Equal(t, user, receive(t, updated))
+
+			// Gorilla only permits one writer, including while sending a close frame.
+			concurrent := make(chan any, 1)
 			go func() {
 				defer func() { concurrent <- recover() }()
 				_ = h.SendThrottled("concurrent")
 			}()
 			select {
-			case panicValue := <-concurrent:
-				t.Fatalf("second write overlapped the blocked writer (panic: %v)", panicValue)
+			case v := <-concurrent:
+				t.Fatalf("overlapping socket write, panic %v", v)
 			case <-time.After(50 * time.Millisecond):
 			}
-			_ = conn.Close()
-			select {
-			case <-written:
-			case <-time.After(5 * time.Second):
-				t.Fatal("socket write did not stop after closing the connection")
-			}
-			select {
-			case panicValue := <-concurrent:
-				if panicValue != nil {
-					t.Fatalf("concurrent socket write panicked: %v", panicValue)
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("waiting writer did not stop after closing the connection")
-			}
+			_ = h.Connection.Close()
+			receive(t, written)
+			require.Nil(t, receive(t, concurrent))
 		})
 	}
 }

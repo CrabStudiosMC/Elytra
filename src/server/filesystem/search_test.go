@@ -2,7 +2,6 @@ package filesystem
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,29 +10,11 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 
-	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/internal/ufs"
-	"github.com/stretchr/testify/require"
 )
-
-func searchFixture(t testing.TB, denylist ...string) (*Filesystem, string) {
-	t.Helper()
-	config.Set(&config.Configuration{AuthenticationToken: "file-search-test", System: config.SystemConfiguration{DiskCheckInterval: 150}})
-	root := t.TempDir()
-	fs, err := New(root, 0, denylist)
-	require.NoError(t, err)
-	t.Cleanup(func() { fs.UnixFS().Close() })
-	return fs, root
-}
-
-func searchWrite(t testing.TB, root, name, content string) {
-	t.Helper()
-	full := filepath.Join(root, name)
-	require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
-	require.NoError(t, os.WriteFile(full, []byte(content), 0o644))
-}
 
 func searchPaths(out SearchResponse) map[string]SearchResult {
 	paths := make(map[string]SearchResult)
@@ -44,9 +25,10 @@ func searchPaths(out SearchResponse) map[string]SearchResult {
 }
 
 func TestFileSearchNamesAreRecursiveScopedAndLiteral(t *testing.T) {
-	fs, root := searchFixture(t)
-	searchWrite(t, root, "plugins/Config[1]/CONFIG[1].yaml", "nothing")
-	searchWrite(t, root, "outside/config[1].txt", "nothing")
+	fs := testFilesystem(t)
+	root := fs.Path()
+	writeText(t, root, "plugins/Config[1]/CONFIG[1].yaml", "nothing")
+	writeText(t, root, "outside/config[1].txt", "nothing")
 	out, err := fs.Search(context.Background(), SearchOptions{Directory: "/plugins", Query: "config[1]"})
 	require.NoError(t, err)
 	require.False(t, out.Truncated)
@@ -61,17 +43,18 @@ func TestFileSearchNamesAreRecursiveScopedAndLiteral(t *testing.T) {
 }
 
 func TestFileSearchContentsSkipUnsafeUnsupportedAndLargeEntries(t *testing.T) {
-	fs, root := searchFixture(t, "private/", "secret.yml")
-	searchWrite(t, root, "plugins/settings.yml", "first\r\nCrème NEEDLE value\r\nneedle again\n")
-	searchWrite(t, root, "server.properties", "motd=needle\n")
-	searchWrite(t, root, ".env.production", "KEY=needle")
-	searchWrite(t, root, "world/region/r.0.0.mca", "needle")
-	searchWrite(t, root, "invalid.txt", "needle\xff")
-	searchWrite(t, root, "binary.yml", "needle\x00")
-	searchWrite(t, root, "control.txt", "needle\x01")
-	searchWrite(t, root, "secret.yml", "needle")
-	searchWrite(t, root, "private/config.yml", "needle")
-	searchWrite(t, root, "large.log", strings.Repeat("n", (1<<20)+1))
+	fs := testFilesystem(t, "private/", "secret.yml")
+	root := fs.Path()
+	writeText(t, root, "plugins/settings.yml", "first\r\nCrème NEEDLE value\r\nneedle again\n")
+	writeText(t, root, "server.properties", "motd=needle\n")
+	writeText(t, root, ".env.production", "KEY=needle")
+	writeText(t, root, "world/region/r.0.0.mca", "needle")
+	writeText(t, root, "invalid.txt", "needle\xff")
+	writeText(t, root, "binary.yml", "needle\x00")
+	writeText(t, root, "control.txt", "needle\x01")
+	writeText(t, root, "secret.yml", "needle")
+	writeText(t, root, "private/config.yml", "needle")
+	writeText(t, root, "large.log", strings.Repeat("n", (1<<20)+1))
 	require.NoError(t, os.Symlink(filepath.Join(root, "plugins/settings.yml"), filepath.Join(root, "linked.yml")))
 	require.NoError(t, os.Symlink(filepath.Join(root, "plugins"), filepath.Join(root, "linked-dir")))
 	out, err := fs.Search(context.Background(), SearchOptions{Query: "needle", Mode: "content"})
@@ -88,8 +71,9 @@ func TestFileSearchContentsSkipUnsafeUnsupportedAndLargeEntries(t *testing.T) {
 }
 
 func TestFileSearchContentOpenDoesNotBlockOnFifoSwap(t *testing.T) {
-	fs, root := searchFixture(t)
-	searchWrite(t, root, "config.txt", "needle")
+	fs := testFilesystem(t)
+	root := fs.Path()
+	writeText(t, root, "config.txt", "needle")
 	dir, err := fs.openSearchDirectory(context.Background(), ".")
 	require.NoError(t, err)
 	defer dir.Close()
@@ -132,9 +116,10 @@ func TestFileSearchContentOpenDoesNotBlockOnFifoSwap(t *testing.T) {
 }
 
 func TestFileSearchRejectsSymlinkRootsAndDeniedAncestors(t *testing.T) {
-	fs, root := searchFixture(t, "private/")
-	searchWrite(t, root, "real/child/file.txt", "needle")
-	searchWrite(t, root, "private/child/file.txt", "needle")
+	fs := testFilesystem(t, "private/")
+	root := fs.Path()
+	writeText(t, root, "real/child/file.txt", "needle")
+	writeText(t, root, "private/child/file.txt", "needle")
 	require.NoError(t, os.Symlink(filepath.Join(root, "real"), filepath.Join(root, "link")))
 	for _, directory := range []string{"/link", "/link/child", "/private/child", "/missing", "../../outside"} {
 		_, err := fs.Search(context.Background(), SearchOptions{Directory: directory, Query: "needle", Mode: "content"})
@@ -143,7 +128,7 @@ func TestFileSearchRejectsSymlinkRootsAndDeniedAncestors(t *testing.T) {
 }
 
 func TestFileSearchValidationBusyAndCancellation(t *testing.T) {
-	fs, _ := searchFixture(t)
+	fs := testFilesystem(t)
 	for _, options := range []SearchOptions{{Query: ""}, {Query: "x", Mode: "regex"}, {Query: "a\nb"}, {Query: "a\x00b"}, {Query: strings.Repeat("a", 257)}, {Query: "\xff"}} {
 		_, err := fs.Search(context.Background(), options)
 		require.ErrorIs(t, err, ErrInvalidSearch)
@@ -155,16 +140,17 @@ func TestFileSearchValidationBusyAndCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	_, err = fs.Search(ctx, SearchOptions{Query: "needle"})
-	require.True(t, errors.Is(err, context.Canceled))
+	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, fs.searchRunning.Load(), "cancelled search must release admission")
 }
 
 func TestFileSearchLimitsReturnTruthfulPartialResults(t *testing.T) {
 	for _, reason := range []string{"results", "entries", "bytes", "time"} {
 		t.Run(reason, func(t *testing.T) {
-			fs, root := searchFixture(t)
-			searchWrite(t, root, "needle-a.txt", "needle")
-			searchWrite(t, root, "needle-b.txt", "needle")
+			fs := testFilesystem(t)
+			root := fs.Path()
+			writeText(t, root, "needle-a.txt", "needle")
+			writeText(t, root, "needle-b.txt", "needle")
 			limits := defaultSearchLimits
 			options := SearchOptions{Query: "needle"}
 			switch reason {
@@ -192,9 +178,10 @@ func TestFileSearchLimitsReturnTruthfulPartialResults(t *testing.T) {
 }
 
 func TestFileSearchDepthLimitAndBoundedUnicodePreview(t *testing.T) {
-	fs, root := searchFixture(t)
-	searchWrite(t, root, "deep/nested/config.yml", "needle")
-	searchWrite(t, root, "unicode.txt", strings.Repeat("日", 400)+"İNEEDLE"+strings.Repeat("本", 400))
+	fs := testFilesystem(t)
+	root := fs.Path()
+	writeText(t, root, "deep/nested/config.yml", "needle")
+	writeText(t, root, "unicode.txt", strings.Repeat("日", 400)+"İNEEDLE"+strings.Repeat("本", 400))
 	limits := defaultSearchLimits
 	limits.depth = 1
 	out, err := fs.search(context.Background(), SearchOptions{Query: "ineedle", Mode: "content"}, limits)
@@ -207,8 +194,9 @@ func TestFileSearchDepthLimitAndBoundedUnicodePreview(t *testing.T) {
 }
 
 func TestFileSearchAcceptsExactFileSizeLimit(t *testing.T) {
-	fs, root := searchFixture(t)
-	searchWrite(t, root, "exact.log", strings.Repeat("x", (1<<20)-6)+"needle")
+	fs := testFilesystem(t)
+	root := fs.Path()
+	writeText(t, root, "exact.log", strings.Repeat("x", (1<<20)-6)+"needle")
 	out, err := fs.Search(context.Background(), SearchOptions{Query: "needle", Mode: "content"})
 	require.NoError(t, err)
 	require.False(t, out.Truncated)
@@ -218,13 +206,14 @@ func TestFileSearchAcceptsExactFileSizeLimit(t *testing.T) {
 }
 
 func BenchmarkFileSearchMinecraftTree(b *testing.B) {
-	fs, root := searchFixture(b)
+	fs := testFilesystem(b)
+	root := fs.Path()
 	for i := 0; i < 4000; i++ {
-		searchWrite(b, root, fmt.Sprintf("world/region/r.%d.mca", i), "binary world data")
+		writeText(b, root, fmt.Sprintf("world/region/r.%d.mca", i), "binary world data")
 	}
 	configContent := strings.Repeat("enabled: true\n", (128*1024)/len("enabled: true\n")+1)[:128*1024]
 	for i := 0; i < 500; i++ {
-		searchWrite(b, root, fmt.Sprintf("plugins/plugin-%d/config.yml", i), configContent)
+		writeText(b, root, fmt.Sprintf("plugins/plugin-%d/config.yml", i), configContent)
 	}
 	for _, mode := range []string{"name", "content"} {
 		b.Run(mode, func(b *testing.B) {

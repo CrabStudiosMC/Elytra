@@ -1,13 +1,15 @@
 package docker
 
 import (
-	"errors"
+	"crypto/rand"
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/docker/docker/api/types"
+	"github.com/stretchr/testify/require"
 
 	"github.com/pyrohost/elytra/src/environment"
 	"github.com/pyrohost/elytra/src/events"
@@ -17,10 +19,10 @@ import (
 
 func attachedEnvironment(t *testing.T) (*Environment, net.Conn) {
 	t.Helper()
-	local, remote := net.Pipe()
+	local, input := net.Pipe()
 	t.Cleanup(func() {
 		_ = local.Close()
-		_ = remote.Close()
+		_ = input.Close()
 	})
 	e := &Environment{
 		meta:    &Metadata{},
@@ -28,7 +30,7 @@ func attachedEnvironment(t *testing.T) (*Environment, net.Conn) {
 		emitter: events.NewBus(),
 	}
 	e.SetStream(&types.HijackedResponse{Conn: local})
-	return e, remote
+	return e, input
 }
 
 func TestSendCommandRejectsControlCharacters(t *testing.T) {
@@ -39,92 +41,39 @@ func TestSendCommandRejectsControlCharacters(t *testing.T) {
 		received <- string(b)
 	}()
 
-	for _, command := range []string{"\x00", "\x10\x11", "say \x10", "\x03", "\x1b[A", "\x7f"} {
-		if err := e.SendCommand(command); err == nil {
-			t.Errorf("expected command %q to be rejected", command)
-		}
+	for _, command := range []string{"\x00", "\x10\x11", rand.Text() + "\x10", "\x03", "\x1b[A", "\x7f"} {
+		require.Error(t, e.SendCommand(command), "command %q", command)
 	}
-	if err := e.SendCommand("say\thello world\r\nlist"); err != nil {
-		t.Fatal(err)
-	}
-	_ = e.stream.Conn.Close()
-	select {
-	case got := <-received:
-		if got != "say\thello world\r\nlist\n" {
-			t.Fatalf("expected only the valid command to be sent, got %q", got)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected the valid command to be sent")
-	}
-}
+	valid := rand.Text() + "\t" + rand.Text() + "\r\n" + rand.Text()
+	require.NoError(t, e.SendCommand(valid))
+	require.NoError(t, e.stream.Conn.Close())
+	require.Equal(t, valid+"\n", <-received)
 
-func TestSendCommandTimesOutWhenInputIsNotRead(t *testing.T) {
-	previous := commandWriteTimeout
-	commandWriteTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { commandWriteTimeout = previous })
-
-	e, _ := attachedEnvironment(t)
-	done := make(chan error, 1)
-	go func() { done <- e.SendCommand("say hello") }()
-	select {
-	case err := <-done:
-		var timeout net.Error
-		if !errors.As(err, &timeout) || !timeout.Timeout() {
-			t.Fatalf("expected a write timeout, got %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("sending a command did not time out")
-	}
-}
-
-func TestSendCommandRequiresAttachment(t *testing.T) {
-	e, _ := attachedEnvironment(t)
 	e.SetStream(nil)
-	if err := e.SendCommand("say hello"); !errors.Is(err, ErrNotAttached) {
-		t.Fatalf("expected ErrNotAttached, got %v", err)
-	}
+	require.ErrorIs(t, e.SendCommand(valid), ErrNotAttached)
 }
 
 func TestSendStopCommandAllowsStateListenerToChangeEnvironment(t *testing.T) {
-	e, input := attachedEnvironment(t)
-	e.SetStopConfiguration(remote.ProcessStopConfiguration{Type: remote.ProcessStopCommand, Value: "stop"})
-	stateChanges := make(chan []byte, 1)
-	e.Events().On(stateChanges)
-	t.Cleanup(func() { e.Events().Off(stateChanges) })
-	received := make(chan string, 1)
-	go func() {
-		select {
-		case <-stateChanges:
-			e.SetStopConfiguration(remote.ProcessStopConfiguration{Type: remote.ProcessStopCommand, Value: "quit"})
-			e.SetStream(nil)
-			b := make([]byte, len("stop\n"))
-			n, _ := io.ReadFull(input, b)
-			received <- string(b[:n])
-		case <-time.After(2 * time.Second):
-		}
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		e, input := attachedEnvironment(t)
+		stop := rand.Text()
+		e.SetStopConfiguration(remote.ProcessStopConfiguration{Type: remote.ProcessStopCommand, Value: stop})
+		changes := make(chan []byte, 1)
+		e.Events().On(changes)
+		defer e.Events().Off(changes)
 
-	done := make(chan error, 1)
-	go func() { done <- e.SendCommand("stop") }()
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatal(err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("stop command blocked a state listener changing the environment")
-	}
-	select {
-	case got := <-received:
-		if got != "stop\n" {
-			t.Fatalf("expected the stop command on the original stream, got %q", got)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("state listener did not complete")
-	}
-	if state := e.State(); state != environment.ProcessStoppingState {
-		t.Fatalf("expected stopping state, got %q", state)
-	}
+		done := make(chan error, 1)
+		go func() { done <- e.SendCommand(stop) }()
+		<-changes
+		e.SetStopConfiguration(remote.ProcessStopConfiguration{Type: remote.ProcessStopCommand, Value: rand.Text()})
+		e.SetStream(nil)
+		got := make([]byte, len(stop)+1)
+		_, err := io.ReadFull(input, got)
+		require.NoError(t, err)
+		require.Equal(t, stop+"\n", string(got))
+		require.NoError(t, <-done)
+		require.Equal(t, environment.ProcessStoppingState, e.State())
+	})
 }
 
 type deadlineRecordingConnection struct {
@@ -138,54 +87,37 @@ func (c *deadlineRecordingConnection) SetWriteDeadline(deadline time.Time) error
 }
 
 func TestConcurrentCommandsCannotExtendBlockedWriteDeadline(t *testing.T) {
-	previous := commandWriteTimeout
-	commandWriteTimeout = 200 * time.Millisecond
-	t.Cleanup(func() { commandWriteTimeout = previous })
-	e, _ := attachedEnvironment(t)
-	conn := &deadlineRecordingConnection{Conn: e.stream.Conn, deadlines: make(chan time.Time, 4)}
-	e.stream.Conn = conn
-	completed := make(chan error, 2)
-	go func() { completed <- e.SendCommand("first") }()
-	select {
-	case <-conn.deadlines:
-	case <-time.After(time.Second):
-		t.Fatal("first command did not start writing")
-	}
-	go func() { completed <- e.SendCommand("second") }()
-	select {
-	case <-conn.deadlines:
-		t.Error("queued command changed the active writer's deadline")
-	case <-time.After(50 * time.Millisecond):
-	}
-	for i := 0; i < 2; i++ {
-		select {
-		case err := <-completed:
+	synctest.Test(t, func(t *testing.T) {
+		e, _ := attachedEnvironment(t)
+		conn := &deadlineRecordingConnection{Conn: e.stream.Conn, deadlines: make(chan time.Time, 2)}
+		e.stream.Conn = conn
+		done := make(chan error, 2)
+		start := time.Now()
+		go func() { done <- e.SendCommand(rand.Text()) }()
+		require.Equal(t, start.Add(commandWriteTimeout), <-conn.deadlines)
+		delay := commandWriteTimeout / 2
+		time.Sleep(delay)
+		go func() { done <- e.SendCommand(rand.Text()) }()
+		synctest.Wait()
+		require.Empty(t, conn.deadlines, "queued command changed the active writer's deadline")
+		for _, want := range []time.Duration{commandWriteTimeout, delay + commandWriteTimeout} {
 			var timeout net.Error
-			if !errors.As(err, &timeout) || !timeout.Timeout() {
-				t.Errorf("expected bounded command timeout, got %v", err)
-			}
-		case <-time.After(time.Second):
-			t.Fatal("concurrent command did not finish within its timeout")
+			require.ErrorAs(t, <-done, &timeout)
+			require.True(t, timeout.Timeout())
+			require.Equal(t, want, time.Since(start))
 		}
-	}
+	})
 }
 
 func TestCommandTimeoutIncludesWaitingForAnotherWriter(t *testing.T) {
-	previous := commandWriteTimeout
-	commandWriteTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { commandWriteTimeout = previous })
-	e, _ := attachedEnvironment(t)
-	e.commandWriteGate = make(chan struct{}, 1)
-	e.commandWriteGate <- struct{}{}
-	completed := make(chan error, 1)
-	go func() { completed <- e.SendCommand("queued") }()
-	select {
-	case err := <-completed:
+	synctest.Test(t, func(t *testing.T) {
+		e, _ := attachedEnvironment(t)
+		e.commandWriteGate = make(chan struct{}, 1)
+		e.commandWriteGate <- struct{}{}
+		start := time.Now()
 		var timeout net.Error
-		if !errors.As(err, &timeout) || !timeout.Timeout() {
-			t.Fatalf("expected queued command timeout, got %v", err)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("queued command outlived its timeout")
-	}
+		require.ErrorAs(t, e.SendCommand(rand.Text()), &timeout)
+		require.True(t, timeout.Timeout())
+		require.Equal(t, commandWriteTimeout, time.Since(start))
+	})
 }

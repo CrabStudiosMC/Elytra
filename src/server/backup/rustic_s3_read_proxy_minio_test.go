@@ -15,62 +15,24 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 	"github.com/minio/minio-go/v7/pkg/signer"
 	"github.com/stretchr/testify/require"
-
-	elytraconfig "github.com/pyrohost/elytra/src/config"
 )
 
 // This opt-in test exercises the actual pinned Rustic binary against an
 // isolated S3-compatible bucket, including reopening an existing repository.
 func TestS3RepositoryReadEndpointMinIOLifecycle(t *testing.T) {
-	endpoint := os.Getenv("ELYTRA_TEST_S3_ENDPOINT")
-	if endpoint == "" {
-		t.Skip("ELYTRA_TEST_S3_ENDPOINT is not set")
-	}
-	base := t.TempDir()
-	nodeConfig := &elytraconfig.Configuration{
-		AuthenticationToken: "isolated-read-endpoint-test-token",
-		System:              elytraconfig.SystemConfiguration{TmpDirectory: filepath.Join(base, "tmp")},
-	}
-	nodeConfig.System.Backups.Rustic.Local.RepositoryPath = filepath.Join(base, "local-repos")
-	elytraconfig.Set(nodeConfig)
-	s3 := &S3Config{
-		Bucket:          requireS3TestEnv(t, "ELYTRA_TEST_S3_BUCKET"),
-		Region:          "us-east-1",
-		Endpoint:        endpoint,
-		AccessKeyID:     requireS3TestEnv(t, "ELYTRA_TEST_S3_ACCESS_KEY"),
-		SecretAccessKey: requireS3TestEnv(t, "ELYTRA_TEST_S3_SECRET_KEY"),
-		ForcePathStyle:  true,
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	f := newS3Fixture(t)
+	cfg := f.cfg
+	s3 := cfg.S3Config
+	endpoint := s3.Endpoint
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Minute)
 	defer cancel()
-	client, err := newRepositoryPurgeClient(s3)
-	require.NoError(t, err)
-	serverID := uuid.NewString()
-	root := "read-endpoint-integration/" + serverID
-	legacyRoot := "rustic-repos/" + serverID
-	t.Cleanup(func() {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cleanupCancel()
-		for _, prefix := range []string{root, legacyRoot} {
-			require.NoError(t, purgeExactS3Prefix(cleanupCtx, client, s3.Bucket, prefix))
-		}
-	})
-	source := filepath.Join(base, "source")
-	require.NoError(t, os.MkdirAll(source, 0o700))
+	source := t.TempDir()
 	proof := make([]byte, 256*1024)
-	_, err = rand.Read(proof)
+	_, err := rand.Read(proof)
 	require.NoError(t, err)
-	require.NoError(t, os.WriteFile(filepath.Join(source, "proof.bin"), proof, 0o600))
-	cfg := Config{
-		ServerUUID: serverID,
-		Password:   "read-endpoint-integration-password",
-		BackupType: "s3",
-		LocalPath:  s3.Bucket + "/" + root,
-		S3Config:   s3,
-	}
+	require.NoError(t, os.WriteFile(filepath.Join(source, "proof.bin"), proof, 0600))
 	initial := createS3TestSnapshot(t, ctx, cfg, source)
 
 	// Model the deployed bucket-scoped Worker: only object GET/HEAD, no
@@ -135,21 +97,16 @@ func TestS3RepositoryReadEndpointMinIOLifecycle(t *testing.T) {
 	routedCfg := cfg
 	routedCfg.S3Config = &routedS3
 	require.NoError(t, os.RemoveAll(getCacheDir()), "force remote object reads")
-	repository, err := NewS3Repository(routedCfg)
-	require.NoError(t, err)
-	defer repository.Close()
+	repository := openTestS3(t, routedCfg)
 	require.NotNil(t, repository.readProxy)
 	snapshots, err := repository.ListSnapshots(ctx, nil)
 	require.NoError(t, err)
 	require.Len(t, snapshots, 1)
 	require.Equal(t, initial.ID, snapshots[0].ID)
-	require.Equal(t, root, repository.repositoryRoot())
-	restore := filepath.Join(base, "restore")
-	require.NoError(t, os.MkdirAll(restore, 0o700))
+	require.Equal(t, f.root, repository.repositoryRoot())
+	restore := t.TempDir()
 	require.NoError(t, repository.RestoreSnapshot(ctx, initial.ID, restore, source))
-	restored, err := os.ReadFile(filepath.Join(restore, "proof.bin"))
-	require.NoError(t, err)
-	require.Equal(t, proof, restored)
+	checkProofFile(t, restore, "proof.bin", proof)
 	result, err := repository.Check(ctx, CheckOptions{ReadDataSubsetPercent: 100})
 	require.NoError(t, err)
 	require.NotNil(t, result)
@@ -159,11 +116,7 @@ func TestS3RepositoryReadEndpointMinIOLifecycle(t *testing.T) {
 
 	secondProof := append(append([]byte(nil), proof...), []byte("second snapshot through split endpoint")...)
 	require.NoError(t, os.WriteFile(filepath.Join(source, "proof.bin"), secondProof, 0o600))
-	appended, err := repository.CreateSnapshot(ctx, source, map[string]string{
-		"server_uuid": serverID,
-		"backup_uuid": uuid.NewString(),
-		"type":        "server_backup",
-	}, "")
+	appended, err := repository.CreateSnapshot(ctx, source, snapshotTags(cfg.ServerUUID), "")
 	require.NoError(t, err, "writes must still reach signed origin S3")
 	require.NoError(t, repository.DeleteSnapshot(ctx, initial.ID))
 	require.NoError(t, repository.Prune(ctx), "prune reads and native S3 cleanup must coexist")
@@ -173,44 +126,29 @@ func TestS3RepositoryReadEndpointMinIOLifecycle(t *testing.T) {
 	require.Equal(t, appended.ID, snapshots[0].ID)
 	localEndpoint := repository.readProxy.endpoint
 	require.NoError(t, repository.Close())
-	closedResponse, closedErr := http.Get(localEndpoint + "/" + s3.Bucket + "/" + root + "/config")
+	closedResponse, closedErr := http.Get(localEndpoint + "/" + s3.Bucket + "/" + f.root + "/config")
 	if closedResponse != nil {
 		closedResponse.Body.Close()
 	}
 	require.Error(t, closedErr, "repository Close must stop its loopback listener")
 
-	// A Worker that sends valid headers but always truncates pack bodies must
-	// not trap Rustic in repeated failed downloads. Real Rustic retries must
-	// recover through origin reads, with no useful local pack/index cache.
-	require.NoError(t, os.RemoveAll(getCacheDir()))
+	// Force both fallback paths through S3, bypassing cached pack data.
+	restoreFromOrigin := func() *S3Repository {
+		t.Helper()
+		require.NoError(t, os.RemoveAll(getCacheDir()))
+		repo := openTestS3(t, routedCfg)
+		target := t.TempDir()
+		require.NoError(t, repo.RestoreSnapshot(ctx, appended.ID, target, source))
+		checkProofFile(t, target, "proof.bin", secondProof)
+		return repo
+	}
 	truncateWorker.Store(true)
-	streamFallback, err := NewS3Repository(routedCfg)
-	require.NoError(t, err)
-	defer streamFallback.Close()
-	streamRestore := filepath.Join(base, "stream-fallback-restore")
-	require.NoError(t, os.MkdirAll(streamRestore, 0o700))
-	require.NoError(t, streamFallback.RestoreSnapshot(ctx, appended.ID, streamRestore, source))
-	restored, err = os.ReadFile(filepath.Join(streamRestore, "proof.bin"))
-	require.NoError(t, err)
-	require.Equal(t, secondProof, restored, "complete pack data must come from origin after the Worker stream fails")
-	require.Positive(t, truncatedWorkerCalls.Load(), "restore must exercise an interrupted Worker pack response")
-	require.NoError(t, streamFallback.Close())
+	require.NoError(t, restoreFromOrigin().Close())
+	require.Positive(t, truncatedWorkerCalls.Load())
 	truncateWorker.Store(false)
-
-	// Reopen with a failed Worker and no useful cache, proving the same
-	// repository is restored through the automatically signed origin path.
-	require.NoError(t, os.RemoveAll(getCacheDir()))
 	failWorker.Store(true)
 	attemptsBeforeFallback := workerCalls.Load()
-	fallback, err := NewS3Repository(routedCfg)
-	require.NoError(t, err)
-	defer fallback.Close()
-	fallbackRestore := filepath.Join(base, "fallback-restore")
-	require.NoError(t, os.MkdirAll(fallbackRestore, 0o700))
-	require.NoError(t, fallback.RestoreSnapshot(ctx, appended.ID, fallbackRestore, source))
-	restored, err = os.ReadFile(filepath.Join(fallbackRestore, "proof.bin"))
-	require.NoError(t, err)
-	require.Equal(t, secondProof, restored)
+	fallback := restoreFromOrigin()
 	require.Greater(t, workerCalls.Load(), attemptsBeforeFallback)
 	require.Equal(t, endpoint, s3.Endpoint)
 	require.Equal(t, endpoint, routedS3.Endpoint, "routing must not replace the authoritative origin endpoint")
@@ -221,6 +159,6 @@ func TestS3RepositoryReadEndpointMinIOLifecycle(t *testing.T) {
 	readsBeforeDestroy := workerCalls.Load()
 	require.NoError(t, fallback.Destroy(ctx))
 	require.Equal(t, readsBeforeDestroy, workerCalls.Load(), "native destruction must use origin directly")
-	require.NoError(t, verifyExactS3PrefixEmpty(ctx, client, s3.Bucket, root))
-	require.NoError(t, verifyExactS3PrefixEmpty(ctx, client, s3.Bucket, legacyRoot))
+	require.NoError(t, verifyExactS3PrefixEmpty(ctx, f.client, s3.Bucket, f.root))
+	require.NoError(t, verifyExactS3PrefixEmpty(ctx, f.client, s3.Bucket, f.legacy))
 }

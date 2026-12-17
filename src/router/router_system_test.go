@@ -1,7 +1,10 @@
 package router
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +15,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v2"
 
 	"github.com/pyrohost/elytra/src/config"
@@ -20,88 +25,72 @@ import (
 	"github.com/pyrohost/elytra/src/server"
 )
 
-func TestPostUpdateConfigurationRotatesCredentials(t *testing.T) {
+func newRouterConfig(t *testing.T) *config.Configuration {
+	t.Helper()
 	t.Setenv("ELYTRA_TOKEN_ID", "")
 	t.Setenv("ELYTRA_TOKEN", "")
+	root := t.TempDir()
+	cfg, err := config.NewAtPath(filepath.Join(root, "config.yml"))
+	require.NoError(t, err)
+	cfg.AuthenticationTokenId = uuid.NewString()
+	cfg.AuthenticationToken = uuid.NewString()
+	cfg.PanelLocation = "http://panel.test"
+	cfg.System.RootDirectory = root
+	cfg.System.Data = t.TempDir()
+	cfg.System.User.Uid, cfg.System.User.Gid = os.Getuid(), os.Getgid()
+	require.NoError(t, cfg.ResolveToken(false))
+	return cfg
+}
 
-	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.AuthenticationTokenId = "old-id"
-	cfg.AuthenticationToken = "old-token"
-	if err := cfg.ResolveToken(false); err != nil {
-		t.Fatal(err)
-	}
+func newRouterServer(t *testing.T, cfg *config.Configuration, diskLimit int64) (*server.Manager, *server.Server) {
+	t.Helper()
 	config.Set(cfg)
+	settings, err := json.Marshal(gin.H{"uuid": uuid.NewString(), "build": gin.H{"disk_space": diskLimit}})
+	require.NoError(t, err)
+	manager := server.NewEmptyManager(nil)
+	s, err := manager.InitServer(remote.ServerConfigurationResponse{Settings: settings, ProcessConfiguration: &remote.ProcessConfiguration{}})
+	require.NoError(t, err)
+	t.Cleanup(func() { s.CtxCancel(); _ = s.Filesystem().UnixFS().Close() })
+	manager.Add(s)
+	return manager, s
+}
 
-	credentials := make(chan [2]string, 1)
-	manager := server.NewEmptyManager(configurationTestRemoteClient{credentials: credentials})
+func sendRequest(handler http.Handler, req *http.Request) *httptest.ResponseRecorder {
 	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
-	c.Set("manager", manager)
-	c.Request = httptest.NewRequest("POST", "/api/update", strings.NewReader(`{"token_id":"new-id","token":"new-token"}`))
-	c.Request.Header.Set("Content-Type", "application/json")
+	handler.ServeHTTP(recorder, req)
+	return recorder
+}
 
-	postUpdateConfiguration(c)
+func panelRequest(handler http.Handler, method, path string, body io.Reader) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, path, body)
+	req.Header.Set("Authorization", "Bearer "+config.Get().Token.Token)
+	req.Header.Set("Content-Type", "application/json")
+	return sendRequest(handler, req)
+}
 
-	if recorder.Code != 200 {
-		t.Fatalf("expected successful update, got status %d", recorder.Code)
-	}
-	updated := config.Get()
-	if updated.Token.ID != "new-id" || updated.Token.Token != "new-token" {
-		t.Fatalf("unexpected resolved credentials: %#v", updated.Token)
-	}
-	select {
-	case got := <-credentials:
-		if got != [2]string{"new-id", "new-token"} {
-			t.Fatalf("unexpected client credentials: %#v", got)
-		}
-	default:
-		t.Fatal("expected client credentials to be rotated")
+func TestPostCreateServerRejectsExistingOrReservedServer(t *testing.T) {
+	manager, s := newRouterServer(t, newRouterConfig(t), 0)
+	reserved := uuid.NewString()
+	release, ok := manager.ReserveServerID(reserved)
+	require.True(t, ok)
+	defer release()
+	router := Configure(manager, nil, nil)
+	for _, id := range []string{s.ID(), reserved} {
+		res := panelRequest(router, http.MethodPost, "/api/servers", strings.NewReader(`{"uuid":"`+id+`"}`))
+		require.Equal(t, http.StatusConflict, res.Code)
+		require.Equal(t, 1, manager.Len())
 	}
 }
 
-func TestPostCreateServerRejectsExistingServer(t *testing.T) {
-	const uuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-	s, err := server.New(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	settings, _ := json.Marshal(map[string]string{"uuid": uuid})
-	if err := s.SyncWithConfiguration(remote.ServerConfigurationResponse{Settings: settings, ProcessConfiguration: &remote.ProcessConfiguration{}}); err != nil {
-		t.Fatal(err)
-	}
-	manager := server.NewEmptyManager(configurationTestRemoteClient{})
-	manager.Add(s)
-
-	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
-	c.Set("manager", manager)
-	c.Request = httptest.NewRequest("POST", "/api/servers", strings.NewReader(`{"uuid":"`+uuid+`"}`))
-	c.Request.Header.Set("Content-Type", "application/json")
-
-	postCreateServer(c)
-
-	if recorder.Code != http.StatusConflict {
-		t.Fatalf("expected a conflict, got status %d", recorder.Code)
-	}
-	if manager.Len() != 1 {
-		t.Fatalf("expected one server, got %d", manager.Len())
-	}
+func configurationRouter(client remote.Client) *gin.Engine {
+	engine := gin.New()
+	engine.Use(middleware.CaptureErrors(), middleware.AttachServerManager(server.NewEmptyManager(client)))
+	engine.POST("/api/update", postUpdateConfiguration)
+	return engine
 }
 
 func TestPostUpdateConfigurationOnlyAppliesPanelValues(t *testing.T) {
-	t.Setenv("ELYTRA_TOKEN_ID", "")
-	t.Setenv("ELYTRA_TOKEN", "")
-
-	p := filepath.Join(t.TempDir(), "config.yml")
-	cfg, err := config.NewAtPath(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.AuthenticationTokenId = "old-id"
-	cfg.AuthenticationToken = "old-token"
+	cfg := newRouterConfig(t)
 	cfg.System.Username = "pyrodactyl"
 	cfg.Api.Ssl.CertificateFile = "/custom/cert.pem"
 	cfg.Api.Ssl.KeyFile = "/custom/key.pem"
@@ -111,11 +100,8 @@ func TestPostUpdateConfigurationOnlyAppliesPanelValues(t *testing.T) {
 	cfg.RestrictTransferDestinations = true
 	cfg.System.User.Uid = 988
 	cfg.System.User.Gid = 988
-	if err := cfg.ResolveToken(false); err != nil {
-		t.Fatal(err)
-	}
-	config.Set(cfg)
 
+	config.Set(cfg)
 	// Everything the Panel sends, plus values that only the node operator may set.
 	body := `{
 		"debug": true,
@@ -166,36 +152,22 @@ func TestPostUpdateConfigurationOnlyAppliesPanelValues(t *testing.T) {
 	expected.Api.UploadLimit = 250
 	expected.System.Sftp.Port = 2023
 	want, err := yaml.Marshal(expected)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 
-	manager := server.NewEmptyManager(configurationTestRemoteClient{credentials: make(chan [2]string, 1)})
-	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
-	c.Set("manager", manager)
-	c.Request = httptest.NewRequest("POST", "/api/update", strings.NewReader(body))
-	c.Request.Header.Set("Content-Type", "application/json")
+	credentials := make(chan [2]string, 1)
+	router := configurationRouter(configurationTestRemoteClient{credentials: credentials})
+	res := panelRequest(router, http.MethodPost, "/api/update", strings.NewReader(body))
+	require.Equal(t, http.StatusOK, res.Code)
+	require.Equal(t, config.Token{ID: "new-id", Token: "new-token"}, config.Get().Token)
+	require.Len(t, credentials, 1)
+	require.Equal(t, [2]string{"new-id", "new-token"}, <-credentials)
 
-	postUpdateConfiguration(c)
-
-	if recorder.Code != 200 {
-		t.Fatalf("expected successful update, got status %d", recorder.Code)
-	}
 	got, err := yaml.Marshal(config.Get())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != string(want) {
-		t.Fatalf("unexpected configuration after update:\n%s\nexpected:\n%s", got, want)
-	}
-	onDisk, err := os.ReadFile(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(onDisk) != string(want) {
-		t.Fatalf("unexpected configuration written to disk:\n%s", onDisk)
-	}
+	require.NoError(t, err)
+	require.Equal(t, string(want), string(got))
+	onDisk, err := os.ReadFile(filepath.Join(cfg.System.RootDirectory, "config.yml"))
+	require.NoError(t, err)
+	require.Equal(t, string(want), string(onDisk))
 }
 
 // Embed the client contract so these tests exercise only credential rotation.
@@ -210,62 +182,19 @@ func (c configurationTestRemoteClient) SetCredentials(id, token string) {
 	}
 }
 
-func TestPostCreateServerRejectsReservedIdentifier(t *testing.T) {
-	const id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-	manager := server.NewEmptyManager(configurationTestRemoteClient{})
-	release, acquired := manager.ReserveServerID(id)
-	if !acquired {
-		t.Fatal("failed to reserve identifier")
-	}
-	defer release()
-	recorder := httptest.NewRecorder()
-	c, _ := gin.CreateTestContext(recorder)
-	c.Set("manager", manager)
-	c.Request = httptest.NewRequest(http.MethodPost, "/api/servers", strings.NewReader(`{"uuid":"`+id+`"}`))
-	c.Request.Header.Set("Content-Type", "application/json")
-	postCreateServer(c)
-	if recorder.Code != http.StatusConflict {
-		t.Fatalf("expected conflict before filesystem initialisation, got %d", recorder.Code)
-	}
-	if manager.Len() != 0 {
-		t.Fatal("a reserved server identifier was registered")
-	}
-}
-
 func TestPostUpdateConfigurationRejectsRemoteTokenIndirection(t *testing.T) {
-	t.Setenv("ELYTRA_TOKEN_ID", "")
-	t.Setenv("ELYTRA_TOKEN", "")
 	for _, token := range []string{"$HOME", "file:///etc/hostname", ""} {
 		t.Run(token, func(t *testing.T) {
-			p := filepath.Join(t.TempDir(), "config.yml")
-			cfg, err := config.NewAtPath(p)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg.AuthenticationTokenId = "old-id"
-			cfg.AuthenticationToken = "old-token"
-			if err := cfg.ResolveToken(false); err != nil {
-				t.Fatal(err)
-			}
+			cfg := newRouterConfig(t)
+			before := cfg.Token
 			config.Set(cfg)
-			manager := server.NewEmptyManager(configurationTestRemoteClient{})
-			recorder := httptest.NewRecorder()
-			engine := gin.New()
-			engine.Use(middleware.CaptureErrors(), middleware.AttachServerManager(manager))
-			engine.POST("/api/update", postUpdateConfiguration)
-			body, _ := json.Marshal(map[string]string{"token_id": "new-id", "token": token})
-			request := httptest.NewRequest(http.MethodPost, "/api/update", strings.NewReader(string(body)))
-			request.Header.Set("Content-Type", "application/json")
-			engine.ServeHTTP(recorder, request)
-			if recorder.Code < 400 {
-				t.Fatalf("invalid token update accepted: %d", recorder.Code)
-			}
-			if got := config.Get().Token; got.ID != "old-id" || got.Token != "old-token" {
-				t.Fatalf("credentials changed on rejected update: %+v", got)
-			}
-			if _, err := os.Stat(p); !os.IsNotExist(err) {
-				t.Fatalf("rejected configuration written to disk: %v", err)
-			}
+			router := configurationRouter(configurationTestRemoteClient{})
+			data, err := json.Marshal(gin.H{"token_id": uuid.NewString(), "token": token})
+			require.NoError(t, err)
+			res := panelRequest(router, http.MethodPost, "/api/update", bytes.NewReader(data))
+			require.GreaterOrEqual(t, res.Code, 400)
+			require.Equal(t, before, config.Get().Token)
+			require.NoFileExists(t, filepath.Join(cfg.System.RootDirectory, "config.yml"))
 		})
 	}
 }
@@ -289,33 +218,17 @@ func (c *configurationRotationBarrierClient) SetCredentials(id, token string) {
 }
 
 func TestPostUpdateConfigurationConcurrentRotationsStayConsistent(t *testing.T) {
-	t.Setenv("ELYTRA_TOKEN_ID", "")
-	t.Setenv("ELYTRA_TOKEN", "")
-	p := filepath.Join(t.TempDir(), "config.yml")
-	cfg, err := config.NewAtPath(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.AuthenticationTokenId = "old-id"
-	cfg.AuthenticationToken = "old-token"
-	if err := cfg.ResolveToken(false); err != nil {
-		t.Fatal(err)
-	}
+	cfg := newRouterConfig(t)
 	config.Set(cfg)
 	client := &configurationRotationBarrierClient{entered: make(chan struct{}), resume: make(chan struct{})}
 	var resumeOnce sync.Once
 	resume := func() { resumeOnce.Do(func() { close(client.resume) }) }
 	defer resume()
-	manager := server.NewEmptyManager(client)
+
+	router := configurationRouter(client)
 	update := func(id, token string, done chan<- int) {
-		recorder := httptest.NewRecorder()
-		c, _ := gin.CreateTestContext(recorder)
-		c.Set("manager", manager)
-		body, _ := json.Marshal(map[string]string{"token_id": id, "token": token})
-		c.Request = httptest.NewRequest(http.MethodPost, "/api/update", strings.NewReader(string(body)))
-		c.Request.Header.Set("Content-Type", "application/json")
-		postUpdateConfiguration(c)
-		done <- recorder.Code
+		body, _ := json.Marshal(gin.H{"token_id": id, "token": token})
+		done <- panelRequest(router, http.MethodPost, "/api/update", bytes.NewReader(body)).Code
 	}
 	first := make(chan int, 1)
 	second := make(chan int, 1)
@@ -344,15 +257,66 @@ func TestPostUpdateConfigurationConcurrentRotationsStayConsistent(t *testing.T) 
 			t.Fatal("configuration update did not finish")
 		}
 	}
-	stored, err := config.Load(p)
-	if err != nil {
-		t.Fatal(err)
-	}
+	stored, err := config.Load(filepath.Join(cfg.System.RootDirectory, "config.yml"))
+	require.NoError(t, err)
 	current := config.Get().Token
 	client.mu.Lock()
 	outbound := client.credentials
 	client.mu.Unlock()
 	if current != outbound || current.ID != stored.AuthenticationTokenId || current.Token != stored.AuthenticationToken {
 		t.Fatalf("credential rotation diverged: live=%+v outbound=%+v stored=%s.%s", current, outbound, stored.AuthenticationTokenId, stored.AuthenticationToken)
+	}
+}
+
+func TestCaptureServerBackupRepositoryConfigs(t *testing.T) {
+	serverID := uuid.NewString()
+	for _, tc := range []struct {
+		name   string
+		status int
+		path   string
+	}{
+		{"missing server", 404, ""},
+		{"custom prefix", 200, "bucket/prefix/" + serverID},
+		{"implicit prefix", 200, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.URL.Query().Get("type") == "local" {
+					_, _ = io.WriteString(w, `{"backup_type":"local"}`)
+					return
+				}
+				if tc.status == 404 {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = io.WriteString(w, `{"errors":[{"code":"NotFound","status":"404","detail":"server no longer exists"}]}`)
+					return
+				}
+				_, _ = fmt.Fprintf(w, `{"backup_type":"s3","repository_password":"password","repository_path":%q,
+    "s3_credentials":{"bucket":"bucket","region":"eu-west-2","endpoint":"https://s3.example.test",
+    "read_endpoint":"https://reader.example.test","access_key_id":"key","secret_access_key":"secret",
+    "session_token":"session","force_path_style":true,"disable_ssl":true,"ca_cert_path":"/etc/elytra/s3-ca.pem"}}`, tc.path)
+			}))
+			defer panel.Close()
+			client := remote.New(panel.URL, remote.WithHttpClient(panel.Client()))
+			repos, err := captureServerBackupRepositoryConfigs(t.Context(), client, serverID)
+			if tc.status == 404 {
+				require.Error(t, err, "a missing server must abort deletion")
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, repos, 1)
+			repo := repos[0]
+			require.Equal(t, "s3", repo.Type)
+			require.Equal(t, "password", repo.Password)
+			require.Equal(t, tc.path, repo.LocalPath)
+			require.NotNil(t, repo.S3Config)
+			s3 := repo.S3Config
+			require.Equal(t, "bucket", s3.Bucket)
+			require.Equal(t, "https://reader.example.test", s3.ReadEndpoint)
+			require.Equal(t, "session", s3.SessionToken)
+			require.True(t, s3.ForcePathStyle)
+			require.True(t, s3.DisableSSL)
+			require.Equal(t, "/etc/elytra/s3-ca.pem", s3.CACertPath)
+		})
 	}
 }

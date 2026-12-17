@@ -2,54 +2,33 @@ package router
 
 import (
 	"bufio"
-	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+
 	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/server"
 )
 
-func startTimeoutTestServer(t *testing.T) string {
+func timeoutConnection(t *testing.T) (net.Conn, *atomic.Int64) {
 	t.Helper()
-	addr, _ := startTimeoutTestServerWithClosed(t)
-	return addr
-}
-
-// startTimeoutTestServerWithClosed starts the server as it is configured for
-// Elytra, with shorter timeouts, also returning the number of connections the
-// server has closed.
-func startTimeoutTestServerWithClosed(t *testing.T) (string, *atomic.Int64) {
-	t.Helper()
-	t.Setenv("ELYTRA_TOKEN_ID", "")
-	t.Setenv("ELYTRA_TOKEN", "")
-
 	prh, pit, pur := ReadHeaderTimeout, IdleTimeout, unauthenticatedTimeout
 	ReadHeaderTimeout, IdleTimeout, unauthenticatedTimeout = time.Millisecond*300, time.Millisecond*300, time.Millisecond*500
 	t.Cleanup(func() {
 		ReadHeaderTimeout, IdleTimeout, unauthenticatedTimeout = prh, pit, pur
 	})
 
-	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.AuthenticationTokenId = "test-id"
-	cfg.AuthenticationToken = "test-token"
-	if err := cfg.ResolveToken(false); err != nil {
-		t.Fatal(err)
-	}
-	config.Set(cfg)
-
+	config.Set(newRouterConfig(t))
 	manager := server.NewEmptyManager(configurationTestRemoteClient{credentials: make(chan [2]string, 1)})
 	srv := httptest.NewUnstartedServer(nil)
 	srv.Config = NewServer("", Configure(manager, nil, nil), nil)
@@ -62,48 +41,38 @@ func startTimeoutTestServerWithClosed(t *testing.T) (string, *atomic.Int64) {
 	srv.Start()
 	t.Cleanup(srv.Close)
 
-	return strings.TrimPrefix(srv.URL, "http://"), &closed
+	conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn, &closed
 }
 
-// Requests have a deadline whichever way they are routed.
-func TestSlowRequestBodiesAreTimedOutBeforeRouting(t *testing.T) {
-	requests := map[string]string{
-		"redirect": "POST /upload/file/ HTTP/1.1\r\nHost: wings\r\nContent-Length: 1000\r\n\r\n",
-		"chunked":  "POST /api/servers/ HTTP/1.1\r\nHost: wings\r\nTransfer-Encoding: chunked\r\n\r\n",
-		"options":  "OPTIONS * HTTP/1.1\r\nHost: wings\r\nContent-Length: 1000\r\n\r\n",
-	}
-	for name, head := range requests {
+func TestSlowUnauthenticatedRequestsTimeOut(t *testing.T) {
+	for name, head := range map[string]string{
+		"redirect":     "POST /upload/file/ HTTP/1.1\r\nHost: wings\r\nContent-Length: 1000\r\n\r\n",
+		"chunked":      "POST /api/servers/ HTTP/1.1\r\nHost: wings\r\nTransfer-Encoding: chunked\r\n\r\n",
+		"options":      "OPTIONS * HTTP/1.1\r\nHost: wings\r\nContent-Length: 1000\r\n\r\n",
+		"headers":      "GET /api/system HTTP/1.1\r\nHost: wings\r\nX-Slow: ",
+		"unauthorised": "POST /api/update HTTP/1.1\r\nHost: wings\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n",
+	} {
 		t.Run(name, func(t *testing.T) {
-			addr := startTimeoutTestServer(t)
-			conn, err := net.Dial("tcp", addr)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer conn.Close()
-
-			if _, err := conn.Write([]byte(head)); err != nil {
-				t.Fatal(err)
-			}
+			conn, _ := timeoutConnection(t)
+			_, err := io.WriteString(conn, head)
+			require.NoError(t, err)
 			body := strings.Repeat("a", 1000)
-			if strings.Contains(head, "chunked") {
+			if name == "chunked" {
 				body = strings.Repeat("1\r\na\r\n", 200)
 			}
-			go trickle(conn, body, time.Millisecond*50)
-			if err := waitForClose(conn, time.Second*3); err != nil {
-				t.Fatal(err)
-			}
+			go trickle(conn, body, 50*time.Millisecond)
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+			_, err = io.Copy(io.Discard, conn)
+			require.NotErrorIs(t, err, os.ErrDeadlineExceeded, "the server must close the connection")
 		})
 	}
 }
 
-// Connections whose responses are not read are closed.
 func TestSlowResponseReadsAreTimedOut(t *testing.T) {
-	addr, closed := startTimeoutTestServerWithClosed(t)
-	conn, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
+	conn, closed := timeoutConnection(t)
 	_ = conn.(*net.TCPConn).SetReadBuffer(4096)
 
 	// Enough responses to fill the socket buffers, which are never read.
@@ -116,13 +85,7 @@ func TestSlowResponseReadsAreTimedOut(t *testing.T) {
 		}
 	}()
 
-	deadline := time.Now().Add(time.Second * 5)
-	for closed.Load() == 0 {
-		if time.Now().After(deadline) {
-			t.Fatal("connection was not closed by the server")
-		}
-		time.Sleep(time.Millisecond * 50)
-	}
+	require.Eventually(t, func() bool { return closed.Load() != 0 }, 5*time.Second, 50*time.Millisecond)
 }
 
 // trickle writes the data to the connection one byte at a time.
@@ -135,73 +98,76 @@ func trickle(conn net.Conn, data string, interval time.Duration) {
 	}
 }
 
-// waitForClose reads from the connection until the server closes it, returning
-// an error if that does not happen in time.
-func waitForClose(conn net.Conn, timeout time.Duration) error {
-	_ = conn.SetReadDeadline(time.Now().Add(timeout))
-	_, err := io.Copy(io.Discard, conn)
-	if errors.Is(err, os.ErrDeadlineExceeded) {
-		return errors.New("connection was not closed by the server")
-	}
-	return nil
-}
-
-func TestSlowRequestHeadersAreTimedOut(t *testing.T) {
-	addr := startTimeoutTestServer(t)
-	conn, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	go trickle(conn, "GET /api/system HTTP/1.1\r\nHost: wings\r\nX-Slow: "+strings.Repeat("a", 1000), time.Millisecond*50)
-	if err := waitForClose(conn, time.Second*3); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestSlowUnauthenticatedRequestBodyIsTimedOut(t *testing.T) {
-	addr := startTimeoutTestServer(t)
-	conn, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
-	if _, err := conn.Write([]byte("POST /api/update HTTP/1.1\r\nHost: wings\r\nContent-Type: application/json\r\nContent-Length: 1000\r\n\r\n")); err != nil {
-		t.Fatal(err)
-	}
-	go trickle(conn, strings.Repeat(" ", 1000), time.Millisecond*50)
-	if err := waitForClose(conn, time.Second*3); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func TestSlowAuthenticatedRequestBodyIsAllowed(t *testing.T) {
-	addr := startTimeoutTestServer(t)
-	conn, err := net.Dial("tcp", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-
+	conn, _ := timeoutConnection(t)
 	body := `{"token_id":"test-id","token":"test-token"}`
-	if _, err := conn.Write([]byte("POST /api/update HTTP/1.1\r\nHost: wings\r\nAuthorization: Bearer test-token\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n")); err != nil {
-		t.Fatal(err)
-	}
-	// Takes well over the deadline for unauthenticated requests to send.
+	_, err := fmt.Fprintf(conn, "POST /api/update HTTP/1.1\r\nHost: wings\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n", config.Get().Token.Token, len(body))
+	require.NoError(t, err)
 	start := time.Now()
-	trickle(conn, body, time.Millisecond*30)
-	if time.Since(start) < unauthenticatedTimeout*2 {
-		t.Fatal("expected the body to take longer than the unauthenticated read timeout to send")
+	trickle(conn, body, 30*time.Millisecond)
+	require.GreaterOrEqual(t, time.Since(start), unauthenticatedTimeout*2)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	require.NoError(t, err)
+	defer res.Body.Close()
+	require.Equal(t, http.StatusOK, res.StatusCode)
+}
+
+func partialAbortEngine(onCleanup func()) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	engine.Use(transportAwareRecovery())
+	engine.GET("/partial", func(c *gin.Context) {
+		defer onCleanup()
+		_, _ = c.Writer.Write([]byte(strings.Repeat("x", 16*1024)))
+		c.Writer.Flush()
+		panic(http.ErrAbortHandler)
+	})
+	engine.GET("/panic", func(*gin.Context) { panic("ordinary panic") })
+	engine.GET("/ok", func(c *gin.Context) { c.String(http.StatusOK, "ok") })
+	return engine
+}
+
+func TestTransportAwareRecoveryAbortsPartialResponse(t *testing.T) {
+	for _, major := range []int{1, 2} {
+		t.Run(fmt.Sprintf("HTTP%d", major), func(t *testing.T) {
+			var cleaned atomic.Bool
+			srv := httptest.NewUnstartedServer(partialAbortEngine(func() { cleaned.Store(true) }))
+			if major == 2 {
+				srv.EnableHTTP2 = true
+				srv.StartTLS()
+			} else {
+				srv.Start()
+			}
+			defer srv.Close()
+			res, err := srv.Client().Get(srv.URL + "/partial")
+			if err == nil {
+				defer res.Body.Close()
+				require.Equal(t, major, res.ProtoMajor)
+				_, err = io.ReadAll(res.Body)
+			}
+			require.Error(t, err)
+			require.True(t, cleaned.Load())
+		})
+	}
+}
+
+func TestTransportAwareRecoveryReturns500AndKeepsServerUsable(t *testing.T) {
+	healthy := httptest.NewServer(partialAbortEngine(func() {}))
+	defer healthy.Close()
+
+	response, err := healthy.Client().Get(healthy.URL + "/panic")
+	require.NoError(t, err)
+	response.Body.Close()
+	if response.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("panic status = %d", response.StatusCode)
 	}
 
-	_ = conn.SetReadDeadline(time.Now().Add(time.Second * 3))
-	res, err := http.ReadResponse(bufio.NewReader(conn), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.StatusCode != http.StatusOK {
-		t.Fatalf("expected authenticated request to succeed, got status %d", res.StatusCode)
+	response, err = healthy.Client().Get(healthy.URL + "/ok")
+	require.NoError(t, err)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	if err != nil || string(body) != "ok" {
+		t.Fatalf("server did not recover after panic: body=%q err=%v", body, err)
 	}
 }

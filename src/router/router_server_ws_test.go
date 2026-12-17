@@ -1,18 +1,24 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gbrlsnchs/jwt/v3"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	ws "github.com/gorilla/websocket"
+	"github.com/stretchr/testify/require"
 
 	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/environment"
@@ -22,7 +28,10 @@ import (
 	"github.com/pyrohost/elytra/src/server"
 )
 
-const websocketTestServerUuid = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+var (
+	websocketTestServerUuid = uuid.NewString()
+	websocketTestUserUuid   = uuid.NewString()
+)
 
 type runningEnvironment struct {
 	environment.ProcessEnvironment
@@ -32,40 +41,28 @@ func (runningEnvironment) State() string {
 	return environment.ProcessRunningState
 }
 
-func startWebsocketTestServer(t *testing.T) string {
-	t.Helper()
-	url, _ := startWebsocketTestServerFor(t)
-	return url
+func websocketTestURL(srv *httptest.Server) string {
+	return "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/servers/" + websocketTestServerUuid + "/ws"
 }
 
-func startWebsocketTestServerFor(t *testing.T) (string, *server.Server) {
+func startWebsocketTestServer(t *testing.T, env environment.ProcessEnvironment) (string, *server.Server) {
 	t.Helper()
 	manager, s := newWebsocketTestManager(t)
+	s.Environment = env
 	srv := httptest.NewServer(Configure(manager, nil, nil))
 	t.Cleanup(srv.Close)
-	return "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/servers/" + websocketTestServerUuid + "/ws", s
+	return websocketTestURL(srv), s
 }
 
 // newWebsocketTestManager returns a manager holding a single running server.
 func newWebsocketTestManager(t *testing.T) (*server.Manager, *server.Server) {
 	t.Helper()
-	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	cfg.AuthenticationToken = "test-token"
-	cfg.PanelLocation = "http://panel.test"
-	config.Set(cfg)
-
+	config.Set(newRouterConfig(t))
 	s, err := server.New(nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	t.Cleanup(s.CtxCancel)
 	settings, _ := json.Marshal(map[string]string{"uuid": websocketTestServerUuid})
-	if err := s.SyncWithConfiguration(remote.ServerConfigurationResponse{Settings: settings, ProcessConfiguration: &remote.ProcessConfiguration{}}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, s.SyncWithConfiguration(remote.ServerConfigurationResponse{Settings: settings, ProcessConfiguration: &remote.ProcessConfiguration{}}))
 	s.Environment = runningEnvironment{}
 	manager := server.NewEmptyManager(nil)
 	manager.Add(s)
@@ -93,14 +90,12 @@ func authenticationMessage(t *testing.T, permissions ...string) websocket.Messag
 			ExpirationTime: jwt.NumericDate(now.Add(time.Minute * 10)),
 		},
 		Scoped:      tokens.Scoped{Scope: string(tokens.Websocket)},
-		UserUUID:    "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+		UserUUID:    websocketTestUserUuid,
 		ServerUUID:  websocketTestServerUuid,
 		Permissions: append([]string{websocket.PermissionConnect}, permissions...),
 	}
 	token, err := jwt.Sign(&payload, config.GetJwtAlgorithm())
-	if err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, err)
 	return websocket.Message{Event: websocket.AuthenticationEvent, Args: []string{string(token)}}
 }
 
@@ -127,110 +122,56 @@ func authenticate(t *testing.T, conn *ws.Conn) bool {
 	}
 }
 
-// A client that authenticates and disconnects straight away must not leave its
-// slot behind.
-func TestWebsocketSlotsAreReleasedWhenClosedWhileAuthenticating(t *testing.T) {
-	url, s := startWebsocketTestServerFor(t)
+func connectWebsocket(t *testing.T, url string) *ws.Conn {
+	t.Helper()
+	conn, err := dialWebsocket(t, url)
+	require.NoError(t, err)
+	return conn
+}
 
+func TestWebsocketSlotsAreReleasedWhenClosedWhileAuthenticating(t *testing.T) {
+	url, s := startWebsocketTestServer(t, runningEnvironment{})
 	msg := authenticationMessage(t)
-	for i := 0; i < 200; i++ {
-		conn, err := dialWebsocket(t, url)
-		if err != nil {
-			t.Fatalf("unexpected error opening connection %d: %v", i, err)
-		}
+	for range 200 {
+		conn := connectWebsocket(t, url)
 		_ = conn.WriteJSON(msg)
 		_ = conn.UnderlyingConn().Close()
 	}
-
-	deadline := time.Now().Add(time.Second * 5)
-	for s.Websockets().Len() > 0 {
-		if time.Now().After(deadline) {
-			t.Fatalf("expected every slot to be released, %d are still held", s.Websockets().Len())
-		}
-		time.Sleep(time.Millisecond * 50)
-	}
-
-	conn, err := dialWebsocket(t, url)
-	if err != nil {
-		t.Fatalf("expected a user to be able to connect, got %v", err)
-	}
-	if !authenticate(t, conn) {
-		t.Fatal("expected a user to be able to authenticate")
-	}
-}
-
-func TestUnauthenticatedWebsocketsDoNotUseConnectionSlots(t *testing.T) {
-	url := startWebsocketTestServer(t)
-
-	// Connections that never authenticate.
-	for i := 0; i < 30; i++ {
-		if _, err := dialWebsocket(t, url); err != nil {
-			t.Fatalf("unexpected error opening connection %d: %v", i, err)
-		}
-	}
-
-	conn, err := dialWebsocket(t, url)
-	if err != nil {
-		t.Fatalf("expected a user to be able to connect, got %v", err)
-	}
-	if !authenticate(t, conn) {
-		t.Fatal("expected a user to be able to authenticate")
-	}
+	require.Eventually(t, func() bool { return s.Websockets().Len() == 0 }, 5*time.Second, 50*time.Millisecond)
+	require.True(t, authenticate(t, connectWebsocket(t, url)))
 }
 
 func TestUnauthenticatedWebsocketsAreClosed(t *testing.T) {
 	previous := websocketAuthenticationTimeout
-	websocketAuthenticationTimeout = time.Millisecond * 300
+	websocketAuthenticationTimeout = 300 * time.Millisecond
 	t.Cleanup(func() { websocketAuthenticationTimeout = previous })
-	url := startWebsocketTestServer(t)
-
-	idle, err := dialWebsocket(t, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	authenticated, err := dialWebsocket(t, url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !authenticate(t, authenticated) {
-		t.Fatal("expected socket to authenticate")
-	}
-
-	_ = idle.SetReadDeadline(time.Now().Add(time.Second * 3))
-	if _, _, err := idle.ReadMessage(); err == nil || strings.Contains(err.Error(), "i/o timeout") {
-		t.Fatalf("expected the server to close an unauthenticated socket, got %v", err)
-	}
-
-	// The authenticated socket is not affected by the deadline.
-	time.Sleep(websocketAuthenticationTimeout * 2)
-	if !authenticate(t, authenticated) {
-		t.Fatal("expected the authenticated socket to remain open")
-	}
+	url, _ := startWebsocketTestServer(t, runningEnvironment{})
+	idle := connectWebsocket(t, url)
+	authenticated := connectWebsocket(t, url)
+	require.True(t, authenticate(t, authenticated))
+	require.NoError(t, idle.SetReadDeadline(time.Now().Add(3*time.Second)))
+	_, _, err := idle.ReadMessage()
+	require.Error(t, err)
+	require.False(t, isNetTimeout(err))
+	time.Sleep(2 * websocketAuthenticationTimeout)
+	require.True(t, authenticate(t, authenticated), "a signed-in socket should remain open")
 }
 
 func TestAuthenticatedWebsocketsAreLimited(t *testing.T) {
 	previous := maxWebsocketConnections
 	maxWebsocketConnections = 2
 	t.Cleanup(func() { maxWebsocketConnections = previous })
-	url := startWebsocketTestServer(t)
-
-	var conns []*ws.Conn
-	for i := 0; i < 3; i++ {
-		conn, err := dialWebsocket(t, url)
-		if err != nil {
-			t.Fatal(err)
-		}
-		conns = append(conns, conn)
+	url, _ := startWebsocketTestServer(t, runningEnvironment{})
+	// Connections waiting to authenticate must not use the two available slots.
+	for range 30 {
+		connectWebsocket(t, url)
 	}
-	if !authenticate(t, conns[0]) || !authenticate(t, conns[1]) {
-		t.Fatal("expected sockets within the limit to authenticate")
-	}
-	if authenticate(t, conns[2]) {
-		t.Fatal("expected socket over the limit to fail to authenticate")
-	}
-	if _, err := dialWebsocket(t, url); err == nil {
-		t.Fatal("expected new connections to be refused once the limit is reached")
-	}
+	first, second, third := connectWebsocket(t, url), connectWebsocket(t, url), connectWebsocket(t, url)
+	require.True(t, authenticate(t, first))
+	require.True(t, authenticate(t, second))
+	require.False(t, authenticate(t, third))
+	_, err := dialWebsocket(t, url)
+	require.Error(t, err)
 }
 
 // Slow commands must not retain an unbounded number of message handlers.
@@ -252,25 +193,14 @@ func (e *blockingCommandEnvironment) SendCommand(command string) error {
 }
 
 func TestWebsocketBoundsConcurrentSlowCommands(t *testing.T) {
-	manager, s := newWebsocketTestManager(t)
 	env := &blockingCommandEnvironment{started: make(chan string, maxWebsocketHandlers+16), release: make(chan struct{})}
-	s.Environment = env
-	srv := httptest.NewServer(Configure(manager, nil, nil))
-	t.Cleanup(srv.Close)
-	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/servers/" + websocketTestServerUuid + "/ws"
-	conn, err := dialWebsocket(t, url)
-	if err != nil {
-		t.Fatal(err)
-	}
+	url, _ := startWebsocketTestServer(t, env)
+	conn := connectWebsocket(t, url)
 	t.Cleanup(func() { close(env.release) })
 
 	message := authenticationMessage(t, websocket.PermissionSendCommand)
-	if err := conn.WriteJSON(message); err != nil {
-		t.Fatal(err)
-	}
-	if err := conn.WriteJSON(websocket.Message{Event: websocket.SendCommandEvent, Args: []string{"first"}}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, conn.WriteJSON(message))
+	require.NoError(t, conn.WriteJSON(websocket.Message{Event: websocket.SendCommandEvent, Args: []string{"first"}}))
 	select {
 	case command := <-env.started:
 		if command != "first" {
@@ -282,9 +212,7 @@ func TestWebsocketBoundsConcurrentSlowCommands(t *testing.T) {
 	// Stay within the global rate limit while filling the bounded handler slots.
 	for i := 0; i < maxWebsocketHandlers; i++ {
 		time.Sleep(210 * time.Millisecond)
-		if err := conn.WriteJSON(websocket.Message{Event: websocket.SendCommandEvent, Args: []string{"queued"}}); err != nil {
-			t.Fatal(err)
-		}
+		require.NoError(t, conn.WriteJSON(websocket.Message{Event: websocket.SendCommandEvent, Args: []string{"queued"}}))
 	}
 	for i := 1; i < maxWebsocketHandlers; i++ {
 		select {
@@ -325,33 +253,20 @@ func (e *stoppingEnvironment) Terminate(_ context.Context, signal string) error 
 }
 
 func TestWebsocketCanTerminateWhileGracefulStopIsPending(t *testing.T) {
-	manager, s := newWebsocketTestManager(t)
 	env := &stoppingEnvironment{
 		started: make(chan struct{}), release: make(chan struct{}), terminated: make(chan string, 1),
 	}
-	s.Environment = env
-	srv := httptest.NewServer(Configure(manager, nil, nil))
-	t.Cleanup(srv.Close)
-	url := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/servers/" + websocketTestServerUuid + "/ws"
-	conn, err := dialWebsocket(t, url)
-	if err != nil {
-		t.Fatal(err)
-	}
+	url, _ := startWebsocketTestServer(t, env)
+	conn := connectWebsocket(t, url)
 	t.Cleanup(func() { close(env.release) })
-	if err := conn.WriteJSON(authenticationMessage(t, websocket.PermissionSendPowerStop)); err != nil {
-		t.Fatal(err)
-	}
-	if err := conn.WriteJSON(websocket.Message{Event: websocket.SetStateEvent, Args: []string{"stop"}}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, conn.WriteJSON(authenticationMessage(t, websocket.PermissionSendPowerStop)))
+	require.NoError(t, conn.WriteJSON(websocket.Message{Event: websocket.SetStateEvent, Args: []string{"stop"}}))
 	select {
 	case <-env.started:
 	case <-time.After(3 * time.Second):
 		t.Fatal("graceful stop was not started")
 	}
-	if err := conn.WriteJSON(websocket.Message{Event: websocket.SetStateEvent, Args: []string{"kill"}}); err != nil {
-		t.Fatal(err)
-	}
+	require.NoError(t, conn.WriteJSON(websocket.Message{Event: websocket.SetStateEvent, Args: []string{"kill"}}))
 	select {
 	case signal := <-env.terminated:
 		if signal != "SIGKILL" {
@@ -360,4 +275,151 @@ func TestWebsocketCanTerminateWhileGracefulStopIsPending(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("termination waited behind the graceful stop")
 	}
+}
+
+// blockingConn is a connection whose writes can be made to block until it is
+// closed.
+type blockingConn struct {
+	net.Conn
+	blocked   atomic.Bool
+	closeOnce sync.Once
+	closed    chan struct{}
+}
+
+func (c *blockingConn) Write(p []byte) (int, error) {
+	if c.blocked.Load() {
+		<-c.closed
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func (c *blockingConn) Close() error {
+	c.closeOnce.Do(func() { close(c.closed) })
+	return c.Conn.Close()
+}
+
+type blockingListener struct {
+	net.Listener
+	accepted chan *blockingConn
+}
+
+func (l *blockingListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	sc := &blockingConn{Conn: conn, closed: make(chan struct{})}
+	l.accepted <- sc
+	return sc, nil
+}
+
+// syncBuffer is a bytes.Buffer that can be written to from several goroutines.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// startBlockingWebsocketServer starts the websocket test server with a listener
+// whose connections can block writes. Panics recovered by the router are written
+// to the returned buffer.
+func startBlockingWebsocketServer(t *testing.T) (string, *blockingListener, *syncBuffer) {
+	t.Helper()
+	recovered := &syncBuffer{}
+	previous := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = recovered
+	t.Cleanup(func() { gin.DefaultErrorWriter = previous })
+
+	manager, _ := newWebsocketTestManager(t)
+
+	srv := httptest.NewUnstartedServer(Configure(manager, nil, nil))
+	listener := &blockingListener{Listener: srv.Listener, accepted: make(chan *blockingConn, 4)}
+	srv.Listener = listener
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	return websocketTestURL(srv), listener, recovered
+}
+
+func isNetTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+// A socket that does not authenticate is closed once the authentication timeout
+// passes.
+func TestUnauthenticatedSocketIsClosedAfterTimeout(t *testing.T) {
+	previous := websocketAuthenticationTimeout
+	websocketAuthenticationTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { websocketAuthenticationTimeout = previous })
+
+	url, listener, _ := startBlockingWebsocketServer(t)
+	conn := connectWebsocket(t, url)
+	serverSide := <-listener.accepted
+	t.Cleanup(func() { _ = serverSide.Close() })
+
+	// Ten messages pass the per-connection limiter. Each is answered with a JWT
+	// error.
+	for i := 0; i < 10; i++ {
+		require.NoError(t, conn.WriteJSON(websocket.Message{Event: websocket.SendStatsEvent}))
+	}
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(2*time.Second)))
+	for i := 0; i < 10; i++ {
+		var m websocket.Message
+		require.NoError(t, conn.ReadJSON(&m), "reply %d", i)
+	}
+
+	// Block writes to the client, then send one more message, which is answered
+	// with a throttling notice.
+	serverSide.blocked.Store(true)
+	require.NoError(t, conn.WriteJSON(websocket.Message{Event: websocket.SendStatsEvent}))
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	_, _, err := conn.ReadMessage()
+	require.Error(t, err)
+	require.False(t, isNetTimeout(err), "expected the socket to be closed after the authentication timeout: %v", err)
+}
+
+// Only one write to a socket may be in progress at a time, including the
+// throttling notice written by the read loop.
+func TestWebsocketWritesAreSerialised(t *testing.T) {
+	previous := websocketAuthenticationTimeout
+	websocketAuthenticationTimeout = 500 * time.Millisecond
+	t.Cleanup(func() { websocketAuthenticationTimeout = previous })
+
+	url, listener, recovered := startBlockingWebsocketServer(t)
+	conn := connectWebsocket(t, url)
+	serverSide := <-listener.accepted
+	t.Cleanup(func() { _ = serverSide.Close() })
+
+	// Block the reply to the first message while it is being written.
+	serverSide.blocked.Store(true)
+	require.NoError(t, conn.WriteJSON(websocket.Message{Event: websocket.SendStatsEvent}))
+	time.Sleep(100 * time.Millisecond)
+
+	// Send more messages than the per-connection limiter allows while that write
+	// is in progress.
+	for i := 0; i < 12; i++ {
+		require.NoError(t, conn.WriteJSON(websocket.Message{Event: websocket.SendStatsEvent}))
+	}
+
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	_, _, err := conn.ReadMessage()
+	require.Error(t, err)
+	// The connection can close before a recovered panic is logged.
+	require.Never(t, func() bool {
+		return strings.Contains(recovered.String(), "concurrent write")
+	}, 500*time.Millisecond, 10*time.Millisecond, "expected writes to the socket not to overlap")
 }

@@ -3,7 +3,6 @@ package router
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -12,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,14 +25,11 @@ import (
 	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/environment"
 	"github.com/pyrohost/elytra/src/internal/database"
-	"github.com/pyrohost/elytra/src/remote"
 	"github.com/pyrohost/elytra/src/router/middleware"
 	"github.com/pyrohost/elytra/src/router/tokens"
 	"github.com/pyrohost/elytra/src/server"
 	"github.com/pyrohost/elytra/src/server/filesystem"
 )
-
-const uploadTestServerUuid = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 
 // countingBody counts the bytes a handler reads from a request body.
 type countingBody struct {
@@ -91,29 +88,10 @@ func newUploadTest(t *testing.T, uploadLimit int64, diskLimit int64) *uploadTest
 		}
 	})
 
-	cfg, err := config.NewAtPath(filepath.Join(t.TempDir(), "config.yml"))
-	require.NoError(t, err)
-	cfg.AuthenticationToken = "test-token"
-	cfg.PanelLocation = "http://panel.test"
-	cfg.System.Data = t.TempDir()
-	cfg.System.RootDirectory = t.TempDir()
-	cfg.System.User.Uid = os.Getuid()
-	cfg.System.User.Gid = os.Getgid()
+	cfg := newRouterConfig(t)
 	cfg.Api.UploadLimit = uploadLimit
-	config.Set(cfg)
+	manager, s := newRouterServer(t, cfg, diskLimit)
 	initTestDatabase(t)
-
-	settings, err := json.Marshal(map[string]any{
-		"uuid":  uploadTestServerUuid,
-		"build": map[string]any{"disk_space": diskLimit},
-	})
-	require.NoError(t, err)
-	manager := server.NewEmptyManager(nil)
-	s, err := manager.InitServer(remote.ServerConfigurationResponse{Settings: settings, ProcessConfiguration: &remote.ProcessConfiguration{}})
-	require.NoError(t, err)
-	t.Cleanup(func() { s.CtxCancel(); _ = s.Filesystem().UnixFS().Close() })
-	manager.Add(s)
-
 	read := &atomic.Int64{}
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
@@ -139,8 +117,8 @@ func (u *uploadTest) token(t *testing.T) string {
 			ExpirationTime: jwt.NumericDate(now.Add(time.Minute * 15)),
 		},
 		Scoped:     tokens.Scoped{Scope: string(tokens.FileUpload)},
-		ServerUuid: uploadTestServerUuid,
-		UserUuid:   "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+		ServerUuid: u.server.ID(),
+		UserUuid:   uuid.NewString(),
 		UniqueId:   uuid.NewString(),
 	}
 	token, err := jwt.Sign(&payload, config.GetJwtAlgorithm())
@@ -191,70 +169,102 @@ func TestUploadWritesFiles(t *testing.T) {
 	}
 }
 
-// A file over the upload limit is refused once the limit is passed.
-func TestUploadRejectsFileOverLimit(t *testing.T) {
-	u := newUploadTest(t, 1, 0)
+func (u *uploadTest) assertClean(t *testing.T) {
+	t.Helper()
+	files, err := os.ReadDir(u.temp)
+	require.NoError(t, err)
+	require.Empty(t, files)
+}
 
-	status, size := u.upload(t, map[string][]byte{"big.bin": bytes.Repeat([]byte("a"), 40<<20)})
-	if status != 0 {
-		require.Equal(t, http.StatusBadRequest, status)
+func TestUploadRejectsOversizedFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		upload, disk int64
+		size         int
+	}{
+		{"early rejection", 1, 0, 40 << 20},
+		{"upload limit", 1, 0, 2 << 20},
+		{"disk limit", 10, 1, 2 << 20},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := newUploadTest(t, tc.upload, tc.disk)
+			status, size := u.upload(t, map[string][]byte{"big.bin": bytes.Repeat([]byte("a"), tc.size)})
+			switch tc.name {
+			case "early rejection":
+				// The server may close the connection before the client finishes sending.
+				require.Contains(t, []int{0, http.StatusBadRequest}, status)
+				require.Less(t, u.read.Load(), size/2)
+			case "upload limit":
+				require.Equal(t, http.StatusBadRequest, status)
+			case "disk limit":
+				require.GreaterOrEqual(t, status, http.StatusBadRequest)
+			}
+			require.NoFileExists(t, filepath.Join(u.root, "uploads", "big.bin"))
+			u.assertClean(t)
+		})
 	}
-	require.Less(t, u.read.Load(), size/2, "read %d of %d request body bytes before refusing the file", u.read.Load(), size)
-
-	_, err := os.Stat(filepath.Join(u.root, "uploads", "big.bin"))
-	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
-// Uploads count against the server's disk limit while they are written.
-func TestUploadRespectsDiskLimit(t *testing.T) {
-	u := newUploadTest(t, 10, 1)
-
-	status, _ := u.upload(t, map[string][]byte{"big.bin": bytes.Repeat([]byte("a"), 2<<20)})
-	require.GreaterOrEqual(t, status, http.StatusBadRequest)
-
-	_, err := os.Stat(filepath.Join(u.root, "uploads", "big.bin"))
-	require.ErrorIs(t, err, os.ErrNotExist)
+func (u *uploadTest) postAsync(t *testing.T, ctx context.Context, body io.Reader, mw *multipart.Writer, response http.ResponseWriter) <-chan struct{} {
+	t.Helper()
+	request := httptest.NewRequest(http.MethodPost, "/upload/file?token="+u.token(t), body).WithContext(ctx)
+	request.Header.Set("Content-Type", mw.FormDataContentType())
+	done := make(chan struct{})
+	go func() { u.handler.ServeHTTP(response, request); close(done) }()
+	return done
 }
 
-func TestUploadStagingIsCleanedAfterRejection(t *testing.T) {
+type delayedMultipartBody struct {
+	r       io.Reader
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *delayedMultipartBody) Read(p []byte) (int, error) {
+	b.once.Do(func() {
+		close(b.started)
+		<-b.release
+	})
+	return b.r.Read(p)
+}
+
+func (*delayedMultipartBody) Close() error { return nil }
+
+func TestSignedUploadDoesNotHoldFilesystemGateWhileParsingMultipart(t *testing.T) {
 	u := newUploadTest(t, 1, 0)
-	status, _ := u.upload(t, map[string][]byte{"too-big.bin": bytes.Repeat([]byte("x"), 2<<20)})
-	require.Equal(t, http.StatusBadRequest, status)
-	files, err := os.ReadDir(u.temp)
-	require.NoError(t, err)
-	require.Empty(t, files)
-}
+	var multipartData bytes.Buffer
+	multipartWriter := multipart.NewWriter(&multipartData)
+	require.NoError(t, multipartWriter.WriteField("metadata", "parse-only"))
+	require.NoError(t, multipartWriter.Close())
+	body := &delayedMultipartBody{
+		r:       bytes.NewReader(multipartData.Bytes()),
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
 
-func TestUploadDoesNotHoldFilesystemGateWhileReadingFile(t *testing.T) {
-	u := newUploadTest(t, 1, 0)
-	reader, writer := io.Pipe()
-	defer reader.Close()
-	defer writer.Close()
-	started := make(chan struct{})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	result := make(chan error, 1)
-	go func() {
-		_, err := handleFileUpload(ctx, "cancelled.txt", u.server, reader, 1024, nil)
-		result <- err
-	}()
-	go func() {
-		_, _ = writer.Write([]byte("first chunk"))
-		close(started)
-	}()
-	<-started
-	gateContext, stop := context.WithTimeout(context.Background(), 250*time.Millisecond)
-	lease, err := u.server.AcquireExclusiveFilesystemLeaseContext(gateContext)
-	stop()
-	require.NoError(t, err)
+	recorder := httptest.NewRecorder()
+	requestDone := u.postAsync(t, t.Context(), body, multipartWriter, recorder)
+	select {
+	case <-body.started:
+	case <-time.After(time.Second):
+		t.Fatal("upload did not start")
+	}
+	// Multipart parsing is blocked on the request body, but it has not touched
+	// the live server root. Restore/deletion must therefore acquire immediately.
+	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	exclusive, err := u.server.AcquireExclusiveFilesystemLeaseContext(ctx)
 	cancel()
-	require.NoError(t, writer.Close())
-	require.ErrorIs(t, <-result, context.Canceled)
-	lease.Release()
-	require.NoFileExists(t, filepath.Join(u.root, "cancelled.txt"))
-	files, err := os.ReadDir(u.temp)
 	require.NoError(t, err)
-	require.Empty(t, files)
+
+	close(body.release)
+	select {
+	case <-requestDone:
+	case <-time.After(time.Second):
+		t.Fatal("multipart request did not finish parsing")
+	}
+	exclusive.Release()
+	require.Equal(t, http.StatusBadRequest, recorder.Code)
 }
 
 func TestUploadAdmissionCancellationDoesNotReadBody(t *testing.T) {
@@ -286,11 +296,11 @@ func TestUploadBoundsIgnoredPartsAndHeaders(t *testing.T) {
 			mw := multipart.NewWriter(&body)
 			switch kind {
 			case "field":
-				require.NoError(t, mw.WriteField("metadata", string(bytes.Repeat([]byte("x"), 40<<20))))
+				require.NoError(t, mw.WriteField("metadata", strings.Repeat("x", 40<<20)))
 			case "header":
 				part, err := mw.CreatePart(textproto.MIMEHeader{
 					"Content-Disposition": {`form-data; name="files"; filename="x.txt"`},
-					"X-Large-Header":      {string(bytes.Repeat([]byte("x"), 11<<20))},
+					"X-Large-Header":      {strings.Repeat("x", 11<<20)},
 				})
 				require.NoError(t, err)
 				_, err = part.Write(bytes.Repeat([]byte("x"), 40<<20))
@@ -312,9 +322,7 @@ func TestUploadBoundsIgnoredPartsAndHeaders(t *testing.T) {
 			if kind != "part-count" {
 				require.Less(t, reads.Load(), int64(size/2))
 			}
-			files, err := os.ReadDir(u.temp)
-			require.NoError(t, err)
-			require.Empty(t, files)
+			u.assertClean(t)
 		})
 	}
 }
@@ -325,9 +333,7 @@ func TestUploadRechecksDiskQuotaBeforeCommittingStagedFile(t *testing.T) {
 	_, err := handleFileUpload(context.Background(), "quota.bin", u.server, bytes.NewReader(payload), int64(len(payload)), nil)
 	require.True(t, filesystem.IsErrorCode(err, filesystem.ErrCodeDiskSpace), "got %v", err)
 	require.NoFileExists(t, filepath.Join(u.root, "quota.bin"))
-	files, err := os.ReadDir(u.temp)
-	require.NoError(t, err)
-	require.Empty(t, files)
+	u.assertClean(t)
 }
 
 func TestUploadCancellationUnblocksStalledBodyAndReleasesStaging(t *testing.T) {
@@ -344,14 +350,8 @@ func TestUploadCancellationUnblocksStalledBodyAndReleasesStaging(t *testing.T) {
 	defer writer.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	request := httptest.NewRequest(http.MethodPost, "/upload/file?token="+u.token(t), reader).WithContext(ctx)
-	request.Header.Set("Content-Type", mw.FormDataContentType())
 	response := httptest.NewRecorder()
-	done := make(chan struct{})
-	go func() {
-		u.handler.ServeHTTP(response, request)
-		close(done)
-	}()
+	done := u.postAsync(t, ctx, reader, mw, response)
 	_, err = writer.Write(prefix.Bytes())
 	require.NoError(t, err)
 
@@ -368,9 +368,7 @@ func TestUploadCancellationUnblocksStalledBodyAndReleasesStaging(t *testing.T) {
 	}
 	require.Empty(t, uploadSlots)
 	require.NoFileExists(t, filepath.Join(u.root, "cancelled.txt"))
-	files, err := os.ReadDir(u.temp)
-	require.NoError(t, err)
-	require.Empty(t, files)
+	u.assertClean(t)
 }
 
 func TestUploadTooLargePreservesExistingFile(t *testing.T) {
@@ -422,14 +420,8 @@ func TestUploadRejectsFilesystemGenerationChange(t *testing.T) {
 			defer writer.Close()
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			request := httptest.NewRequest(http.MethodPost, "/upload/file?token="+u.token(t), reader).WithContext(ctx)
-			request.Header.Set("Content-Type", mw.FormDataContentType())
 			response := httptest.NewRecorder()
-			done := make(chan struct{})
-			go func() {
-				u.handler.ServeHTTP(response, request)
-				close(done)
-			}()
+			done := u.postAsync(t, ctx, reader, mw, response)
 			_, err = writer.Write(prefix)
 			require.NoError(t, err)
 			require.Eventually(t, func() bool {
@@ -482,47 +474,55 @@ func (w *uploadDeadlineWriter) SetReadDeadline(deadline time.Time) error {
 	return nil
 }
 
-func TestUploadClearsNetworkDeadlineWhileWaitingForFilesystem(t *testing.T) {
-	u := newUploadTest(t, 1, 0)
-	lease, err := u.server.AcquireExclusiveFilesystemLease()
-	require.NoError(t, err)
-	defer lease.Release()
-	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
-	part, err := mw.CreateFormFile("files", "file.txt")
-	require.NoError(t, err)
-	_, err = part.Write([]byte("hello"))
-	require.NoError(t, err)
-	require.NoError(t, mw.Close())
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	request := httptest.NewRequest(http.MethodPost, "/upload/file?token="+u.token(t), &body).WithContext(ctx)
-	request.Header.Set("Content-Type", mw.FormDataContentType())
-	response := &uploadDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
-	done := make(chan struct{})
-	go func() {
-		u.handler.ServeHTTP(response, request)
-		close(done)
-	}()
-	require.Eventually(t, func() bool {
-		files, err := os.ReadDir(u.temp)
-		if err != nil || len(files) != 1 {
-			return false
-		}
-		st, err := files[0].Info()
-		return err == nil && st.Size() == 5
-	}, time.Second, time.Millisecond)
-	response.mu.Lock()
-	deadline := response.deadline
-	response.mu.Unlock()
-	require.True(t, deadline.IsZero(), "network deadline remains armed while the server is waiting for its filesystem")
-	lease.Release()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("upload did not complete after releasing filesystem lease")
+func TestStagedUploadWaitingForFilesystem(t *testing.T) {
+	for _, outcome := range []string{"resume", "cancel"} {
+		t.Run(outcome, func(t *testing.T) {
+			u := newUploadTest(t, 1, 0)
+			lease, err := u.server.AcquireExclusiveFilesystemLease()
+			require.NoError(t, err)
+			defer lease.Release()
+			var body bytes.Buffer
+			mw := multipart.NewWriter(&body)
+			part, err := mw.CreateFormFile("files", "file.txt")
+			require.NoError(t, err)
+			_, err = part.Write([]byte("hello"))
+			require.NoError(t, err)
+			require.NoError(t, mw.Close())
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			response := &uploadDeadlineWriter{ResponseRecorder: httptest.NewRecorder()}
+			done := u.postAsync(t, ctx, &body, mw, response)
+			require.Eventually(t, func() bool {
+				files, err := os.ReadDir(u.temp)
+				if err != nil || len(files) != 1 {
+					return false
+				}
+				st, err := files[0].Info()
+				return err == nil && st.Size() == 5
+			}, time.Second, time.Millisecond)
+			response.mu.Lock()
+			deadline := response.deadline
+			response.mu.Unlock()
+			require.True(t, deadline.IsZero(), "network deadline remains armed while the server is waiting for its filesystem")
+			if outcome == "cancel" {
+				cancel()
+			} else {
+				lease.Release()
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("staged upload did not finish")
+			}
+			u.assertClean(t)
+			if outcome == "cancel" {
+				require.NoFileExists(t, filepath.Join(u.root, "file.txt"))
+			} else {
+				require.Equal(t, http.StatusOK, response.Code)
+				require.FileExists(t, filepath.Join(u.root, "file.txt"))
+			}
+		})
 	}
-	require.Equal(t, http.StatusOK, response.Code)
 }
 
 func TestUploadWaitsForStagingCapacity(t *testing.T) {
@@ -545,14 +545,8 @@ func TestUploadWaitsForStagingCapacity(t *testing.T) {
 	require.NoError(t, mw.Close())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	request := httptest.NewRequest(http.MethodPost, "/upload/file?token="+u.token(t), &body).WithContext(ctx)
-	request.Header.Set("Content-Type", mw.FormDataContentType())
 	response := httptest.NewRecorder()
-	done := make(chan struct{})
-	go func() {
-		u.handler.ServeHTTP(response, request)
-		close(done)
-	}()
+	done := u.postAsync(t, ctx, &body, mw, response)
 	select {
 	case <-done:
 		t.Fatal("upload was refused instead of waiting for staging capacity")

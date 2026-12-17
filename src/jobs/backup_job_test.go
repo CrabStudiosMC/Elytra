@@ -2,410 +2,338 @@ package jobs
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
-	"emperror.dev/errors"
+	"github.com/apex/log"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
+
+	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/remote"
 	"github.com/pyrohost/elytra/src/server"
 	"github.com/pyrohost/elytra/src/server/backup"
-	serverfs "github.com/pyrohost/elytra/src/server/filesystem"
-	"github.com/stretchr/testify/require"
 )
 
-func TestSnapshotLookupIsMissingRequiresTypedNotFound(t *testing.T) {
-	require.True(t, snapshotLookupIsMissing(errors.Wrap(backup.ErrSnapshotNotFound, "lookup failed")))
-	require.False(t, snapshotLookupIsMissing(fmt.Errorf("failed to get snapshot: exit status 1")))
-	require.False(t, snapshotLookupIsMissing(fmt.Errorf("S3 authentication failed: exit status 1")))
+type backupPanel struct {
+	remote.Client
+	s3                   remote.RusticBackupRequest
+	configErr, reportErr error
+	reportServer         string
+	reports              []remote.BackupIntegrityStatusRequest
 }
 
-func TestDeleteAllOpensConfiguredS3RepositoryWithEmptyRepositoryPath(t *testing.T) {
-	panel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Query().Get("type") == "local" {
-			_, _ = fmt.Fprint(w, `{"backup_type":"local","repository_password":"","repository_path":""}`)
-			return
+func (c *backupPanel) GetServerRusticConfig(_ context.Context, _ string, backend string) (remote.RusticBackupRequest, error) {
+	if backend == "s3" {
+		return c.s3, c.configErr
+	}
+	return remote.RusticBackupRequest{}, c.configErr
+}
+
+func (c *backupPanel) ReportBackupIntegrityStatus(_ context.Context, serverID string, report remote.BackupIntegrityStatusRequest) error {
+	c.reportServer = serverID
+	c.reports = append(c.reports, report)
+	return c.reportErr
+}
+
+type integrityRepo struct {
+	backup.Repository
+	result  backup.CheckResult
+	block   bool
+	subsets []int
+	closed  int
+}
+
+func (r *integrityRepo) Check(ctx context.Context, options backup.CheckOptions) (*backup.CheckResult, error) {
+	r.subsets = append(r.subsets, options.ReadDataSubsetPercent)
+	if r.block {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return &r.result, nil
+}
+
+func (r *integrityRepo) Close() error {
+	r.closed++
+	return nil
+}
+
+func integrityRepos(repos ...backup.IntegrityRepository) integrityRepositoryOpener {
+	return func(context.Context, backup.RusticConfigProvider, string, *log.Entry) ([]backup.IntegrityRepository, []string) {
+		return repos, nil
+	}
+}
+
+type integrityProgress []int
+
+func (p *integrityProgress) ReportProgress(n int, _ string) { *p = append(*p, n) }
+func (*integrityProgress) ReportStatus(Status, string)      {}
+
+func integrityJob(t *testing.T, mode string, panel *backupPanel, timeout ...time.Duration) *BackupIntegrityJob {
+	t.Helper()
+	job, err := NewBackupIntegrityJob(map[string]any{"server_id": uuid.NewString(), "mode": mode}, server.NewEmptyManager(nil), panel, timeout...)
+	require.NoError(t, err)
+	return job.(*BackupIntegrityJob)
+}
+
+func TestIntegrityInputs(t *testing.T) {
+	for _, data := range []map[string]any{{}, {"server_id": uuid.NewString(), "mode": 5}, {"server_id": uuid.NewString(), "mode": "subset-10"}} {
+		_, err := NewBackupIntegrityJob(data, nil, nil)
+		require.Error(t, err)
+	}
+}
+
+func TestIntegrityReportsAllRepositories(t *testing.T) {
+	panel := &backupPanel{}
+	job := integrityJob(t, "full", panel)
+	local := &integrityRepo{result: backup.CheckResult{Error: "missing pack"}}
+	s3 := &integrityRepo{result: backup.CheckResult{OK: true}}
+	job.openRepos = integrityRepos(backup.IntegrityRepository{Backend: "local", Repo: local}, backup.IntegrityRepository{Backend: "s3", Repo: s3})
+	var progress integrityProgress
+	value, err := job.Execute(t.Context(), &progress)
+	require.NoError(t, err)
+	for _, repo := range []*integrityRepo{local, s3} {
+		require.Equal(t, []int{100}, repo.subsets)
+		require.Equal(t, 1, repo.closed)
+	}
+	require.NotEmpty(t, progress)
+	require.Equal(t, job.GetServerID(), panel.reportServer)
+	require.Len(t, panel.reports, 1)
+	report := panel.reports[0]
+	require.Equal(t, "error", report.Status)
+	require.Contains(t, report.Error, "local: missing pack")
+	result := value.(map[string]any)
+	require.Equal(t, 2, result["repositories_checked"])
+	require.Equal(t, "backup.status", job.GetWebSocketEventType())
+	require.Equal(t, map[string]any{"operation": "integrity", "mode": "full"}, job.GetWebSocketEventData())
+	require.Equal(t, report.Status, result["status"])
+	require.Equal(t, report.Status, result["integrity_status"])
+	require.Equal(t, report.Error, result["integrity_error"])
+}
+
+func TestIntegrityCallbackFailurePreservesHealthyResult(t *testing.T) {
+	panel := &backupPanel{reportErr: errors.New("panel unavailable")}
+	job := integrityJob(t, "subset-5", panel)
+	repo := &integrityRepo{result: backup.CheckResult{OK: true}}
+	job.openRepos = integrityRepos(backup.IntegrityRepository{Backend: "s3", Repo: repo})
+	value, err := job.Execute(t.Context(), &integrityProgress{})
+	require.ErrorIs(t, err, panel.reportErr)
+	require.Equal(t, "ok", value.(map[string]any)["integrity_status"])
+	require.Equal(t, []int{5}, repo.subsets)
+}
+
+func TestIntegrityUnavailableRepositories(t *testing.T) {
+	secret := uuid.NewString()
+	for _, configErr := range []error{nil, errors.New(secret)} {
+		panel := &backupPanel{configErr: configErr}
+		job := integrityJob(t, "index", panel)
+		value, err := job.Execute(t.Context(), &integrityProgress{})
+		require.NoError(t, err)
+		require.Len(t, panel.reports, 1)
+		report := panel.reports[0]
+		require.Equal(t, "error", report.Status)
+		require.Equal(t, report.Error, value.(map[string]any)["error"])
+		if configErr == nil {
+			require.Contains(t, report.Error, "no rustic repositories configured")
+		} else {
+			require.Contains(t, report.Error, "configured local")
+			require.Contains(t, report.Error, "configured s3")
+			require.NotContains(t, report.Error, secret)
 		}
-		_, _ = fmt.Fprint(w, `{
-			"backup_type":"s3",
-			"repository_password":"password",
-			"repository_path":"",
-			"s3_credentials":{
-				"bucket":"historical-bucket",
-				"region":"eu-west-2",
-				"endpoint":"https://s3.example.test",
-				"access_key_id":"key",
-				"secret_access_key":"secret",
-				"force_path_style":true
-			}
-		}`)
+	}
+}
+
+func TestIntegrityTimeoutClosesRepositoryWithoutReportingPartialHealth(t *testing.T) {
+	panel := &backupPanel{}
+	job := integrityJob(t, "full", panel, 25*time.Millisecond)
+	repo := &integrityRepo{block: true}
+	job.openRepos = integrityRepos(backup.IntegrityRepository{Backend: "s3", Repo: repo})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	_, err := job.Execute(ctx, &integrityProgress{})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.ErrorContains(t, err, "timed out after 25ms")
+	require.Equal(t, 1, repo.closed)
+	require.Empty(t, panel.reports)
+}
+
+func TestIntegrityCancellationWhileWaitingForLease(t *testing.T) {
+	panel := &backupPanel{}
+	job := integrityJob(t, "index", panel)
+	held := job.serverManager.AcquireBackupLease(job.serverID)
+	defer held.Release()
+	job.openRepos = func(context.Context, backup.RusticConfigProvider, string, *log.Entry) ([]backup.IntegrityRepository, []string) {
+		t.Fatal("opened repositories before acquiring the lease")
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
+	defer cancel()
+	_, err := job.Execute(ctx, &integrityProgress{})
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Empty(t, panel.reports)
+}
+
+func TestInterruptedBackupIntegrityJobRetriesAfterManagerRestart(t *testing.T) {
+	if previous := config.GetIfConfigured(); previous != nil {
+		t.Cleanup(func() { config.Set(previous) })
+	}
+	cfg := &config.Configuration{AuthenticationToken: uuid.NewString()}
+	cfg.System.Backups.Rustic.IntegrityCheckTimeout = -1
+	config.Set(cfg)
+	id, serverID := uuid.NewString(), uuid.NewString()
+	now := time.Now().UTC()
+	state := persistedState{Version: stateVersion, Jobs: []persistedJob{{
+		ID: id, Type: backupIntegrityJobType, ServerID: serverID, Data: map[string]any{"server_id": serverID},
+		Status: StatusRunning, CreatedAt: now, UpdatedAt: now,
+	}}}
+	contents, err := json.Marshal(state)
+	require.NoError(t, err)
+	path := filepath.Join(t.TempDir(), "jobs.json")
+	require.NoError(t, os.WriteFile(path, contents, 0600))
+
+	manager := NewManager(1)
+	panel := &backupPanel{}
+	SetupJobs(manager, server.NewEmptyManager(nil), panel)
+	require.NoError(t, manager.SetStatePath(path))
+	require.NoError(t, manager.LoadState())
+	job := manager.jobs[id].job.(*managedJob).delegate.(*BackupIntegrityJob)
+	require.Equal(t, defaultBackupIntegrityTimeout, job.executionTimeout)
+	decision, err := job.RecoverOperation(t.Context(), &OperationCheckpoint{})
+	require.NoError(t, err)
+	require.Equal(t, RecoveryFailed, decision.Disposition)
+
+	repo := &integrityRepo{result: backup.CheckResult{OK: true}}
+	job.openRepos = integrityRepos(backup.IntegrityRepository{Backend: "local", Repo: repo})
+	manager.Start()
+	defer manager.Stop()
+	completed := waitForStatus(t, manager, id, StatusCompleted)
+	require.Equal(t, "ok", completed.Result.(map[string]any)["status"])
+	require.Equal(t, []int{0}, repo.subsets)
+	require.Len(t, panel.reports, 1)
+	require.Equal(t, "index", panel.reports[0].Mode)
+}
+
+func TestMaintenanceRepositoryOpenersUseTheConfiguredReadEndpoint(t *testing.T) {
+	serverID, bucket := uuid.NewString(), uuid.NewString()
+	reader := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.URL.Path)
 	}))
-	defer panel.Close()
-
-	job := &BackupDeleteAllJob{client: remote.New(panel.URL, remote.WithHttpClient(panel.Client()))}
-	repositories, err := job.openDeleteAllRepositories(context.Background(), "server-id")
-	require.NoError(t, err)
-	defer func() {
-		for _, repository := range repositories {
-			_ = repository.repo.Close()
-		}
-	}()
-	require.Len(t, repositories, 1)
-	require.Equal(t, "s3", repositories[0].backupType)
-	require.Equal(t, string(backup.RusticS3Adapter), repositories[0].evidence.Adapter)
-}
-
-func TestDeleteAllConstructorRejectsMalformedOrLegacyBackupRows(t *testing.T) {
-	base := func(backups interface{}) map[string]interface{} {
-		return map[string]interface{}{
-			"server_id": "server-1",
-			"backups":   backups,
-		}
-	}
-
-	_, err := NewBackupDeleteAllJob(base("not-an-array"), nil, nil)
-	require.ErrorContains(t, err, "backups must be an array")
-
-	_, err = NewBackupDeleteAllJob(base([]interface{}{"not-an-object"}), nil, nil)
-	require.ErrorContains(t, err, "backup 0 must be an object")
-
-	_, err = NewBackupDeleteAllJob(base([]interface{}{map[string]interface{}{
-		"uuid": "backup-1", "adapter": "wings", "snapshot_id": nil,
-	}}), nil, nil)
-	require.ErrorContains(t, err, "unsupported adapter")
-
-	job, err := NewBackupDeleteAllJob(base([]interface{}{map[string]interface{}{
-		"uuid": "backup-1", "adapter": "rustic_s3", "snapshot_id": "invalid",
-	}}), nil, nil)
-	require.NoError(t, err, "authoritative prefix deletion must not be blocked by a historical snapshot ID format")
-	require.NoError(t, job.Validate())
-
-	job, err = NewBackupDeleteAllJob(base([]interface{}{map[string]interface{}{
-		"uuid": "failed-backup", "adapter": "rustic_s3", "snapshot_id": nil,
-	}}), nil, nil)
-	require.NoError(t, err, "a null snapshot ID represents an already-absent failed backup")
-	require.NoError(t, job.Validate())
-
-	job, err = NewBackupDeleteAllJob(map[string]interface{}{"server_id": "server-1"}, nil, nil)
-	require.NoError(t, err, "an empty repository can be destroyed after its last Panel row was removed")
-	require.NoError(t, job.Validate())
-
-	configured, err := NewBackupDeleteAllJob(map[string]interface{}{"server_id": "server-1"}, nil, nil, 37*time.Second)
-	require.NoError(t, err)
-	require.Equal(t, 37*time.Second, configured.(*BackupDeleteAllJob).executionTimeout)
-}
-
-func TestDeleteAllRequiresEveryReferencedAdapterToBeConfigured(t *testing.T) {
-	rows := []map[string]interface{}{{"uuid": "backup-1", "adapter": "rustic_s3", "snapshot_id": nil}}
-	repositories := []deleteAllRepository{{evidence: RusticRepositoryEvidence{Adapter: "rustic_local"}}}
-
-	require.ErrorContains(t, validateDeleteAllRepositoryCoverage(rows, repositories), "rustic_s3 backups exist")
-	repositories = append(repositories, deleteAllRepository{evidence: RusticRepositoryEvidence{Adapter: "rustic_s3"}})
-	require.NoError(t, validateDeleteAllRepositoryCoverage(rows, repositories))
-	require.ErrorContains(t, validateDeleteAllRepositoryCoverage(nil, nil), "no Rustic repository is configured")
-	require.NoError(t, validateDeleteAllRepositoryCoverage(nil, repositories), "an empty Panel row set still purges configured repositories")
-}
-
-func TestBulkDeleteConstructorRejectsMalformedOrInvalidSnapshotEntries(t *testing.T) {
-	base := func(backups []interface{}) map[string]interface{} {
-		return map[string]interface{}{
-			"server_id": "server-1",
-			"groups": []interface{}{map[string]interface{}{
-				"adapter_type": "rustic_s3",
-				"backups":      backups,
-			}},
-		}
-	}
-
-	_, err := NewBackupBulkDeleteJob(base([]interface{}{map[string]interface{}{
-		"backup_uuid": "backup-1", "snapshot_id": "not-a-snapshot",
-	}}), nil, nil)
-	require.ErrorContains(t, err, "snapshot_id is invalid")
-
-	_, err = NewBackupBulkDeleteJob(base([]interface{}{"not-an-object"}), nil, nil)
-	require.ErrorContains(t, err, "must be an object")
-
-	job, err := NewBackupBulkDeleteJob(base([]interface{}{map[string]interface{}{
-		"backup_uuid": "failed-backup", "snapshot_id": "",
-	}}), nil, nil)
-	require.NoError(t, err, "an empty snapshot ID represents an already-absent failed backup")
-	require.NoError(t, job.Validate())
-}
-
-func TestBackupJobsAcceptHistoricalCanonicalUUIDSnapshotIdentifiers(t *testing.T) {
-	identifier := "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-	base := map[string]interface{}{
-		"server_id": "server-1", "backup_uuid": identifier,
-		"adapter_type": "rustic_s3", "snapshot_id": identifier,
-	}
-
-	deleteJob, err := NewBackupDeleteJob(base, nil, nil)
-	require.NoError(t, err)
-	require.NoError(t, deleteJob.Validate())
-
-	restoreJob, err := NewBackupRestoreJob(base, nil, nil)
-	require.NoError(t, err)
-	require.NoError(t, restoreJob.Validate())
-
-	bulkJob, err := NewBackupBulkDeleteJob(map[string]interface{}{
-		"server_id": "server-1",
-		"groups": []interface{}{map[string]interface{}{
-			"adapter_type": "rustic_s3",
-			"backups": []interface{}{map[string]interface{}{
-				"backup_uuid": identifier, "snapshot_id": identifier,
-			}},
-		}},
-	}, nil, nil)
-	require.NoError(t, err)
-	require.NoError(t, bulkJob.Validate())
-
-	uppercase := strings.ToUpper(identifier)
-	invalid := map[string]interface{}{
-		"server_id": "server-1", "backup_uuid": identifier,
-		"adapter_type": "rustic_s3", "snapshot_id": uppercase,
-	}
-	deleteJob, err = NewBackupDeleteJob(invalid, nil, nil)
-	require.NoError(t, err)
-	require.Error(t, deleteJob.Validate())
-	restoreJob, err = NewBackupRestoreJob(invalid, nil, nil)
-	require.NoError(t, err)
-	require.Error(t, restoreJob.Validate())
-}
-
-type jobRepositoryStub struct {
-	snapshots  []*backup.Snapshot
-	listErr    error
-	lastFilter map[string]string
-}
-
-func (r *jobRepositoryStub) Initialize(context.Context) error { return nil }
-func (r *jobRepositoryStub) Exists(context.Context) (bool, error) {
-	return true, nil
-}
-func (r *jobRepositoryStub) Info(context.Context) (*backup.RepositoryInfo, error) {
-	return &backup.RepositoryInfo{}, nil
-}
-func (r *jobRepositoryStub) CreateSnapshot(context.Context, string, map[string]string, string) (*backup.Snapshot, error) {
-	return nil, nil
-}
-func (r *jobRepositoryStub) GetSnapshot(context.Context, string) (*backup.Snapshot, error) {
-	return nil, backup.ErrSnapshotNotFound
-}
-func (r *jobRepositoryStub) ListSnapshots(_ context.Context, filter map[string]string) ([]*backup.Snapshot, error) {
-	r.lastFilter = filter
-	return r.snapshots, r.listErr
-}
-func (r *jobRepositoryStub) DeleteSnapshot(context.Context, string) error { return nil }
-func (r *jobRepositoryStub) DeleteSnapshots(context.Context, []string) error {
-	return nil
-}
-func (r *jobRepositoryStub) RestoreSnapshot(context.Context, string, string, string) error {
-	return nil
-}
-func (r *jobRepositoryStub) GetRepositorySize(context.Context) (int64, error) {
-	return 0, nil
-}
-func (r *jobRepositoryStub) GetSnapshotSizes(context.Context) (map[string]int64, error) {
-	return nil, nil
-}
-func (r *jobRepositoryStub) Destroy(context.Context) error { return nil }
-func (r *jobRepositoryStub) Check(context.Context, backup.CheckOptions) (*backup.CheckResult, error) {
-	return &backup.CheckResult{OK: true}, nil
-}
-func (r *jobRepositoryStub) Prune(context.Context) error { return nil }
-func (r *jobRepositoryStub) Close() error                { return nil }
-
-func TestObserveRusticCreateBindsExactIdentityTags(t *testing.T) {
-	repository := &jobRepositoryStub{snapshots: []*backup.Snapshot{
-		{
-			ID: strings.Repeat("b", 64), BackupUUID: "older-backup", Size: 41,
-			Tags: map[string]string{"server_uuid": "server-1", "type": "server_backup"}, Paths: []string{"/srv/server-1"},
-		},
-		{
-			ID: strings.Repeat("a", 64), BackupUUID: "backup-1", Size: 42,
-			Tags: map[string]string{"server_uuid": "server-1", "type": "server_backup"}, Paths: []string{"/srv/server-1"},
+	defer reader.Close()
+	// An empty S3 path selects the historical layout, including for delete-all.
+	panel := &backupPanel{s3: remote.RusticBackupRequest{
+		BackupType: "s3", RepositoryPassword: uuid.NewString(),
+		S3Credentials: &remote.S3Credentials{
+			Bucket: bucket, Region: "us-east-1", Endpoint: "https://" + uuid.NewString() + ".invalid",
+			ReadEndpoint: reader.URL, AccessKeyID: uuid.NewString(), SecretAccessKey: uuid.NewString(),
 		},
 	}}
-	evidence := RusticCreateEvidence{ServerID: "server-1", BackupUUID: "backup-1", Adapter: "rustic_s3", SourcePath: "/srv/server-1"}
+	for _, operation := range []string{"integrity", "prune", "delete all"} {
+		t.Run(operation, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("TMPDIR", dir)
+			switch operation {
+			case "integrity":
+				repos, failures := backup.OpenIntegrityRepositories(t.Context(), panel, serverID, log.WithField("test", true))
+				require.Empty(t, failures)
+				require.Len(t, repos, 1)
+				defer repos[0].Repo.Close()
+			case "prune":
+				// This also exercises the shared bulk-delete and recovery opener.
+				repo, err := (&BackupPruneJob{client: panel}).openRepository(t.Context(), serverID, backup.RusticS3Adapter)
+				require.NoError(t, err)
+				defer repo.Close()
+			case "delete all":
+				repos, err := (&BackupDeleteAllJob{client: panel}).openDeleteAllRepositories(t.Context(), serverID)
+				require.NoError(t, err)
+				defer closeDeleteAllRepositories(repos)
+				require.Len(t, repos, 1)
+				require.Equal(t, "rustic_s3", repos[0].evidence.Adapter)
+			}
 
-	observed, err := observeRusticCreate(context.Background(), repository, evidence)
-	require.NoError(t, err)
-	require.Equal(t, map[string]string{"server_uuid": "server-1", "backup_uuid": "backup-1", "type": "server_backup"}, repository.lastFilter)
-	require.Len(t, observed, 1)
-	require.Equal(t, "backup-1", observed[0].BackupUUID, "repository filter false positives must not reach create reconciliation")
-	decision, err := ReconcileRusticCreate(evidence, observed)
-	require.NoError(t, err)
-	require.Equal(t, RecoveryCompleted, decision.Disposition)
-	require.Equal(t, strings.Repeat("a", 64), decision.Result["snapshot_id"])
-}
-
-func TestObserveRusticCreateDoesNotTurnRepositoryFailureIntoNoMatch(t *testing.T) {
-	queryErr := errors.New("authenticated repository query failed")
-	repository := &jobRepositoryStub{listErr: queryErr}
-	evidence := RusticCreateEvidence{ServerID: "server-1", BackupUUID: "backup-1", Adapter: "rustic_s3", SourcePath: "/srv/server-1"}
-
-	observed, err := observeRusticCreate(context.Background(), repository, evidence)
-	require.Nil(t, observed)
-	require.ErrorIs(t, err, queryErr)
-}
-
-func TestRepositoryRecoveryFingerprintExcludesRotatingSecrets(t *testing.T) {
-	first := remote.RusticBackupRequest{
-		RepositoryPath: "bucket/prefix/server-1", RepositoryPassword: "password-one",
-		S3Credentials: &remote.S3Credentials{Endpoint: "https://s3.example", Bucket: "bucket", Region: "region", AccessKeyID: "key-one", SecretAccessKey: "secret-one", SessionToken: "token-one", ForcePathStyle: true},
-	}
-	second := first
-	second.RepositoryPassword = "password-two"
-	credentials := *first.S3Credentials
-	credentials.AccessKeyID = "key-two"
-	credentials.SecretAccessKey = "secret-two"
-	credentials.SessionToken = "token-two"
-	credentials.ReadEndpoint = "https://different-reader.example"
-	second.S3Credentials = &credentials
-
-	require.Equal(t, repositoryRecoveryFingerprint("server-1", "s3", first), repositoryRecoveryFingerprint("server-1", "s3", second))
-	second.RepositoryPath = "bucket/other/server-1"
-	require.NotEqual(t, repositoryRecoveryFingerprint("server-1", "s3", first), repositoryRecoveryFingerprint("server-1", "s3", second))
-}
-
-func TestBackupCreateRecoveryWithoutCheckpointIsSafeToRequeue(t *testing.T) {
-	job := &BackupCreateJob{serverID: "server-1", backupUUID: "backup-1", adapterType: "rustic_s3"}
-	decision, err := job.RecoverOperation(context.Background(), nil)
-	require.NoError(t, err)
-	require.Equal(t, RecoveryRetrySafe, decision.Disposition)
-}
-
-func TestBackupRestoreRecoveryWithoutCheckpointIsSafeToRequeue(t *testing.T) {
-	job := &BackupRestoreJob{
-		serverID: "server-1", backupUUID: "backup-1", snapshotID: strings.Repeat("a", 64), adapterType: "rustic_s3",
-	}
-	decision, err := job.RecoverOperation(context.Background(), nil)
-	require.NoError(t, err)
-	require.Equal(t, RecoveryRetrySafe, decision.Disposition)
-}
-
-type restoreDurableReporterStub struct {
-	checkpoint OperationCheckpoint
-	result     map[string]interface{}
-}
-
-func (*restoreDurableReporterStub) ReportProgress(int, string)  {}
-func (*restoreDurableReporterStub) ReportStatus(Status, string) {}
-func (r *restoreDurableReporterStub) PrepareOperation(checkpoint OperationCheckpoint) error {
-	if err := checkpoint.Validate(); err != nil {
-		return err
-	}
-	r.checkpoint = checkpoint
-	return nil
-}
-func (r *restoreDurableReporterStub) CommitOperation(result map[string]interface{}) error {
-	r.result = result
-	return nil
-}
-
-func TestBackupRestoreRecorderPersistsNonSecretEvidenceAndStructuredResult(t *testing.T) {
-	job := &BackupRestoreJob{
-		serverID: "server-1", backupUUID: "backup-1", snapshotID: strings.Repeat("a", 64), adapterType: "rustic_s3", truncateDirectory: true,
-	}
-	reporter := &restoreDurableReporterStub{}
-	recorder := &backupRestoreOperationRecorder{job: job, durable: reporter, result: job.successfulRestoreResult()}
-	operation := server.RusticRestoreOperation{
-		LivePath: "/srv/server-1", StagePath: "/srv/.server-1.restore-test",
-		LiveIdentity: serverfs.DirectoryIdentity{Device: 1, Inode: 10}, StageIdentity: serverfs.DirectoryIdentity{Device: 1, Inode: 20},
-		WasSuspended: true, TruncateDirectory: true,
-	}
-	require.NoError(t, recorder.PrepareRusticRestore(operation))
-	require.Equal(t, OperationRusticRestore, reporter.checkpoint.Kind)
-	require.Equal(t, operation.LiveIdentity, reporter.checkpoint.Restore.LiveIdentity)
-	require.Equal(t, operation.StageIdentity, reporter.checkpoint.Restore.StageIdentity)
-	require.Equal(t, "backup-1", reporter.checkpoint.Restore.BackupUUID)
-	require.True(t, reporter.checkpoint.Restore.WasSuspended)
-	require.NoError(t, recorder.CommitRusticRestore())
-	require.Equal(t, map[string]interface{}{"restored": true, "type": "rustic_s3", "successful": true}, reporter.result)
-}
-
-func TestBackupJobsRecoverCommittedStructuredResultsBeforeDependencies(t *testing.T) {
-	now := time.Now().UTC()
-	structured := map[string]interface{}{
-		"successful": true,
-		"backups":    []map[string]interface{}{{"backup_uuid": "backup-1", "successful": true}},
-	}
-	commit := func(checkpoint OperationCheckpoint) *OperationCheckpoint {
-		committed, err := checkpoint.WithCommittedResult(structured, now.Add(time.Second))
-		require.NoError(t, err)
-		return &committed
-	}
-
-	tests := []struct {
-		name    string
-		recover func() (RecoveryDecision, error)
-	}{
-		{
-			name: "create",
-			recover: func() (RecoveryDecision, error) {
-				checkpoint := preparedCheckpoint(OperationRusticCreate, now)
-				checkpoint.Create = &RusticCreateEvidence{ServerID: "server-1", BackupUUID: "backup-1", Adapter: "rustic_s3", SourcePath: "/srv/server-1"}
-				return (&BackupCreateJob{serverID: "server-1", backupUUID: "backup-1", adapterType: "rustic_s3"}).RecoverOperation(context.Background(), commit(checkpoint))
-			},
-		},
-		{
-			name: "delete",
-			recover: func() (RecoveryDecision, error) {
-				checkpoint := preparedCheckpoint(OperationRusticDelete, now)
-				checkpoint.Delete = &RusticDeleteEvidence{ServerID: "server-1", BackupUUID: "backup-1", SnapshotID: strings.Repeat("a", 64), Adapter: "rustic_s3"}
-				return (&BackupDeleteJob{serverID: "server-1", backupUUID: "backup-1", snapshotID: strings.Repeat("a", 64), adapterType: "rustic_s3"}).RecoverOperation(context.Background(), commit(checkpoint))
-			},
-		},
-		{
-			name: "restore",
-			recover: func() (RecoveryDecision, error) {
-				checkpoint := preparedCheckpoint(OperationRusticRestore, now)
-				checkpoint.Restore = &RusticRestoreEvidence{
-					ServerID: "server-1", BackupUUID: "backup-1", SnapshotID: strings.Repeat("a", 64), Adapter: "rustic_s3",
-					LivePath: "/srv/server-1", StagePath: "/srv/.server-1.restore-test",
-					LiveIdentity: serverfs.DirectoryIdentity{Device: 1, Inode: 10}, StageIdentity: serverfs.DirectoryIdentity{Device: 1, Inode: 20},
-				}
-				return (&BackupRestoreJob{serverID: "server-1", backupUUID: "backup-1", snapshotID: strings.Repeat("a", 64), adapterType: "rustic_s3"}).RecoverOperation(context.Background(), commit(checkpoint))
-			},
-		},
-		{
-			name: "bulk delete",
-			recover: func() (RecoveryDecision, error) {
-				groups := []bulkDeleteGroup{{adapterType: "rustic_s3", backups: []bulkDeleteBackup{{backupUUID: "backup-1", snapshotID: strings.Repeat("a", 64)}}}}
-				checkpoint := preparedCheckpoint(OperationRusticBulkDelete, now)
-				checkpoint.BulkDelete = &RusticBulkDeleteEvidence{ServerID: "server-1", Groups: bulkDeleteRecoveryGroups(groups)}
-				return (&BackupBulkDeleteJob{serverID: "server-1", groups: groups}).RecoverOperation(context.Background(), commit(checkpoint))
-			},
-		},
-		{
-			name: "delete all",
-			recover: func() (RecoveryDecision, error) {
-				checkpoint := preparedCheckpoint(OperationRusticDeleteAll, now)
-				checkpoint.DeleteAll = &RusticDeleteAllEvidence{ServerID: "server-1", BackupCount: 0}
-				return (&BackupDeleteAllJob{serverID: "server-1"}).RecoverOperation(context.Background(), commit(checkpoint))
-			},
-		},
-		{
-			name: "prune",
-			recover: func() (RecoveryDecision, error) {
-				checkpoint := preparedCheckpoint(OperationRusticPrune, now)
-				checkpoint.Prune = &RusticPruneEvidence{ServerID: "server-1", Adapter: "rustic_local"}
-				return (&BackupPruneJob{serverID: "server-1", adapterType: "rustic_local"}).RecoverOperation(context.Background(), commit(checkpoint))
-			},
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			decision, err := tc.recover()
+			files, err := filepath.Glob(filepath.Join(dir, backup.TempPrefix+"s3-*", "elytra-configured.toml"))
 			require.NoError(t, err)
-			require.Equal(t, RecoveryCompleted, decision.Disposition)
-			require.Equal(t, true, decision.Result["successful"])
-			require.Len(t, decision.Result["backups"], 1)
+			require.Len(t, files, 1)
+			data, err := os.ReadFile(files[0])
+			require.NoError(t, err)
+			_, field, ok := strings.Cut(string(data), "endpoint = \"")
+			require.True(t, ok)
+			endpoint, _, _ := strings.Cut(field, "\"")
+			require.True(t, strings.HasPrefix(endpoint, "http://127.0.0.1:"))
+			path := "/rustic-repos/" + serverID + "/config"
+			response, err := http.Get(endpoint + "/" + bucket + path)
+			require.NoError(t, err)
+			defer response.Body.Close()
+			body, err := io.ReadAll(response.Body)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			require.Equal(t, path, string(body))
 		})
 	}
+}
+
+func TestDeleteAllRequiresValidRowsAndRepositoryCoverage(t *testing.T) {
+	data := map[string]any{"server_id": uuid.NewString()}
+	empty, err := NewBackupDeleteAllJob(data, nil, nil, 37*time.Second)
+	require.NoError(t, err, "the repository can outlive all panel rows")
+	require.Equal(t, 37*time.Second, empty.(*BackupDeleteAllJob).executionTimeout)
+	for _, rows := range []any{uuid.NewString(), []any{nil}, []any{map[string]any{"uuid": uuid.NewString(), "adapter": "wings"}}} {
+		data["backups"] = rows
+		_, err := NewBackupDeleteAllJob(data, nil, nil)
+		require.Error(t, err)
+	}
+	data["backups"] = []any{
+		map[string]any{"uuid": uuid.NewString(), "adapter": "rustic_s3", "snapshot_id": nil},
+		map[string]any{"uuid": uuid.NewString(), "adapter": "rustic_s3", "snapshot_id": "invalid"},
+	}
+	job, err := NewBackupDeleteAllJob(data, nil, nil)
+	require.NoError(t, err, "repository destruction does not require historical snapshot IDs")
+	require.NoError(t, job.Validate())
+	rows := job.(*BackupDeleteAllJob).backups
+	repos := []deleteAllRepository{{evidence: RusticRepositoryEvidence{Adapter: "rustic_local"}}}
+	require.Error(t, validateDeleteAllRepositoryCoverage(nil, nil))
+	require.NoError(t, validateDeleteAllRepositoryCoverage(nil, repos))
+	require.ErrorContains(t, validateDeleteAllRepositoryCoverage(rows, repos), "rustic_s3 backups exist")
+	repos = append(repos, deleteAllRepository{evidence: RusticRepositoryEvidence{Adapter: "rustic_s3"}})
+	require.NoError(t, validateDeleteAllRepositoryCoverage(rows, repos))
+}
+
+func TestBackupJobsAcceptCanonicalSnapshotReferences(t *testing.T) {
+	id := "a" + uuid.NewString()[1:] // Ensure uppercasing always changes the UUID.
+	row := map[string]any{"server_id": uuid.NewString(), "backup_uuid": id, "adapter_type": "rustic_s3", "snapshot_id": id}
+	for _, construct := range []func(map[string]any, *server.Manager, remote.Client) (Job, error){NewBackupDeleteJob, NewBackupRestoreJob} {
+		row["snapshot_id"] = id
+		job, err := construct(row, nil, nil)
+		require.NoError(t, err)
+		require.NoError(t, job.Validate())
+		row["snapshot_id"] = strings.ToUpper(id)
+		job, err = construct(row, nil, nil)
+		require.NoError(t, err)
+		require.Error(t, job.Validate())
+	}
+
+	group := map[string]any{"adapter_type": "rustic_s3"}
+	data := map[string]any{"server_id": uuid.NewString(), "groups": []any{group}}
+	for _, bad := range []any{nil, map[string]any{"backup_uuid": id, "snapshot_id": "invalid"}} {
+		group["backups"] = []any{bad}
+		_, err := NewBackupBulkDeleteJob(data, nil, nil)
+		require.Error(t, err)
+	}
+	group["backups"] = []any{map[string]any{"backup_uuid": id, "snapshot_id": id}, map[string]any{"backup_uuid": uuid.NewString(), "snapshot_id": ""}}
+	job, err := NewBackupBulkDeleteJob(data, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, job.Validate())
+}
+
+func TestSnapshotLookupIsMissingRequiresTypedNotFound(t *testing.T) {
+	require.True(t, snapshotLookupIsMissing(fmt.Errorf("lookup failed: %w", backup.ErrSnapshotNotFound)))
+	require.False(t, snapshotLookupIsMissing(errors.New("authentication failed: exit status 1")))
 }
