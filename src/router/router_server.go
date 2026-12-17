@@ -401,18 +401,7 @@ func captureServerBackupRepositoryConfigs(ctx context.Context, client remote.Cli
 			if creds.Bucket == "" {
 				return nil, errors.New("cannot capture S3 rustic configuration: bucket is missing")
 			}
-			captured.S3Config = &backup.S3Config{
-				Bucket:          creds.Bucket,
-				Region:          creds.Region,
-				Endpoint:        creds.Endpoint,
-				ReadEndpoint:    creds.ReadEndpoint,
-				AccessKeyID:     creds.AccessKeyID,
-				SecretAccessKey: creds.SecretAccessKey,
-				SessionToken:    creds.SessionToken,
-				ForcePathStyle:  creds.ForcePathStyle,
-				DisableSSL:      creds.DisableSSL,
-				CACertPath:      creds.CACertPath,
-			}
+			captured.S3Config = backup.S3ConfigFromRemote(creds)
 		}
 		out = append(out, captured)
 	}

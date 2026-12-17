@@ -8,69 +8,42 @@ import (
 	"github.com/pyrohost/elytra/src/remote"
 )
 
-// NewRustic creates a new rustic backup instance (legacy interface)
-// somebody please refactor this - ellie
+// NewRustic constructs a legacy backup without a server or repository path.
+//
+// Deprecated: Use NewRusticBackup to handle configuration errors.
 func NewRustic(client remote.Client, uuid string, ignore string, backupType string, s3Creds *remote.S3Credentials, password string) *RusticBackup {
-	config := Config{
-		BackupUUID:     uuid,
-		Password:       password,
-		BackupType:     backupType,
-		IgnorePatterns: ignore,
-	}
-
-	// Convert S3 credentials if provided
-	if s3Creds != nil {
-		config.S3Config = s3ConfigFromRemote(s3Creds)
-	}
-
-	backup, err := NewRusticBackup(client, config)
-	if err != nil {
-		// Return a broken backup for backward compatibility
-		return &RusticBackup{
-			Backup: Backup{
-				client:  client,
-				Uuid:    uuid,
-				Ignore:  ignore,
-				adapter: AdapterType("rustic_" + backupType),
-			},
-			config: config,
-		}
-	}
-
-	return backup
+	return NewRusticWithServerPath(client, "", uuid, ignore, backupType, s3Creds, password, "")
 }
 
-// NewRusticWithServerPath creates a new rustic backup instance with server path (legacy interface)
+// NewRusticWithServerPath preserves the original constructor's return type.
+//
+// Deprecated: Use NewRusticBackup to handle configuration errors.
 func NewRusticWithServerPath(client remote.Client, serverUuid string, backupUuid string, ignore string, backupType string, s3Creds *remote.S3Credentials, password string, repoPath string) *RusticBackup {
-	config := Config{
+	cfg := Config{
 		BackupUUID:     backupUuid,
 		ServerUUID:     serverUuid,
 		Password:       password,
 		BackupType:     backupType,
 		LocalPath:      repoPath,
 		IgnorePatterns: ignore,
+		S3Config:       S3ConfigFromRemote(s3Creds),
 	}
 
-	// Convert S3 credentials if provided
-	if s3Creds != nil {
-		config.S3Config = s3ConfigFromRemote(s3Creds)
+	backup, err := NewRusticBackup(client, cfg)
+	if err == nil {
+		return backup
 	}
 
-	backup, err := NewRusticBackup(client, config)
-	if err != nil {
-		// Return a broken backup for backward compatibility
-		return &RusticBackup{
-			Backup: Backup{
-				client:  client,
-				Uuid:    backupUuid,
-				Ignore:  ignore,
-				adapter: AdapterType("rustic_" + backupType),
-			},
-			config: config,
-		}
+	// Legacy callers can still inspect the metadata when no repository opened.
+	return &RusticBackup{
+		Backup: Backup{
+			client:  client,
+			Uuid:    backupUuid,
+			Ignore:  ignore,
+			adapter: AdapterType("rustic_" + backupType),
+		},
+		config: cfg,
 	}
-
-	return backup
 }
 
 // LocateRusticBySnapshotID finds a rustic backup by snapshot ID (preferred method)
@@ -93,11 +66,7 @@ func LocateRusticBySnapshotIDContext(ctx context.Context, client remote.Client, 
 		Password:   password,
 		BackupType: backupType,
 		LocalPath:  repoPath,
-	}
-
-	// Convert S3 credentials if provided
-	if s3Creds != nil {
-		config.S3Config = s3ConfigFromRemote(s3Creds)
+		S3Config:   S3ConfigFromRemote(s3Creds),
 	}
 
 	backup, err := NewRusticBackup(client, config)
@@ -127,7 +96,23 @@ func LocateRusticBySnapshotIDContext(ctx context.Context, client remote.Client, 
 	return backup, nil
 }
 
-func s3ConfigFromRemote(credentials *remote.S3Credentials) *S3Config {
+// ConfigFromRemote uses the requested backend, including for panel responses
+// that omit the backup type or use the default S3 repository path.
+func ConfigFromRemote(serverID, backend string, settings remote.RusticBackupRequest) Config {
+	cfg := Config{
+		ServerUUID: serverID,
+		BackupType: backend,
+		Password:   settings.RepositoryPassword,
+		LocalPath:  settings.RepositoryPath,
+	}
+	if backend == "s3" {
+		cfg.S3Config = S3ConfigFromRemote(settings.S3Credentials)
+	}
+	return cfg
+}
+
+// S3ConfigFromRemote copies the panel credentials and endpoint options into a repository configuration.
+func S3ConfigFromRemote(credentials *remote.S3Credentials) *S3Config {
 	if credentials == nil {
 		return nil
 	}

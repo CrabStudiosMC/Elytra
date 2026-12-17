@@ -168,8 +168,8 @@ func TestBackupIntegrityJobHasFiniteExecutionTimeout(t *testing.T) {
 	)
 	require.NoError(t, err)
 	job := created.(*BackupIntegrityJob)
-	job.openRepos = func(context.Context, backupIntegrityClient, string, *log.Entry) ([]integrityRepository, []string) {
-		return []integrityRepository{{backend: "s3", repo: repository}}, nil
+	job.openRepos = func(context.Context, backup.RusticConfigProvider, string, *log.Entry) ([]backup.IntegrityRepository, []string) {
+		return []backup.IntegrityRepository{{Backend: "s3", Repo: repository}}, nil
 	}
 
 	started := time.Now()
@@ -188,8 +188,8 @@ func TestBackupIntegrityJobChecksEveryRepositoryAndReportsAggregate(t *testing.T
 	created, err := NewBackupIntegrityJob(map[string]interface{}{"server_id": "server-1", "mode": "full"}, server.NewEmptyManager(nil), client)
 	require.NoError(t, err)
 	job := created.(*BackupIntegrityJob)
-	job.openRepos = func(context.Context, backupIntegrityClient, string, *log.Entry) ([]integrityRepository, []string) {
-		return []integrityRepository{{backend: "local", repo: local}, {backend: "s3", repo: s3}}, []string{"unable to inspect configured archive repository"}
+	job.openRepos = func(context.Context, backup.RusticConfigProvider, string, *log.Entry) ([]backup.IntegrityRepository, []string) {
+		return []backup.IntegrityRepository{{Backend: "local", Repo: local}, {Backend: "s3", Repo: s3}}, []string{"unable to inspect configured archive repository"}
 	}
 	reporter := &integrityProgressStub{}
 
@@ -220,8 +220,8 @@ func TestBackupIntegrityJobReportsHealthyAndSurfacesCallbackFailure(t *testing.T
 	created, err := NewBackupIntegrityJob(map[string]interface{}{"server_id": "server-1", "mode": "subset-5"}, server.NewEmptyManager(nil), client)
 	require.NoError(t, err)
 	job := created.(*BackupIntegrityJob)
-	job.openRepos = func(context.Context, backupIntegrityClient, string, *log.Entry) ([]integrityRepository, []string) {
-		return []integrityRepository{{backend: "s3", repo: repository}}, nil
+	job.openRepos = func(context.Context, backup.RusticConfigProvider, string, *log.Entry) ([]backup.IntegrityRepository, []string) {
+		return []backup.IntegrityRepository{{Backend: "s3", Repo: repository}}, nil
 	}
 
 	value, err := job.Execute(context.Background(), &integrityProgressStub{})
@@ -238,7 +238,7 @@ func TestBackupIntegrityJobFailsClosedWhenNoRepositoryCanBeInspected(t *testing.
 	created, err := NewBackupIntegrityJob(map[string]interface{}{"server_id": "server-1", "mode": "index"}, server.NewEmptyManager(nil), client)
 	require.NoError(t, err)
 	job := created.(*BackupIntegrityJob)
-	job.openRepos = func(context.Context, backupIntegrityClient, string, *log.Entry) ([]integrityRepository, []string) {
+	job.openRepos = func(context.Context, backup.RusticConfigProvider, string, *log.Entry) ([]backup.IntegrityRepository, []string) {
 		return nil, nil
 	}
 
@@ -261,7 +261,7 @@ func TestBackupIntegrityJobWaitsForRepositoryLeaseAndHonorsCancellation(t *testi
 	require.NoError(t, err)
 	job := created.(*BackupIntegrityJob)
 	openerCalled := false
-	job.openRepos = func(context.Context, backupIntegrityClient, string, *log.Entry) ([]integrityRepository, []string) {
+	job.openRepos = func(context.Context, backup.RusticConfigProvider, string, *log.Entry) ([]backup.IntegrityRepository, []string) {
 		openerCalled = true
 		return nil, nil
 	}
@@ -279,12 +279,12 @@ func TestOpenBackupIntegrityRepositoriesDoesNotHideConfigurationFailures(t *test
 		"local": stderrors.New("panel unavailable"),
 		"s3":    stderrors.New("panel unavailable"),
 	}}
-	repositories, failures := openBackupIntegrityRepositories(context.Background(), client, "server-1", log.WithField("test", true))
+	repositories, failures := backup.OpenIntegrityRepositories(context.Background(), client, "server-1", log.WithField("test", true))
 	require.Empty(t, repositories)
 	require.Len(t, failures, 2)
 
 	empty := &integrityClientStub{configs: map[string]remote.RusticBackupRequest{}}
-	repositories, failures = openBackupIntegrityRepositories(context.Background(), empty, "server-1", log.WithField("test", true))
+	repositories, failures = backup.OpenIntegrityRepositories(context.Background(), empty, "server-1", log.WithField("test", true))
 	require.Empty(t, repositories)
 	require.Empty(t, failures)
 }
@@ -327,8 +327,8 @@ func TestInterruptedBackupIntegrityJobRetriesAfterManagerRestart(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		created.(*BackupIntegrityJob).openRepos = func(context.Context, backupIntegrityClient, string, *log.Entry) ([]integrityRepository, []string) {
-			return []integrityRepository{{backend: "local", repo: repository}}, nil
+		created.(*BackupIntegrityJob).openRepos = func(context.Context, backup.RusticConfigProvider, string, *log.Entry) ([]backup.IntegrityRepository, []string) {
+			return []backup.IntegrityRepository{{Backend: "local", Repo: repository}}, nil
 		}
 		return created, nil
 	})

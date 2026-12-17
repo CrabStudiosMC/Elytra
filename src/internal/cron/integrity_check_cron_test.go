@@ -27,7 +27,7 @@ func (failingIntegrityConfigProvider) GetServerRusticConfig(context.Context, str
 }
 
 func TestOpenRusticRepositoriesReportsConfigurationFailures(t *testing.T) {
-	repos, failures := openRusticRepositories(context.Background(), failingIntegrityConfigProvider{}, "server", log.WithField("test", true))
+	repos, failures := backup.OpenIntegrityRepositories(context.Background(), failingIntegrityConfigProvider{}, "server", log.WithField("test", true))
 	if len(repos) != 0 {
 		t.Fatalf("expected no repositories, got %d", len(repos))
 	}
@@ -69,7 +69,7 @@ func TestScheduledIntegrityRepositoryUsesTheConfiguredReadEndpoint(t *testing.T)
 		_ = json.NewEncoder(w).Encode(response)
 	}))
 	defer panel.Close()
-	repositories, failures := openRusticRepositories(context.Background(), remote.New(panel.URL, remote.WithHttpClient(panel.Client())), "server-1", log.WithField("test", true))
+	repositories, failures := backup.OpenIntegrityRepositories(context.Background(), remote.New(panel.URL, remote.WithHttpClient(panel.Client())), "server-1", log.WithField("test", true))
 	defer closeAll(repositories)
 	require.Empty(t, failures)
 	require.Len(t, repositories, 1)

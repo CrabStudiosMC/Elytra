@@ -20,7 +20,7 @@ func TestS3ConfigFromRemotePreservesConnectionAndTLSSettings(t *testing.T) {
 		CACertPath:      "/etc/elytra/minio-ca.pem",
 	}
 
-	actual := s3ConfigFromRemote(credentials)
+	actual := S3ConfigFromRemote(credentials)
 	if actual == nil {
 		t.Fatal("expected converted S3 configuration")
 	}
@@ -37,7 +37,7 @@ func TestS3ConfigFromRemotePreservesConnectionAndTLSSettings(t *testing.T) {
 		t.Fatalf("converted S3 configuration dropped fields: %#v", actual)
 	}
 
-	if actual := s3ConfigFromRemote(nil); actual != nil {
+	if actual := S3ConfigFromRemote(nil); actual != nil {
 		t.Fatalf("nil credentials converted to %#v", actual)
 	}
 }

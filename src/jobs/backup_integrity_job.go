@@ -23,16 +23,11 @@ const defaultBackupIntegrityTimeout = 24 * time.Hour
 // integrity job's Panel interactions can be tested independently from every
 // other daemon callback.
 type backupIntegrityClient interface {
-	GetServerRusticConfig(context.Context, string, string) (remote.RusticBackupRequest, error)
+	backup.RusticConfigProvider
 	ReportBackupIntegrityStatus(context.Context, string, remote.BackupIntegrityStatusRequest) error
 }
 
-type integrityRepository struct {
-	backend string
-	repo    backup.Repository
-}
-
-type integrityRepositoryOpener func(context.Context, backupIntegrityClient, string, *log.Entry) ([]integrityRepository, []string)
+type integrityRepositoryOpener func(context.Context, backup.RusticConfigProvider, string, *log.Entry) ([]backup.IntegrityRepository, []string)
 
 // BackupIntegrityJob runs a potentially long rustic integrity check outside
 // the HTTP request lifecycle. It is read-only, so an interrupted execution can
@@ -86,7 +81,7 @@ func NewBackupIntegrityJob(data map[string]interface{}, serverManager *server.Ma
 		executionTimeout: executionTimeout,
 		serverManager:    serverManager,
 		client:           client,
-		openRepos:        openBackupIntegrityRepositories,
+		openRepos:        backup.OpenIntegrityRepositories,
 	}, nil
 }
 
@@ -175,23 +170,20 @@ func (j *BackupIntegrityJob) Execute(parentCtx context.Context, reporter Progres
 	}
 
 	for index, repository := range repositories {
-		progress := 20
-		if len(repositories) > 0 {
-			progress += (index * 60) / len(repositories)
-		}
-		reporter.ReportProgress(progress, fmt.Sprintf("Checking %s backup repository...", repository.backend))
-		result, checkErr := repository.repo.Check(ctx, backup.CheckOptions{ReadDataSubsetPercent: j.subsetPercent})
+		progress := 20 + (index*60)/repositoryCount
+		reporter.ReportProgress(progress, fmt.Sprintf("Checking %s backup repository...", repository.Backend))
+		result, checkErr := repository.Repo.Check(ctx, backup.CheckOptions{ReadDataSubsetPercent: j.subsetPercent})
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		if checkErr != nil {
-			l.WithField("backend", repository.backend).WithError(checkErr).Error("failed to run backup integrity check")
-			failures = append(failures, fmt.Sprintf("failed to run rustic check for %s backup repository", repository.backend))
+			l.WithField("backend", repository.Backend).WithError(checkErr).Error("failed to run backup integrity check")
+			failures = append(failures, fmt.Sprintf("failed to run rustic check for %s backup repository", repository.Backend))
 			continue
 		}
 		if result == nil {
-			l.WithField("backend", repository.backend).Error("backup integrity check returned no result")
-			failures = append(failures, fmt.Sprintf("rustic check returned no result for %s backup repository", repository.backend))
+			l.WithField("backend", repository.Backend).Error("backup integrity check returned no result")
+			failures = append(failures, fmt.Sprintf("rustic check returned no result for %s backup repository", repository.Backend))
 			continue
 		}
 		if !result.OK {
@@ -199,7 +191,7 @@ func (j *BackupIntegrityJob) Execute(parentCtx context.Context, reporter Progres
 			if failure == "" {
 				failure = "rustic check reported repository corruption"
 			}
-			failures = append(failures, fmt.Sprintf("%s: %s", repository.backend, failure))
+			failures = append(failures, fmt.Sprintf("%s: %s", repository.Backend, failure))
 		}
 	}
 
@@ -207,41 +199,40 @@ func (j *BackupIntegrityJob) Execute(parentCtx context.Context, reporter Progres
 	// failure as unhealthy and include it in the same durable result rather than
 	// silently leaking sensitive temporary files.
 	for _, repository := range repositories {
-		if err := repository.repo.Close(); err != nil {
-			l.WithField("backend", repository.backend).WithError(err).Error("failed to close backup repository after integrity check")
-			failures = append(failures, fmt.Sprintf("failed to close %s backup repository", repository.backend))
+		if err := repository.Repo.Close(); err != nil {
+			l.WithField("backend", repository.Backend).WithError(err).Error("failed to close backup repository after integrity check")
+			failures = append(failures, fmt.Sprintf("failed to close %s backup repository", repository.Backend))
 		}
 	}
 	repositories = nil
 
-	checkedAt := time.Now().UTC()
-	status := "ok"
-	errorMessage := ""
-	if len(failures) > 0 {
-		status = "error"
-		errorMessage = strings.Join(failures, "; ")
+	return j.reportResult(ctx, reporter, repositoryCount, failures)
+}
+
+func (j *BackupIntegrityJob) reportResult(ctx context.Context, reporter ProgressReporter, repositoryCount int, failures []string) (map[string]interface{}, error) {
+	report := remote.BackupIntegrityStatusRequest{
+		Status:    "ok",
+		Mode:      j.mode,
+		CheckedAt: time.Now().UTC().Format(time.RFC3339),
 	}
+	if len(failures) > 0 {
+		report.Status = "error"
+		report.Error = strings.Join(failures, "; ")
+	}
+	// Job callbacks reserve status and WebSockets reserve error. Keep the
+	// integrity fields so both transports can deliver the repository outcome.
 	integrityResult := map[string]interface{}{
-		"status": status,
-		// status is a reserved job-lifecycle key and is therefore omitted when
-		// the manager flattens a terminal result into its generic callback. Keep
-		// this explicit result key so the Panel can durably persist the check
-		// outcome without confusing it with completed/failed job state.
-		"integrity_status": status,
-		"mode":             j.mode,
-		"checked_at":       checkedAt.Format(time.RFC3339),
-		"error":            errorMessage,
-		// `error` is reserved for the job lifecycle in websocket payloads.
-		// Preserve the repository-health detail under a distinct key so a
-		// completed-but-unhealthy check is useful before the Panel callback lands.
-		"integrity_error":      errorMessage,
+		"status":               report.Status,
+		"integrity_status":     report.Status,
+		"mode":                 report.Mode,
+		"checked_at":           report.CheckedAt,
+		"error":                report.Error,
+		"integrity_error":      report.Error,
 		"repositories_checked": repositoryCount,
 	}
 
 	reporter.ReportProgress(90, "Reporting backup integrity result...")
-	if err := j.client.ReportBackupIntegrityStatus(ctx, j.serverID, remote.BackupIntegrityStatusRequest{
-		Status: status, Mode: j.mode, CheckedAt: checkedAt.Format(time.RFC3339), Error: errorMessage,
-	}); err != nil {
+	if err := j.client.ReportBackupIntegrityStatus(ctx, j.serverID, report); err != nil {
 		return integrityResult, errors.Wrap(err, "failed to report backup integrity status to panel")
 	}
 
@@ -263,67 +254,10 @@ func (j *BackupIntegrityJob) RecoverOperation(_ context.Context, checkpoint *Ope
 	}, nil
 }
 
-func openBackupIntegrityRepositories(ctx context.Context, client backupIntegrityClient, serverID string, l *log.Entry) ([]integrityRepository, []string) {
-	repositories := make([]integrityRepository, 0, 2)
-	failures := make([]string, 0, 2)
-
-	localConfig, err := client.GetServerRusticConfig(ctx, serverID, "local")
-	if err != nil {
-		l.WithError(err).Error("could not load local rustic repository configuration for integrity check")
-		failures = append(failures, "unable to inspect configured local backup repository")
-	} else if localConfig.RepositoryPath != "" {
-		repository, err := backup.NewLocalRepository(backup.Config{
-			ServerUUID: serverID,
-			Password:   localConfig.RepositoryPassword,
-			BackupType: "local",
-			LocalPath:  localConfig.RepositoryPath,
-		})
-		if err != nil {
-			l.WithError(err).Error("could not open local rustic repository for integrity check")
-			failures = append(failures, "unable to inspect configured local backup repository")
-		} else {
-			repositories = append(repositories, integrityRepository{backend: "local", repo: repository})
-		}
-	}
-
-	s3Config, err := client.GetServerRusticConfig(ctx, serverID, "s3")
-	if err != nil {
-		l.WithError(err).Error("could not load s3 rustic repository configuration for integrity check")
-		failures = append(failures, "unable to inspect configured s3 backup repository")
-	} else if s3Config.S3Credentials != nil && s3Config.S3Credentials.Bucket != "" {
-		repository, err := backup.NewS3Repository(backup.Config{
-			ServerUUID: serverID,
-			Password:   s3Config.RepositoryPassword,
-			BackupType: "s3",
-			LocalPath:  s3Config.RepositoryPath,
-			S3Config: &backup.S3Config{
-				Bucket:          s3Config.S3Credentials.Bucket,
-				Region:          s3Config.S3Credentials.Region,
-				Endpoint:        s3Config.S3Credentials.Endpoint,
-				ReadEndpoint:    s3Config.S3Credentials.ReadEndpoint,
-				AccessKeyID:     s3Config.S3Credentials.AccessKeyID,
-				SecretAccessKey: s3Config.S3Credentials.SecretAccessKey,
-				SessionToken:    s3Config.S3Credentials.SessionToken,
-				ForcePathStyle:  s3Config.S3Credentials.ForcePathStyle,
-				DisableSSL:      s3Config.S3Credentials.DisableSSL,
-				CACertPath:      s3Config.S3Credentials.CACertPath,
-			},
-		})
-		if err != nil {
-			l.WithError(err).Error("could not open s3 rustic repository for integrity check")
-			failures = append(failures, "unable to inspect configured s3 backup repository")
-		} else {
-			repositories = append(repositories, integrityRepository{backend: "s3", repo: repository})
-		}
-	}
-
-	return repositories, failures
-}
-
-func closeIntegrityRepositories(repositories []integrityRepository, l *log.Entry) {
+func closeIntegrityRepositories(repositories []backup.IntegrityRepository, l *log.Entry) {
 	for _, repository := range repositories {
-		if err := repository.repo.Close(); err != nil {
-			l.WithField("backend", repository.backend).WithError(err).Error("failed to close backup repository")
+		if err := repository.Repo.Close(); err != nil {
+			l.WithField("backend", repository.Backend).WithError(err).Error("failed to close backup repository")
 		}
 	}
 }

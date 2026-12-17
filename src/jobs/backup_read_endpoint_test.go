@@ -23,11 +23,11 @@ import (
 func TestMaintenanceRepositoryOpenersUseTheConfiguredReadEndpoint(t *testing.T) {
 	openers := map[string]func(context.Context, remote.Client) (backup.Repository, error){
 		"integrity": func(ctx context.Context, client remote.Client) (backup.Repository, error) {
-			repositories, failures := openBackupIntegrityRepositories(ctx, client, "server-1", log.WithField("test", true))
+			repositories, failures := backup.OpenIntegrityRepositories(ctx, client, "server-1", log.WithField("test", true))
 			if len(failures) != 0 || len(repositories) != 1 {
 				return nil, fmt.Errorf("unexpected integrity repositories: %d, failures: %v", len(repositories), failures)
 			}
-			return repositories[0].repo, nil
+			return repositories[0].Repo, nil
 		},
 		"prune": func(ctx context.Context, client remote.Client) (backup.Repository, error) {
 			return (&BackupPruneJob{client: client}).openRepository(ctx, "server-1", backup.RusticS3Adapter)
