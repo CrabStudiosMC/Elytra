@@ -238,7 +238,7 @@ func (dl *Download) Execute() error {
 		return errors.WrapIf(err, "downloader: failed to create request")
 	}
 
-	req.Header.Set("User-Agent", "Elytra Daemon (https://pyrodactyl.dev)")
+	req.Header.Set("User-Agent", "Elytra Daemon (https://github.com/CrabStudiosMC/Elytra)")
 	res, err := client.Do(req)
 	if err != nil {
 		if IsDownloadError(err) {

@@ -98,7 +98,7 @@ func diagnosticsCmdRun(*cobra.Command, []string) {
 	dockerVersion, dockerInfo, dockerErr := getDockerInfo()
 
 	output := &strings.Builder{}
-	fmt.Fprintln(output, "Pyrodactyl Elytra - Diagnostics Report")
+	fmt.Fprintln(output, "Crabodactyl Elytra - Diagnostics Report")
 	printHeader(output, "Versions")
 	fmt.Fprintln(output, "              Elytra:", system.Version)
 	if dockerErr == nil {

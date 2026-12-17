@@ -10,8 +10,8 @@ services:
     environment:
       # Required: Panel connection and token
       ELYTRA_PANEL_LOCATION: "https://panel.example.com"
-      ELYTRA_TOKEN_ID: "panel-token-id"
-      ELYTRA_TOKEN: "panel-token-value"
+      ELYTRA_TOKEN_ID: "${ELYTRA_TOKEN_ID:?Set ELYTRA_TOKEN_ID}"
+      ELYTRA_TOKEN: "${ELYTRA_TOKEN:?Set ELYTRA_TOKEN}"
 
       # Optional overrides / useful defaults
       TZ: "UTC"

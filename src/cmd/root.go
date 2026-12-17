@@ -51,7 +51,7 @@ var (
 
 var rootCommand = &cobra.Command{
 	Use:   "elytra",
-	Short: "Runs the API server allowing programmatic control of game servers for Pyrodactyl Panel.",
+	Short: "Runs the API server allowing programmatic control of game servers for Crabodactyl.",
 	PreRun: func(cmd *cobra.Command, args []string) {
 		initConfig()
 		initLogging()
@@ -69,7 +69,7 @@ var versionCommand = &cobra.Command{
 	Use:   "version",
 	Short: "Prints the current executable version and exits.",
 	Run: func(cmd *cobra.Command, _ []string) {
-		fmt.Printf("elytra v%s\nCopyright © 2024 - %d Pyro Inc.\nBased on Pterodactyl Wings © 2018 - 2024 Dane Everitt & Contributors\n", system.Version, time.Now().Year())
+		fmt.Printf("elytra v%s for Crabodactyl\nSource: https://github.com/CrabStudiosMC/Elytra\nCopyright © 2024 - %d Pyro Inc.\nBased on Pterodactyl Wings © 2018 - 2024 Dane Everitt & Contributors\n", system.Version, time.Now().Year())
 	},
 }
 
@@ -176,7 +176,7 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 		}).Info("checked Rustic S3 profile temporary data")
 	}
 	if err := config.EnsurePterodactylUser(); err != nil {
-		log.WithField("error", err).Fatal("failed to create pyrodactyl system user")
+		log.WithField("error", err).Fatal("failed to create the daemon system user")
 		return
 	}
 	if err := config.ConfigurePasswd(); err != nil {
@@ -667,15 +667,16 @@ func printLogo() {
                    ░░░░░░
 [reset]
 
-[dim]Copyright © 2018 - 2024 Dane Everitt & Contributors
+[dim]Elytra v%s for Crabodactyl
+Copyright © 2018 - 2024 Dane Everitt & Contributors
 Copyright © 2024 - %d Pyro Inc. & Contributors
 
-Website:  https://pyrodactyl.dev
- Source:  https://github.com/pyrohost/elytra
-License:  https://github.com/pyrohost/elytra/blob/main/LICENSE
+Website:  https://github.com/CrabStudiosMC/Crabodactyl
+ Source:  https://github.com/CrabStudiosMC/Elytra
+License:  https://github.com/CrabStudiosMC/Elytra/blob/main/LICENSE
 
 Portions of this software are made available under the terms of the MIT license.
-New modifications and contributions by Pyro Inc. are licensed under the terms
+Contributions by Pyro Inc. and Crab Studios are licensed under the terms
 of the GNU Affero General Public License (AGPL).
 
 Both license notices shall be included in all copies or substantial portions

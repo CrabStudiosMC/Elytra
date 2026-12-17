@@ -56,7 +56,7 @@ dev: build ## Build and run in development mode
 
 docker: ## Build Docker image
 	@echo "Building Docker image..."
-	docker build -t ghcr.io/pyrohost/elytra:dev --build-arg VERSION=$(VERSION) .
+	docker build -t ghcr.io/crabstudiosmc/elytra:dev --build-arg VERSION=$(VERSION) .
 
 fmt: ## Format Go code
 	@echo "Formatting Go code..."

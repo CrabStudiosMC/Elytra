@@ -1,3 +1,7 @@
+.git
+.env
+.env.*
+
 # Binaries for programs and plugins
 *.exe
 *.dll

@@ -53,7 +53,7 @@
             "-s"
             "-w"
             "-X"
-            "github.com/pyrohost/elytra/system.Version=${version}"
+            "github.com/pyrohost/elytra/src/system.Version=${version}"
           ];
         };
 
