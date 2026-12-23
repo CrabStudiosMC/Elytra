@@ -18,6 +18,14 @@ Elytra is the node daemon for [Crabodactyl](https://github.com/CrabStudiosMC/Cra
 
 Use `ghcr.io/crabstudiosmc/elytra:beta` for beta releases, or pin an exact tag such as `v1.0.0-beta.1`. Development builds use `dev` and `canary`. Only stable releases update `latest`.
 
+## Docker Compose
+
+Save the node configuration from Crabodactyl as `./config/config.yml` beside the [Compose file](docker-compose.example.yml). Mount the server data directory at the same absolute path on the host and in Elytra so Docker can find the game files.
+
+The daemon bridge defaults to `elytra0` on `172.21.0.0/16`. Keep it separate from the game network and other host networks. Set `ELYTRA_SUBNET` or `ELYTRA_BRIDGE` in Compose’s `.env` if either conflicts.
+
+When upgrading, keep your existing data mounts, credentials and file ownership settings. The previous example used `./data` and set `ELYTRA_UID` and `ELYTRA_GID` to `988`. Keep those environment entries if your files use them. New containers default to `8888:8888`.
+
 ## Backup storage
 
 The [Compose example](docker-compose.example.yml) keeps local backups and cache under `/var/lib/elytra`. When upgrading, keep the same host directories and change only the container targets to `/var/lib/elytra/rustic-repos` and `/var/lib/elytra/rustic-cache`.
