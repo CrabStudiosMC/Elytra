@@ -57,18 +57,8 @@ type RusticConfiguration struct {
 	// repointed at an arbitrary executable via POST /api/update (CWE-552).
 	BinaryPath string `default:"rustic" json:"-" yaml:"binary_path"`
 
-	// Local repository configuration
-	Local LocalRepositoryConfig `yaml:"local"`
-
-	// S3 repository configuration
-	S3 S3RepositoryConfig `yaml:"s3"`
-
-	// Repository version to use when initializing new repositories
-	RepositoryVersion int `default:"2" yaml:"repository_version"`
-
-	// Pack size configuration for performance tuning
-	TreePackSizeMB int `default:"4" yaml:"tree_pack_size_mb"`
-	DataPackSizeMB int `default:"32" yaml:"data_pack_size_mb"`
+	// Only a custom mount root is node-specific. The panel supplies each job's backend.
+	Local LocalRepositoryConfig `yaml:"local,omitempty"`
 
 	// PruneTimeout is the maximum lifetime, in seconds, of a repository prune.
 	// Large S3 repositories routinely need longer than the historical 30 minute
@@ -98,54 +88,12 @@ type RusticConfiguration struct {
 
 // LocalRepositoryConfig defines configuration for local rustic repositories
 type LocalRepositoryConfig struct {
-	// Whether local backups are enabled
-	Enabled bool `default:"true" yaml:"enabled"`
-
 	// Base directory for local repositories. json:"-" so it can never be set to
 	// a path outside the jail via POST /api/update (CWE-552).
 	RepositoryPath string `default:"/var/lib/pterodactyl/rustic-repos" json:"-" yaml:"repository_path"`
-
-	// Whether to use hot/cold storage setup for local repos
-	UseColdStorage bool `default:"false" yaml:"use_cold_storage"`
-
-	// Path for hot storage if using cold storage setup. json:"-" so it can never
-	// be set to a path outside the jail via POST /api/update (CWE-552).
-	HotRepositoryPath string `json:"-" yaml:"hot_repository_path"`
 }
 
-// S3RepositoryConfig defines configuration for S3 rustic repositories
-type S3RepositoryConfig struct {
-	// Whether S3 backups are enabled
-	Enabled bool `default:"false" yaml:"enabled"`
-
-	// S3 endpoint URL (leave empty for AWS S3)
-	Endpoint string `yaml:"endpoint"`
-
-	// Optional bucket-scoped HTTP endpoint for object reads.
-	ReadEndpoint string `yaml:"read_endpoint"`
-
-	// S3 region
-	Region string `default:"us-east-1" yaml:"region"`
-
-	// S3 bucket name
-	Bucket string `yaml:"bucket"`
-
-	// Whether to use hot/cold storage setup for S3
-	UseColdStorage bool `default:"false" yaml:"use_cold_storage"`
-
-	// Hot bucket name if using cold storage setup
-	HotBucket string `yaml:"hot_bucket"`
-
-	// Storage class for cold storage
-	ColdStorageClass string `default:"GLACIER" yaml:"cold_storage_class"`
-
-	// Force path-style addressing (required for some S3-compatible services)
-	// Set to true for MinIO, some custom S3 implementations
-	ForcePathStyle bool `default:"false" yaml:"force_path_style"`
-
-	// Disable SSL/TLS (only for development/testing)
-	DisableSSL bool `default:"false" yaml:"disable_ssl"`
-
-	// Custom CA certificate path for self-signed certificates
-	CACertPath string `yaml:"ca_cert_path"`
+// IsZero omits the standard mount from generated YAML without losing legacy overrides.
+func (local LocalRepositoryConfig) IsZero() bool {
+	return local.RepositoryPath == "/var/lib/pterodactyl/rustic-repos"
 }

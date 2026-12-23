@@ -35,15 +35,9 @@ services:
             ELYTRA_SYSTEM_DATA: "/var/lib/elytra/volumes"
             ELYTRA_SYSTEM_LOG_DIRECTORY: "/var/log/elytra"
             ELYTRA_SYSTEM_TMP_DIRECTORY: "/var/lib/elytra/tmp"
-            ELYTRA_SYSTEM_BACKUPS_RUSTIC_LOCAL_REPOSITORY_PATH: "/var/lib/pterodactyl/rustic-repos"
-            ELYTRA_SYSTEM_BACKUPS_RUSTIC_PRUNE_TIMEOUT: "21600"
-            ELYTRA_SYSTEM_BACKUPS_RUSTIC_PRUNE_CLEANUP_TIMEOUT: "3600"
-            ELYTRA_SYSTEM_BACKUPS_RUSTIC_DELETE_ALL_TIMEOUT: "86400"
 
             # Docker integration (required for managing containers)
             ELYTRA_DOCKER_TMPFS_SIZE: "100"
-            # Disable rustic backups in container mode unless you have the 'rustic' binary available
-            # ELYTRA_SYSTEM_BACKUPS_RUSTIC_LOCAL_ENABLED: "false"
 
         volumes:
             - "/var/run/docker.sock:/var/run/docker.sock:ro"
