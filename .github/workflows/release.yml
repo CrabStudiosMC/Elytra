@@ -13,6 +13,7 @@ permissions:
 jobs:
   release:
     name: Release
+    needs: docker
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -31,7 +32,7 @@ jobs:
         env:
           CGO_ENABLED: 0
         run: |
-          VERSION=${GITHUB_REF#refs/tags/}
+          VERSION=${GITHUB_REF_NAME#v}
           mkdir -p dist
 
           env GOOS=linux GOARCH=amd64 go build -v -trimpath \
@@ -39,8 +40,7 @@ jobs:
             -o dist/elytra_linux_amd64 \
             ./src/cmd/elytra
 
-          # Make binaries executable
-          chmod +x dist/*
+          dist/elytra_linux_amd64 version | grep -Fx "elytra $GITHUB_REF_NAME for Crabodactyl"
 
       - name: Include licences and attribution
         run: |
@@ -55,15 +55,18 @@ jobs:
           cat checksums.txt
 
       - name: Generate attestations
-        uses: actions/attest-build-provenance@v1
+        uses: actions/attest@v4.2.2
         with:
+          create-storage-record: false
           subject-path: 'dist/*'
 
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3.0.5
         if: github.ref_type == 'tag'
         with:
           draft: false
+          name: Elytra ${{ github.ref_name }}
+          prerelease: ${{ needs.docker.outputs.channel == 'beta' }}
           generate_release_notes: true
           files: |
             dist/*
@@ -72,6 +75,8 @@ jobs:
 
   docker:
     name: Docker Release
+    outputs:
+      channel: ${{ steps.version.outputs.channel }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -81,9 +86,22 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: docker/setup-buildx-action@v3
+      - name: Validate version and choose image channel
+        id: version
+        run: |
+          number='(0|[1-9][0-9]*)'
+          if [[ ! $GITHUB_REF_NAME =~ ^v$number\.$number\.$number(-beta\.[1-9][0-9]*)?$ ]]; then
+            echo 'Expected vX.Y.Z or vX.Y.Z-beta.N' >&2
+            exit 1
+          fi
+          channel=latest
+          if [[ $GITHUB_REF_NAME == *-beta.* ]]; then channel=beta; fi
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
 
-      - uses: docker/login-action@v3
+      - uses: docker/setup-buildx-action@v4.4.1
+
+      - uses: docker/login-action@v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -94,28 +112,31 @@ jobs:
         uses: docker/metadata-action@v5
         with:
           images: ghcr.io/crabstudiosmc/elytra
+          flavor: latest=false
           tags: |
+            type=raw,value=${{ github.ref_name }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
-            type=raw,value=latest
+            type=raw,value=${{ steps.version.outputs.channel }}
 
       - name: Build and push
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7.4.0
         with:
           context: .
           platforms: linux/amd64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: VERSION=${{ github.ref_name }}
+          build-args: VERSION=${{ steps.version.outputs.version }}
           provenance: true
           sbom: true
 
       - name: Generate attestation
-        uses: actions/attest-build-provenance@v1
+        uses: actions/attest@v4.2.2
         with:
+          create-storage-record: false
           subject-name: ghcr.io/crabstudiosmc/elytra
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true

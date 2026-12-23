@@ -14,6 +14,12 @@ Elytra is the node daemon for [Crabodactyl](https://github.com/CrabStudiosMC/Cra
 - **Live disk activity** with read and write rates for each server.
 - **Crash reporting** for panel activity logs and administrator notifications.
 
+## Release channels
+
+Use `ghcr.io/crabstudiosmc/elytra:beta` for beta releases, or pin an exact tag such as `v1.0.0-beta.1`. Development builds use `dev` and `canary`. Only stable releases update `latest`.
+
+Keep the local repository mount in the [Compose example](docker-compose.example.yml) at `/var/lib/pterodactyl/rustic-repos`. Existing custom paths still work. Choose the backup destination in Crabodactyl. Elytra fetches the repository and any S3 credentials from the panel when it runs a job.
+
 ## Tech stack
 
 Go, Docker, Rustic, SQLite, SFTP and WebSockets.

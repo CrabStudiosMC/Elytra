@@ -1,7 +1,7 @@
 version: '3.8'
 services:
   elytra:
-    image: ghcr.io/crabstudiosmc/elytra:latest
+    image: ghcr.io/crabstudiosmc/elytra:beta
     restart: unless-stopped
     tty: true
     ports:
@@ -26,27 +26,14 @@ services:
       ELYTRA_SYSTEM_DATA: "/var/lib/elytra/volumes"
       ELYTRA_SYSTEM_LOG_DIRECTORY: "/var/log/elytra"
       ELYTRA_SYSTEM_TMP_DIRECTORY: "/var/lib/elytra/tmp"
-      # Experimental direct backup streams also consume the normal global
-      # download limit. Keep this at 1 so the stable staged path retains capacity.
-      # Must exactly match the Panel's RUSTIC_REPOSITORY_BASE_PATH.
-      ELYTRA_SYSTEM_BACKUPS_RUSTIC_LOCAL_REPOSITORY_PATH: "/var/lib/pterodactyl/rustic-repos"
-      # Maximum runtime for a quick, 5%, or full integrity job (24 hours).
-      ELYTRA_SYSTEM_BACKUPS_RUSTIC_INTEGRITY_CHECK_TIMEOUT: "86400"
-      # Rustic prune gets six hours, followed by a separate one-hour native S3
-      # cleanup budget. Authoritative delete-all purges get up to 24 hours.
-      ELYTRA_SYSTEM_BACKUPS_RUSTIC_PRUNE_TIMEOUT: "21600"
-      ELYTRA_SYSTEM_BACKUPS_RUSTIC_PRUNE_CLEANUP_TIMEOUT: "3600"
-      ELYTRA_SYSTEM_BACKUPS_RUSTIC_DELETE_ALL_TIMEOUT: "86400"
-
       # Docker integration (required for managing containers)
       ELYTRA_DOCKER_TMPFS_SIZE: "100"
-      # Optional: disable local Rustic repositories when this node only uses S3.
-      ELYTRA_SYSTEM_BACKUPS_RUSTIC_LOCAL_ENABLED: "false"
 
     volumes:
       - "/var/run/docker.sock:/var/run/docker.sock:ro"
       - "/var/lib/docker/containers/:/var/lib/docker/containers/:ro"
       - "./data:/var/lib/elytra"
+      # Keep this mount for local backups. Existing repositories use this path.
       - "./rustic-repos:/var/lib/pterodactyl/rustic-repos"
       # Persist Rustic's pack/index cache across image recreates. Without this,
       # large S3 restores and integrity checks repeatedly rebuild it in the

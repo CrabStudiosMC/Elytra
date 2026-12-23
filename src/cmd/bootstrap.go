@@ -70,8 +70,6 @@ func checkRusticBinary() {
 		log.WithField("binary_path", binary).Info("rustic backup functionality is available")
 	case cfg.BinaryPath != "" && cfg.BinaryPath != "rustic":
 		log.WithError(err).WithField("binary_path", cfg.BinaryPath).Error("rustic binary is unavailable at the configured path; backup operations will fail until the node image or configuration is repaired")
-	case cfg.Local.Enabled || cfg.S3.Enabled:
-		log.Error("rustic backups are enabled but the binary is unavailable; continuing with backup functionality degraded")
 	default:
 		log.Warn("rustic not found in PATH - rustic backup functionality will not be available")
 	}
