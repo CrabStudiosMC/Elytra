@@ -128,6 +128,11 @@ func rootCmdRun(cmd *cobra.Command, _ []string) {
 	}
 	defer jobStateLock.Close()
 
+	config.Update(func(c *config.Configuration) {
+		if err := c.System.Backups.Rustic.Local.ResolveMount(); err != nil {
+			log.WithError(err).Error("local backups unavailable")
+		}
+	})
 	cleanBackupFiles()
 	configureSystemUser()
 	if err := config.EnableLogRotation(); err != nil {

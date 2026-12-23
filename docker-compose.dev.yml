@@ -43,8 +43,6 @@ services:
             - "/var/run/docker.sock:/var/run/docker.sock:ro"
             - "/var/lib/docker/containers/:/var/lib/docker/containers/:ro"
             - "./data:/var/lib/elytra"
-            - "./data/rustic-repos:/var/lib/pterodactyl/rustic-repos"
-            - "./data/rustic-cache:/var/lib/pterodactyl/rustic-cache"
             - "./logs:/var/log/elytra"
             - "./config.dev.yml:/etc/elytra/config.yml:ro"
 

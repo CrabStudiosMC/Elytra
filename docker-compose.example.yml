@@ -33,12 +33,14 @@ services:
       - "/var/run/docker.sock:/var/run/docker.sock:ro"
       - "/var/lib/docker/containers/:/var/lib/docker/containers/:ro"
       - "./data:/var/lib/elytra"
-      # Keep this mount for local backups. Existing repositories use this path.
-      - "./rustic-repos:/var/lib/pterodactyl/rustic-repos"
+      # Keep the same host folders when upgrading. With Elytra beta.1, first set
+      # RUSTIC_REPOSITORY_BASE_PATH=/var/lib/elytra/rustic-repos on the panel
+      # and refresh the node configuration or upgrade Elytra before remounting.
+      - "./rustic-repos:/var/lib/elytra/rustic-repos"
       # Persist Rustic's pack/index cache across image recreates. Without this,
       # large S3 restores and integrity checks repeatedly rebuild it in the
       # container overlay filesystem.
-      - "./rustic-cache:/var/lib/pterodactyl/rustic-cache"
+      - "./rustic-cache:/var/lib/elytra/rustic-cache"
       - "./logs:/var/log/elytra"
 
 networks:

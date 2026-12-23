@@ -18,7 +18,13 @@ Elytra is the node daemon for [Crabodactyl](https://github.com/CrabStudiosMC/Cra
 
 Use `ghcr.io/crabstudiosmc/elytra:beta` for beta releases, or pin an exact tag such as `v1.0.0-beta.1`. Development builds use `dev` and `canary`. Only stable releases update `latest`.
 
-Keep the local repository mount in the [Compose example](docker-compose.example.yml) at `/var/lib/pterodactyl/rustic-repos`. Existing custom paths still work. Choose the backup destination in Crabodactyl. Elytra fetches the repository and any S3 credentials from the panel when it runs a job.
+## Backup storage
+
+The [Compose example](docker-compose.example.yml) keeps local backups and cache under `/var/lib/elytra`. When upgrading, keep the same host directories and change only the container targets to `/var/lib/elytra/rustic-repos` and `/var/lib/elytra/rustic-cache`.
+
+Elytra recognises the old mount automatically. If both locations contain data, local jobs stop until you mount only the intended directory and restart. Existing custom paths still work.
+
+Choose the backup destination in Crabodactyl. Elytra fetches the repository and any S3 credentials from the panel when it runs a job.
 
 ## Tech stack
 

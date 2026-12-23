@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"sync"
 
+	"github.com/pyrohost/elytra/src/config"
 	"github.com/pyrohost/elytra/src/internal/models"
 
 	"emperror.dev/errors"
@@ -157,13 +158,23 @@ func (c *client) ValidateSftpCredentials(ctx context.Context, request SftpAuthRe
 
 func (c *client) GetServerRusticConfig(ctx context.Context, serverUuid string, backupType string) (RusticBackupRequest, error) {
 	var data RusticBackupRequest
-	res, err := c.Get(ctx, fmt.Sprintf("/servers/%s/rustic-config", serverUuid), q{"type": backupType})
+	query := q{"type": backupType}
+	if backupType == "local" {
+		query["local_layout"] = "elytra"
+	}
+	res, err := c.Get(ctx, fmt.Sprintf("/servers/%s/rustic-config", serverUuid), query)
 	if err != nil {
 		return data, err
 	}
 	defer res.Body.Close()
 	if err := res.BindJSON(&data); err != nil {
 		return data, err
+	}
+	if backupType == "local" && data.RepositoryPath != "" {
+		data.RepositoryPath, err = config.Get().System.Backups.Rustic.Local.LocalPath(serverUuid, data.RepositoryPath)
+		if err != nil {
+			return RusticBackupRequest{}, err
+		}
 	}
 	return data, nil
 }

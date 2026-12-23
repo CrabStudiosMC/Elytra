@@ -1,5 +1,16 @@
 package config
 
+import (
+	"fmt"
+	"io"
+	"os"
+)
+
+const (
+	DefaultRepositoryRoot = "/var/lib/elytra/rustic-repos"
+	LegacyRepositoryRoot  = "/var/lib/pterodactyl/rustic-repos"
+)
+
 type Backups struct {
 	// WriteLimit imposes a Disk I/O write limit on backups to the disk, this affects all
 	// backup drivers as the archiver must first write the file to the disk in order to
@@ -88,12 +99,84 @@ type RusticConfiguration struct {
 
 // LocalRepositoryConfig defines configuration for local rustic repositories
 type LocalRepositoryConfig struct {
+	rootError error
+
 	// Base directory for local repositories. json:"-" so it can never be set to
 	// a path outside the jail via POST /api/update (CWE-552).
-	RepositoryPath string `default:"/var/lib/pterodactyl/rustic-repos" json:"-" yaml:"repository_path"`
+	RepositoryPath string `default:"/var/lib/elytra/rustic-repos" json:"-" yaml:"repository_path"`
 }
 
 // IsZero omits the standard mount from generated YAML without losing legacy overrides.
 func (local LocalRepositoryConfig) IsZero() bool {
-	return local.RepositoryPath == "/var/lib/pterodactyl/rustic-repos"
+	return local.RepositoryPath == DefaultRepositoryRoot
+}
+
+// ResolveMount runs once at startup. Keep the selected root fixed for all jobs,
+// including recovery and the node-local deletion guard.
+func (local *LocalRepositoryConfig) ResolveMount() error {
+	if local.RepositoryPath != DefaultRepositoryRoot && local.RepositoryPath != LegacyRepositoryRoot {
+		return nil
+	}
+	root, err := selectRepositoryRoot(DefaultRepositoryRoot, LegacyRepositoryRoot)
+	local.rootError = err
+	if err == nil && root != "" {
+		local.RepositoryPath = root
+	}
+	return err
+}
+
+// LocalPath translates only the two standard layouts for the requested server.
+// Custom roots must still agree with the panel.
+func (local LocalRepositoryConfig) LocalPath(serverID, path string) (string, error) {
+	if local.rootError != nil {
+		return "", local.rootError
+	}
+	if local.RepositoryPath == DefaultRepositoryRoot || local.RepositoryPath == LegacyRepositoryRoot {
+		if path == DefaultRepositoryRoot+"/"+serverID || path == LegacyRepositoryRoot+"/"+serverID {
+			return local.RepositoryPath + "/" + serverID, nil
+		}
+	}
+	return path, nil
+}
+
+func selectRepositoryRoot(current, legacy string) (string, error) {
+	var populated os.FileInfo
+	var selected string
+	for _, root := range []string{current, legacy} {
+		info, err := os.Lstat(root)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("backup root %s must be a directory", root)
+		}
+		if selected == "" {
+			selected = root
+		}
+
+		// Read at most one entry, so an empty mount cannot hide existing backups.
+		dir, err := os.Open(root)
+		if err != nil {
+			return "", err
+		}
+		_, err = dir.Readdirnames(1)
+		dir.Close()
+		if err == io.EOF {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if populated != nil {
+			if !os.SameFile(populated, info) {
+				return "", fmt.Errorf("both %s and %s contain data; mount only the intended backup directory and restart Elytra", current, legacy)
+			}
+			break
+		}
+		populated, selected = info, root
+	}
+	return selected, nil
 }
