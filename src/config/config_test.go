@@ -15,7 +15,7 @@ func TestBackupDefaultsAndTimeoutOverrides(t *testing.T) {
 	require.NoError(t, err)
 	b := &cfg.System.Backups
 	require.Equal(t, "/var/lib/elytra/tmp", cfg.System.TmpDirectory)
-	require.Equal(t, "/var/lib/pterodactyl/rustic-repos", b.Rustic.Local.RepositoryPath)
+	require.Equal(t, "/var/lib/elytra/rustic-repos", b.Rustic.Local.RepositoryPath)
 	require.Equal(t, 2, b.DownloadConcurrency)
 	require.Equal(t, 30, b.DownloadAdmissionTimeout)
 	require.Equal(t, 86400, b.DownloadTimeout)
@@ -121,4 +121,34 @@ func TestGetIfConfiguredHandlesPreStartupState(t *testing.T) {
 	require.PanicsWithValue(t, "config: global configuration has not been initialized", func() {
 		_ = Get()
 	})
+}
+
+func TestRepositoryMountUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	current, legacy := filepath.Join(dir, "current"), filepath.Join(dir, "legacy")
+	require.NoError(t, os.Mkdir(legacy, 0700))
+	old, err := os.MkdirTemp(legacy, "")
+	require.NoError(t, err)
+	root, err := selectRepositoryRoot(current, legacy)
+	require.NoError(t, err)
+	require.Equal(t, legacy, root)
+	require.NoError(t, os.Mkdir(current, 0700))
+	root, err = selectRepositoryRoot(current, legacy)
+	require.NoError(t, err)
+	require.Equal(t, legacy, root)
+	_, err = os.MkdirTemp(current, "")
+	require.NoError(t, err)
+	_, err = selectRepositoryRoot(current, legacy)
+	require.Error(t, err)
+	require.DirExists(t, old)
+
+	id := filepath.Base(old)
+	for _, root := range []string{DefaultRepositoryRoot, LegacyRepositoryRoot} {
+		local := LocalRepositoryConfig{RepositoryPath: root}
+		for _, panel := range []string{DefaultRepositoryRoot, LegacyRepositoryRoot} {
+			path, err := local.LocalPath(id, filepath.Join(panel, id))
+			require.NoError(t, err)
+			require.Equal(t, filepath.Join(root, id), path)
+		}
+	}
 }

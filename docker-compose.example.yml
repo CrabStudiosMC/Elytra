@@ -1,46 +1,28 @@
-version: '3.8'
 services:
   elytra:
     image: ghcr.io/crabstudiosmc/elytra:beta
     restart: unless-stopped
-    tty: true
+    networks: [elytra]
     ports:
       - "8080:8080"
       - "2022:2022"
     environment:
-      # Required: Panel connection and token
-      ELYTRA_PANEL_LOCATION: "https://panel.example.com"
-      ELYTRA_TOKEN_ID: "${ELYTRA_TOKEN_ID:?Set ELYTRA_TOKEN_ID}"
-      ELYTRA_TOKEN: "${ELYTRA_TOKEN:?Set ELYTRA_TOKEN}"
-
-      # Optional overrides / useful defaults
-      TZ: "UTC"
-      ELYTRA_DEBUG: "true"
-      ELYTRA_API_HOST: "0.0.0.0"
-      ELYTRA_API_PORT: "8080"
-      ELYTRA_UID: "988"
-      ELYTRA_GID: "988"
-
-      # System path overrides (inside container)
-      ELYTRA_SYSTEM_ROOT_DIRECTORY: "/var/lib/elytra"
-      ELYTRA_SYSTEM_DATA: "/var/lib/elytra/volumes"
-      ELYTRA_SYSTEM_LOG_DIRECTORY: "/var/log/elytra"
-      ELYTRA_SYSTEM_TMP_DIRECTORY: "/var/lib/elytra/tmp"
-      # Docker integration (required for managing containers)
-      ELYTRA_DOCKER_TMPFS_SIZE: "100"
-
+      TZ: UTC
     volumes:
-      - "/var/run/docker.sock:/var/run/docker.sock:ro"
-      - "/var/lib/docker/containers/:/var/lib/docker/containers/:ro"
-      - "./data:/var/lib/elytra"
-      # Keep this mount for local backups. Existing repositories use this path.
-      - "./rustic-repos:/var/lib/pterodactyl/rustic-repos"
-      # Persist Rustic's pack/index cache across image recreates. Without this,
-      # large S3 restores and integrity checks repeatedly rebuild it in the
-      # container overlay filesystem.
-      - "./rustic-cache:/var/lib/pterodactyl/rustic-cache"
-      - "./logs:/var/log/elytra"
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./config:/etc/elytra
+      - /var/lib/elytra:/var/lib/elytra
+      - ./rustic-repos:/var/lib/elytra/rustic-repos
+      - ./rustic-cache:/var/lib/elytra/rustic-cache
+      - ./logs:/var/log/elytra
+      # Uncomment if Elytra serves HTTPS with Let's Encrypt.
+      # - /etc/letsencrypt:/etc/letsencrypt:ro
 
 networks:
-  default:
+  elytra:
     driver: bridge
+    ipam:
+      config:
+        - subnet: ${ELYTRA_SUBNET:-172.21.0.0/16}
+    driver_opts:
+      com.docker.network.bridge.name: ${ELYTRA_BRIDGE:-elytra0}
