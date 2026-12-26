@@ -157,8 +157,16 @@ func (c *client) ValidateSftpCredentials(ctx context.Context, request SftpAuthRe
 }
 
 func (c *client) GetServerRusticConfig(ctx context.Context, serverUuid string, backupType string) (RusticBackupRequest, error) {
+	return c.getRusticConfig(ctx, serverUuid, backupType, q{})
+}
+
+func (c *client) GetScheduledIntegrityConfig(ctx context.Context, serverUuid string, backupType string) (RusticBackupRequest, error) {
+	return c.getRusticConfig(ctx, serverUuid, backupType, q{"scheduled_integrity": "1"})
+}
+
+func (c *client) getRusticConfig(ctx context.Context, serverUuid, backupType string, query q) (RusticBackupRequest, error) {
 	var data RusticBackupRequest
-	query := q{"type": backupType}
+	query["type"] = backupType
 	if backupType == "local" {
 		query["local_layout"] = "elytra"
 	}

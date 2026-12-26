@@ -23,6 +23,7 @@ import (
 
 type Client interface {
 	GetServerRusticConfig(ctx context.Context, serverUuid string, backupType string) (RusticBackupRequest, error)
+	GetScheduledIntegrityConfig(ctx context.Context, serverUuid string, backupType string) (RusticBackupRequest, error)
 	GetInstallationScript(ctx context.Context, uuid string) (InstallationScript, error)
 	GetServerConfiguration(ctx context.Context, uuid string) (ServerConfigurationResponse, error)
 	GetServers(context context.Context, perPage int) ([]RawServerData, error)

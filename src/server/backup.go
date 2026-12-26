@@ -36,9 +36,15 @@ func (s *Server) notifyPanelOfBackup(uuid string, ad *backup.ArchiveDetails, suc
 	return nil
 }
 
-// GetServerwideIgnoredFiles reads the server's optional .pteroignore file.
+// GetServerwideIgnoredFiles reads .crabignore, falling back to .pteroignore only if absent.
 func (s *Server) GetServerwideIgnoredFiles() (string, error) {
-	f, err := s.Filesystem().UnixFS().Open(".pteroignore")
+	name := ".crabignore"
+	fs := s.Filesystem().UnixFS()
+	f, err := fs.Open(name)
+	if errors.Is(err, os.ErrNotExist) {
+		name = ".pteroignore"
+		f, err = fs.Open(name)
+	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return "", nil
@@ -52,7 +58,7 @@ func (s *Server) GetServerwideIgnoredFiles() (string, error) {
 		return "", err
 	}
 	if !st.Mode().IsRegular() {
-		return "", errors.New(".pteroignore must be a regular file")
+		return "", fmt.Errorf("%s must be a regular file", name)
 	}
 
 	// Bound the actual read even if the file grows while it is open.
@@ -61,13 +67,13 @@ func (s *Server) GetServerwideIgnoredFiles() (string, error) {
 		return "", err
 	}
 	if len(b) > serverfs.MaxIgnoreLength {
-		return "", fmt.Errorf(".pteroignore may not be larger than %d KiB", serverfs.MaxIgnoreLength/1024)
+		return "", fmt.Errorf("%s may not be larger than %d KiB", name, serverfs.MaxIgnoreLength/1024)
 	}
 	return string(b), nil
 }
 
 // BackupIgnorePatterns resolves and validates exclusions before a backup can
-// create a snapshot. Explicit exclusions take precedence over .pteroignore.
+// create a snapshot. Explicit exclusions take precedence over both files.
 func (s *Server) BackupIgnorePatterns(ctx context.Context, ignored string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
