@@ -49,6 +49,13 @@ func (c *integrityCheckCron) Run(ctx context.Context) error {
 	return nil
 }
 
+// Only scheduled checks should skip repositories without successful backups.
+type scheduledRepositories struct{ remote.Client }
+
+func (c scheduledRepositories) GetServerRusticConfig(ctx context.Context, id, backend string) (remote.RusticBackupRequest, error) {
+	return c.GetScheduledIntegrityConfig(ctx, id, backend)
+}
+
 // checkServer runs an integrity check for every rustic repository configured
 // for a single server, reporting the worst outcome back to the panel.
 //
@@ -64,7 +71,7 @@ func (c *integrityCheckCron) checkServer(ctx context.Context, l *log.Entry, clie
 	}
 	defer lease.Release()
 
-	repos, openFailures := backup.OpenIntegrityRepositories(ctx, client, s.ID(), sl)
+	repos, openFailures := backup.OpenIntegrityRepositories(ctx, scheduledRepositories{client}, s.ID(), sl)
 	if len(repos) == 0 && len(openFailures) == 0 {
 		return
 	}
